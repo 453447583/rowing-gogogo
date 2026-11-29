@@ -54,6 +54,7 @@ export class WalletPanel {
   constructor() {
     this.root = null;
     this.net = null;
+    this.ensureLink = () => {};
     this.view = 'shop';   // shop | bag | log
     this.cat = 'all';     // all | frame | title | fx | paint | badge | ticket
     this.filter = 'all';  // all | afford | owned | equipped
@@ -76,6 +77,7 @@ export class WalletPanel {
 
   init(opts = {}) {
     this.net = opts.net || null;
+    this.ensureLink = opts.ensureLink || this.ensureLink;
     this.getSolo = opts.getSolo || this.getSolo;
     this.getName = opts.getName || this.getName;
     this.getAvatar = opts.getAvatar || this.getAvatar;
@@ -238,7 +240,12 @@ export class WalletPanel {
     this.root.classList.remove('hidden');
     this.#render();
     audio.play('uiOpen', { gap: 0 });
-    if (!this.getSolo() && this.net?.connected) this.net.send({ t: 'walletGet' });
+    if (!this.getSolo()) {
+      // 线上从主菜单点名牌时 ws 还没建：先补连接，welcome 后 onLink 会自动 walletGet。
+      // 局域网/单人保持原逻辑，不会偷偷连服务器。
+      if (!this.net?.connected) this.ensureLink?.();
+      else this.net.send({ t: 'walletGet' });
+    }
   }
 
   close() {

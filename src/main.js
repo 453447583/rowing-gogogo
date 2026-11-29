@@ -382,6 +382,7 @@ UI.el('btn-lobby-leaderboard')?.addEventListener('click', () => {
 walletPanel.init({
   net,
   getSolo: () => soloMode,
+  ensureLink: ensureOnlineWalletLink,
   getName: getMyName,
   getAvatar: () => myAvatar,
   // 商城右侧点头像 = 走现成的头像选择弹窗；房间内不再直接改
@@ -657,7 +658,35 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// 线上小店可能需要先于"进入大厅"建立 WebSocket；同一条连接后续给线上入口复用，
+// 别因为从主菜单开了一次小店就多开一条 ws 把座位挤掉。
+let onlineWalletLink = null;
+
+function ensureOnlineWalletLink() {
+  if (soloMode || net.connected || !isOnlineHost()) return Promise.resolve();
+  if (onlineWalletLink) return onlineWalletLink;
+  onlineWalletLink = net.connect('', getMyName(), myAvatar, 'online')
+    .then(() => { voice.setAllowed(true); })
+    .catch((e) => { UI.toast('线上商店连接失败：' + e.message); })
+    .finally(() => { onlineWalletLink = null; });
+  return onlineWalletLink;
+}
+
 async function connectAndEnter(host = '', mode = 'lan', btnId = '') {
+  if (mode === 'online' && (net.connected || onlineWalletLink)) {
+    // 钱包已经把线上 ws 建好了：这里只补"清单人状态 + 进大厅"，不再重连。
+    soloMode = false;
+    soloMatch = null;
+    await ensureOnlineWalletLink();
+    if (net.connected) {
+      voice.setAllowed(true);
+      localStorage.setItem('rr-name', getMyName());
+      UI.hide('btn-back-entry');
+      enterLobby();
+      return;
+    }
+    // 钱包那条连接失败：继续走下面正常入口流程，别假装已经进房。
+  }
   const btn = UI.el(btnId) || UI.el(host ? 'btn-host' : 'btn-join');
   const labelEl = btn.querySelector('span') || btn;
   const label = labelEl.textContent;

@@ -13,6 +13,9 @@ import { isOnlineHost, ONLINE_HINT } from './onlineHost.js';
 const QUEUE_TYPES = new Set([
   'pick', 'ready', 'map', 'weather', 'mode', 'format', 'teamSwitch', 'teamName',
   'settings', 'start', 'nextRound', 'backLobby',
+  // 钱包类也是控制消息：线上从主菜单打开小店会先建 WebSocket，
+  // 这几条不能因为 welcome 还没到就被丢掉。op.id 由服务端生成，不会重放重复扣款。
+  'walletGet', 'shopBuy', 'shopEquip', 'shopUseTicket',
 ]);
 const MAX_RETRY = 12;
 const STALE_MS = 26000;
