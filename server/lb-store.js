@@ -556,8 +556,13 @@ export function createRemoteStore(cfg = remoteConfigFromEnv()) {
       if (next === base) return true;
       base = next;
       since = 0;
-      cache = { boards: {}, players: {}, accounts: {}, tokens: {} };
+      // 不要整个替换 cache：上层 leaderboard/wallet 在 init 时拿走了这些对象引用，
+      // 换引用会让它们继续盯着旧的空 players（线上显示 0 的冷启动坑之一）。
+      for (const group of [cache.boards, cache.players, cache.accounts, cache.tokens]) {
+        for (const key of Object.keys(group)) delete group[key];
+      }
       await drain().catch(() => {}); // 积压的成绩发给新地址（也是同一个家）
+      await api.readAll();           // 立刻预热新地址的榜单/钱包，不等玩家来问
       return true;
     },
     /**

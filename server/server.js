@@ -831,6 +831,15 @@ function sendWallet(p) {
   sendTo(p, { t: 'wallet', ...wallet.snapshot(p.uid, p.name) });
 }
 
+/**
+ * 进房/重连第一包钱包：先让 remote store 从家里权威端拉一次再发。
+ * 不能 await 在 doHello 里——桥接慢时会把 pick/start 的回放堵住几十秒；
+ * 这里单独异步补发，welcome 不受影响。
+ */
+function sendFreshWallet(p) {
+  wallet.refresh(true).catch(() => {}).finally(() => sendWallet(p));
+}
+
 /** 外观状态随名单 / 榜单一起下发：客户端只负责画，不自己决定谁有什么框 */
 function walletStyle(uid, name = '') {
   const snap = wallet.snapshot(uid, name);
@@ -947,7 +956,7 @@ function handleConnection(ws, req = null) {
         me = prev;
         assignTeam(me); // 重连保留原队伍；老房间没队则补一次
         sendTo(me, { ...welcomeFor(me), resumed: true });
-        sendWallet(me);
+        sendFreshWallet(me);
         broadcast(rosterPayload());
         return;
       }
@@ -985,7 +994,7 @@ function handleConnection(ws, req = null) {
     if (!room.hostId) room.hostId = id; // 房间第一个人当房主
     assignTeam(me); // 组队房间：进房即自动均衡分队
     sendTo(me, welcomeFor(me));
-    sendWallet(me);
+    sendFreshWallet(me);
     broadcast(rosterPayload(), id);
   };
 

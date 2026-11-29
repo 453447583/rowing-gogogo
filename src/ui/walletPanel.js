@@ -203,10 +203,15 @@ export class WalletPanel {
     // 连接状态一变，购买按钮的可用性就得跟着变：小店开着时进房间 / 掉线重连都要重绘，
     // 否则会出现「明明已经联机，按钮还是灰的」和「已经掉线，按钮还亮着」两种错位。
     const onLink = () => {
+      const can = this.#canBuy();
+      if (can) {
+        this.offlineWarned = false;
+        // 线上服务端 hello 时钱包缓存可能还没从家里拉回来，首包会是 0。
+        // 这里不看小店是否打开都主动查一次，刷新右上角积分缓存。
+        this.net.send({ t: 'walletGet' });
+      }
       if (!this.isOpen) return;
-      if (this.#canBuy()) this.offlineWarned = false;
       this.#render();
-      if (this.#canBuy()) this.net.send({ t: 'walletGet' });
     };
     this.net?.on?.('welcome', onLink);
     this.net?.on?.('reconnected', onLink);
