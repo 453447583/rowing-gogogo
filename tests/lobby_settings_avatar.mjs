@@ -116,10 +116,10 @@ try {
     const txt = pn.querySelector('.p-name-txt');
     if (txt) txt.textContent = '超长昵称测试一二三四五六七八九十';
     pn.insertAdjacentHTML('beforeend', badgeChips([
-      { name: '破浪徽章', imgSm: '/shop-assets/badge_s_surf_sm.png', img: '/shop-assets/badge_s_surf.png' },
-      { name: '龙王徽章', imgSm: '/shop-assets/badge_s_dragon_sm.png', img: '/shop-assets/badge_s_dragon.png' },
-      { name: '深渊徽章', imgSm: '/shop-assets/badge_s_abyss_sm.png', img: '/shop-assets/badge_s_abyss.png' },
-      { name: '第 4 枚不该出现', imgSm: '/shop-assets/badge_s_surf_sm.png' },
+      { name: '破浪徽章', imgSm: '/shop-assets/badge_s_surf_sm.webp', img: '/shop-assets/badge_s_surf.webp' },
+      { name: '龙王徽章', imgSm: '/shop-assets/badge_s_dragon_sm.webp', img: '/shop-assets/badge_s_dragon.webp' },
+      { name: '深渊徽章', imgSm: '/shop-assets/badge_s_abyss_sm.webp', img: '/shop-assets/badge_s_abyss.webp' },
+      { name: '第 4 枚不该出现', imgSm: '/shop-assets/badge_s_surf_sm.webp' },
     ]));
     await new Promise((r) => setTimeout(r, 260));
     const chips = [...pn.querySelectorAll('.badge-row .p-badge')];
@@ -143,9 +143,9 @@ try {
     if (!pn || pn.querySelector('.badge-row')) return 0;
     const { badgeChips } = await import('/src/ui/badges.js');
     pn.insertAdjacentHTML('beforeend', badgeChips([
-      { name: '破浪徽章', imgSm: '/shop-assets/badge_s_surf_sm.png' },
-      { name: '龙王徽章', imgSm: '/shop-assets/badge_s_dragon_sm.png' },
-      { name: '深渊徽章', imgSm: '/shop-assets/badge_s_abyss_sm.png' },
+      { name: '破浪徽章', imgSm: '/shop-assets/badge_s_surf_sm.webp' },
+      { name: '龙王徽章', imgSm: '/shop-assets/badge_s_dragon_sm.webp' },
+      { name: '深渊徽章', imgSm: '/shop-assets/badge_s_abyss_sm.webp' },
     ]));
     return pn.querySelectorAll('.badge-row .p-badge').length;
   })()`;

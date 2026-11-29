@@ -169,12 +169,13 @@ const COMPRESSIBLE = new Set([
  * 缓存策略：
  * - index.html 随部署变化，必须回源校验；
  * - Vite 产物 /assets/* 文件名自带 hash，一年 immutable；
- * - 模型/图标/音频按天缓存，配合 ETag 二次访问 304，不再每次刷新重下 482MB。
+ * - 图标/商店/界面图已改成 WebP 新文件名，按周缓存，过期后 stale-while-revalidate 先出旧图再后台更新；
+ * - 模型/音频按周缓存，配合 ETag 二次访问 304，避免每次刷新重下几百 MB。
  */
 function cacheControlFor(urlPath) {
   if (urlPath.endsWith('.html')) return 'no-cache';
   if (urlPath.startsWith('/assets/')) return 'public, max-age=31536000, immutable';
-  return 'public, max-age=86400, stale-while-revalidate=604800';
+  return 'public, max-age=604800, stale-while-revalidate=2592000';
 }
 
 /** 单段 Range（音效试听/拖动进度）；压缩会破坏字节偏移，所以走 Range 时不压缩。 */

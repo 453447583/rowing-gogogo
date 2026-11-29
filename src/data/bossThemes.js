@@ -177,7 +177,7 @@ export const BOSS_THEMES = {
       name: '圣辉雪原',
       // 106 号图标：雪花中心嵌金色小十字 + 紫冰晶碎片，和第 3 关的普通暴雪区分。
       // 过场卡由 ui.js 的 chipIco 出图（路径不能拼进文案）。
-      icon: '/icons/weather/106_weather_holy_snow.png',
+      icon: '/icons/weather/106_weather_holy_snow.webp',
       // 暴雪底子：冷白弥散天光 + 满量降雪；紫调只留在岩石/水色点缀上
       skyTop: 0x62718a,
       skyBottom: 0xd7e2ee,

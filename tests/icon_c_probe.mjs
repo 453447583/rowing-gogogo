@@ -19,15 +19,15 @@ const url = process.env.WB_URL || 'http://127.0.0.1:5199/?raceIntro=0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const ICONS_C = [
-  '/icons/avatars/av_anchor.png', '/icons/avatars/av_bot.png', '/icons/avatars/av_diver.png',
-  '/icons/avatars/av_sail.png', '/icons/avatars/av_shark.png', '/icons/avatars/av_squid.png',
-  '/icons/avatars/av_turtle.png', '/icons/avatars/av_wave.png', '/icons/avatars/av_whale.png',
-  '/icons/skills/91_sk_fire.png', '/icons/skills/92_sk_ice.png', '/icons/skills/93_sk_thunder.png',
-  '/icons/skills/94_sk_water.png', '/icons/skills/95_sk_blood.png',
-  '/icons/events/96_ev_boom.png', '/icons/events/97_ev_enrage.png', '/icons/events/98_ev_shield.png',
-  '/icons/events/99_ev_danger.png', '/icons/events/100_ev_melee.png', '/icons/events/101_ev_heal.png',
-  '/icons/events/102_ev_core.png', '/icons/events/103_ev_bind.png',
-  '/icons/ui/90_ui_crown.png',
+  '/icons/avatars/av_anchor.webp', '/icons/avatars/av_bot.webp', '/icons/avatars/av_diver.webp',
+  '/icons/avatars/av_sail.webp', '/icons/avatars/av_shark.webp', '/icons/avatars/av_squid.webp',
+  '/icons/avatars/av_turtle.webp', '/icons/avatars/av_wave.webp', '/icons/avatars/av_whale.webp',
+  '/icons/skills/91_sk_fire.webp', '/icons/skills/92_sk_ice.webp', '/icons/skills/93_sk_thunder.webp',
+  '/icons/skills/94_sk_water.webp', '/icons/skills/95_sk_blood.webp',
+  '/icons/events/96_ev_boom.webp', '/icons/events/97_ev_enrage.webp', '/icons/events/98_ev_shield.webp',
+  '/icons/events/99_ev_danger.webp', '/icons/events/100_ev_melee.webp', '/icons/events/101_ev_heal.webp',
+  '/icons/events/102_ev_core.webp', '/icons/events/103_ev_bind.webp',
+  '/icons/ui/90_ui_crown.webp',
 ];
 
 const child = spawn(edge, ['--headless=new', '--no-sandbox', '--use-angle=d3d11',
@@ -146,7 +146,7 @@ try {
     const im = t.querySelector('img.toast-ico');
     return { src: im?.getAttribute('src') || null, w: im?.naturalWidth || 0, text: t.textContent };
   })()`);
-  ok(t2.src === '/icons/skills/92_sk_ice.png' && t2.w > 0, '❄️（含 U+FE0F）→ skills/92_sk_ice.png', JSON.stringify(t2));
+  ok(t2.src === '/icons/skills/92_sk_ice.webp' && t2.w > 0, '❄️（含 U+FE0F）→ skills/92_sk_ice.png', JSON.stringify(t2));
   ok(!EMOJI_RE.test(t2.text), '❄️ 提示文字干净', t2.text);
 
   const t3 = await ev(`(async () => {

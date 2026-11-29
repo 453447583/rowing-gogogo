@@ -90,9 +90,9 @@ const RENDER = (spec) => `(async () => {
 })()`;
 
 const MEDALS = [
-  '/icons/ui/75_ui_medal_gold.png',
-  '/icons/ui/76_ui_medal_silver.png',
-  '/icons/ui/77_ui_medal_bronze.png',
+  '/icons/ui/75_ui_medal_gold.webp',
+  '/icons/ui/76_ui_medal_silver.webp',
+  '/icons/ui/77_ui_medal_bronze.webp',
 ];
 const medalHtml = (i) => (i < 3
   ? `<span class="nr-medal"><img class="medal-ico" src="${MEDALS[i]}" alt=""></span>`

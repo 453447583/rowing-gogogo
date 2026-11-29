@@ -230,12 +230,12 @@ try {
     return (await metrics())?.avImgSrc || '';
   };
   const byId = await setAvatar('shark');
-  ok(byId === '/icons/avatars/av_shark.png', '内置头像 id 能翻译成图片地址', byId);
+  ok(byId === '/icons/avatars/av_shark.webp', '内置头像 id 能翻译成图片地址', byId);
   const byData = await setAvatar(CUSTOM);
   ok(byData === CUSTOM, '自定义上传头像（dataURL）原样显示', byData.slice(0, 34));
   await shotSide('stack_custom_avatar.png');
-  const byPath = await setAvatar('/icons/avatars/av_whale.png');
-  ok(byPath === '/icons/avatars/av_whale.png', '已是图片路径时原样使用', byPath);
+  const byPath = await setAvatar('/icons/avatars/av_whale.webp');
+  ok(byPath === '/icons/avatars/av_whale.webp', '已是图片路径时原样使用', byPath);
 
   ok(pageErrors.length === 0, '无页面异常', pageErrors.slice(0, 3));
 } finally {

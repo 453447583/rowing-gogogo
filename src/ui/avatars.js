@@ -5,7 +5,7 @@
 //   'data:image/jpeg;base64,...'  玩家自己上传的图片（客户端裁切压缩，长度很小）
 //
 // 2026-11-20：手绘 SVG 兜底整套删除（用户要求「不用留着兜底，直接换掉」）。
-// 内置头像只认 public/icons/avatars/*.png，路径表在 icons.js 的 AVATAR_ART，
+// 内置头像只认 public/icons/avatars/*.webp，路径表在 icons.js 的 AVATAR_ART，
 // 和其余图标同一处维护；AI 用 'bot' 那张，不再走 ART.bot。
 
 import { AVATAR_ART, AI_AVATAR_ROTATION } from './icons.js';
