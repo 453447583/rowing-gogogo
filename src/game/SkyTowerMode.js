@@ -2013,7 +2013,7 @@ export class SkyTowerMode {
     return out;
   }
 
-  #finish() {
+  #finish(sendNet = true) {
     this.#hideLayerCard();
     this.#hideLayerBanner();
     // 计分：累计总分优先；同分依次比「单层得分第一的次数」和「最高到达层」，
@@ -2068,7 +2068,9 @@ export class SkyTowerMode {
       myTeam: me?.team || '',
     };
     this.onEnd(data);
-    this.#netEvent({ t: 'towerEnd', winner: this.winner, winnerTeam });
+    // 原来只发 winner/winnerTeam，客机收到后既算不出榜单也弹不了结算页。
+    // 整份 data 一起发，客机按自己的 myId/myTeam 改 won/score 后直接 showSkyTowerEnd。
+    if (sendNet) this.#netEvent({ t: 'towerEnd', winner: this.winner, winnerTeam, data });
     // towerEnd 只是透明转发给客机；towerResult 由服务器专门处理（房主一份，每局一次）
     if (!this.solo && this.isHost && this.net) {
       this.net.send({
@@ -2322,7 +2324,31 @@ export class SkyTowerMode {
       const b = this.boats.get(e.id);
       if (b && e.id !== this.myId) b.skyLayer = layer;
     } else if (e.t === 'towerEnd') {
+      // 房主结算完成：客机也必须停表、收卡并弹出同一份结算页。
       this.winner = e.winner;
+      if (this.finished) return;
+      this.finished = true;
+      this.phase = 'end';
+      this.layerPhase = 'done';
+      this.endTimer = 0;
+      this.#hideLayerCard();
+      this.#hideLayerBanner();
+      if (e.data) {
+        const me = this.players.get(this.myId);
+        const d = { ...e.data };
+        // 胜负与自己的分数要按本端玩家重算，不能照抄房主的 won/score。
+        d.won = d.teamMode
+          ? (!!me?.team && me.team === d.winnerTeam)
+          : this.myId === d.winner;
+        if (me) {
+          d.score = me.score;
+          d.myTeam = me.team || '';
+        }
+        this.onEnd(d);
+      } else {
+        // 兼容旧房主（只发 winner/winnerTeam）：本地按自己的玩家表补算，不再回发
+        this.#finish(false);
+      }
     } else if (e.t === 'footBall') {
       // 客机：不跑物理，只跟房主快照（球是全场唯一的动态刚体）
       this.football?.applyRemote(e);

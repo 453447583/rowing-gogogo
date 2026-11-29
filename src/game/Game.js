@@ -337,6 +337,14 @@ export class Game {
     const waterY = this.isSkyTower ? SKY_TOWER.WATER_Y : 0;
     this.water.mesh.position.set(waterCx, waterY, waterCz);
     this.water.setQuality(this.quality);
+    // 天梯高层（最高 162m）视野横跨好几公里，原来的远海环外缘只有 1820m，
+    // 在画面里读成一条灰色的世界边缘。把远海推到相机远裁剪面内侧，
+    // 玩家视野里就一直有海，不会看到平台外的空白/天空板。
+    // 只动远海环，主水面尺寸/精度不变，近景浪形与其他地图配色都不受影响。
+    if (this.isSkyTower) {
+      this.water.setFarSeaOuter(this.camera.far * 0.96);
+      this.water.setSkyTowerSea(true);
+    }
     // 道具局部倒影通道（P1，仅高画质）：艇 / 浮标单独渲一张镜像图给水面采样
     this.water.enablePropReflection(this.renderer);
     this.scene.add(this.water.mesh);
@@ -649,7 +657,7 @@ export class Game {
         onCinemaEnd: () => { if (this.localBoat) this.cameraRig.snapTo(this.localBoat); },
         // 每层天气：天空/灯光由 SkyTowerScenery 自己换，这边负责"整条天气链"
         // —— 雨雪粒子、星空顶、水色、浪高全部走现有 Environment/Water，不再另写一套
-        onLayerWeather: (w) => this.#applyTowerWeather(w),
+        onLayerWeather: (w, layer) => this.#applyTowerWeather(w, layer),
         // 落海重生：镜头从海面硬切回第一层船尾（不切会慢慢飞上来、中途穿水）
         onRespawn: () => { if (this.localBoat) this.cameraRig.snapTo(this.localBoat); },
       });
@@ -3059,8 +3067,12 @@ export class Game {
    * 顺序有讲究：env 会改 scene.fog，天梯的天空球是 1400m 自写的体积云，
    * 雾一浓就被染成一块平色 —— 所以每次都把 fog 密度压回近 0。
    */
-  #applyTowerWeather(w) {
+  #applyTowerWeather(w, layer = 0) {
     if (!w) return;
+    // 高层视野里平台外那块平板是「远海环」，不是主水面。把主水面整体扩到
+    // 1800m（近景浪形靠 256 段维持），红色框那片就会是真正带浪的海；
+    // 第 1 层仍用 700m，保留近景精度，别为了高空视野牺牲水面细节。
+    if (this.isSkyTower) this.water.setSize(layer > 0 ? 1800 : 700);
     // 同一套天气不重复套（第一层通常就是大厅选的天气，开局已经套过一次）
     if (this._towerWeatherId === w.id) return;
     this._towerWeatherId = w.id;

@@ -3785,15 +3785,22 @@ export class Boat {
         if (nY != null) {
           // 只接管"没有其它高度来源"的远端船：云顶/瀑布那类烘焙赛道在 Game 里
           // 已经按门高度写过 diveTargetY，不能拿网络高度去覆盖它。
-          if (nY > 4 && (this.diveTargetY == null || this.remoteSkyY)) {
+          // 天梯出生时给每艘艇（含远端艇）写了 diveTargetY=0.4，所以旧的
+          // `diveTargetY == null` 判定在第 2 层永远不成立：快照里的 y=18/36/...
+          // 被丢掉，远端艇视觉上仍钉在第 1 层海面，被上层玻璃盘挡住 —— 双方
+          // 互相看不见，但 x/z 同步正常所以碰撞照常。skyLayer 只由天梯落地广播
+          // 写入，有这个字段就说明是天梯艇，用它作为「允许接管高度」的信号。
+          const skyTower = Number.isFinite(this.skyLayer);
+          if (nY > 4 && (this.diveTargetY == null || this.remoteSkyY || skyTower)) {
             // 明显高于任何浪峰（暴风雨峰谷也只有 ±2.2m）→ 浮空平台高度，
             // 把远端船的高度托管给快照。diveTargetY 只影响 #applyPose 的高度跟随，
             // 不翻 airborne / vy，不会把弹射、落水逻辑带坏。
             this.diveTargetY = nY;
             this.remoteSkyY = true;
           } else if (this.remoteSkyY && nY <= 4) {
-            // 回到水面层（天梯第 1 层 / 重置），交还本地浮力，避免船悬在半空。
-            this.diveTargetY = null;
+            // 回到水面层（天梯第 1 层 / 重置）：天梯仍要贴 0.4m 的平台/水面高度，
+            // 其它赛道交还本地浮力，避免船悬在半空。
+            this.diveTargetY = Number.isFinite(this.skyLayer) ? 0.4 : null;
             this.remoteSkyY = false;
           }
         }

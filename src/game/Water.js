@@ -1321,6 +1321,8 @@ export class Water {
     this.farSea.position.y = -0.6;
     this.farSea.renderOrder = -1;
     this.mesh.add(this.farSea);
+    // 云端天梯专用：远海要一直读到地平线，少掺雾/天光，别被暴雪染成灰板
+    this.skyTowerSea = false;
     // 高光增益拆成「画质」×「天气」两个因子：低画质要收强度防抖，
     // 暴风雪的天空是纯白漫射，高光会把水面打出一块死白（真实冰海是哑光的）
     this.qSpec = 1;
@@ -1510,6 +1512,46 @@ export class Water {
     );
   }
 
+  /**
+   * 单独把远海环的外缘推远，不动主水面网格（近景浪形/精度保持不变）。
+   * 天梯高层相机在 160m 高空，原来 size*2.6≈1820m 的板边在视野里是一条
+   * 笔直的灰线，板外直接是天空；推到相机远裁剪面附近后整条地平线都是海。
+   */
+  setSkyTowerSea(on = true) {
+    this.skyTowerSea = !!on;
+    this.#updateFoamColors(this.foamLight || 1);
+  }
+
+  /** 换整块水面尺寸（天梯高层要从 700m 扩到 1800m，让平台外也是带浪的水） */
+  setSize(size) {
+    size = Math.round(size);
+    if (!Number.isFinite(size) || size <= 0 || size === this.size) return;
+    const seg = WATER_SEGMENTS[this.quality] ?? WATER_SEGMENTS.high;
+    this.size = size;
+    this.seg = seg;
+    if (this.mesh) {
+      this.mesh.geometry.dispose();
+      this.mesh.geometry = makeWaterGeometry(size, seg);
+    }
+    if (this.farSea) {
+      const outer = this.farSea.geometry.parameters?.outerRadius || size * 2.6;
+      const geo = new THREE.RingGeometry(size * 0.46, outer, 48, 1);
+      geo.rotateX(-Math.PI / 2);
+      this.farSea.geometry.dispose();
+      this.farSea.geometry = geo;
+    }
+  }
+
+  setFarSeaOuter(radius) {
+    if (!this.farSea || !Number.isFinite(radius)) return;
+    const inner = (this.size ?? 700) * 0.46;
+    if (!(radius > inner)) return;
+    const geo = new THREE.RingGeometry(inner, radius, 48, 1);
+    geo.rotateX(-Math.PI / 2);
+    this.farSea.geometry.dispose();
+    this.farSea.geometry = geo;
+  }
+
   /** 画质档位降级：低画质只留 4 段尾迹、关掉细气泡噪声，中画质减到 7 段 */
   setQuality(q) {
     this.quality = q;
@@ -1590,15 +1632,17 @@ export class Water {
     this.uniforms.uFoamBand.value.copy(FOAM_TMP);
     // 远景海面：取深水色向雾色过渡，和主水面的雾化远景衔接
     if (this.farSeaMat) {
+      const skySea = !!this.skyTowerSea;
       FOAM_TMP.copy(this.uniforms.uColorDeep.value)
-        .lerp(this.uniforms.uFogColor.value, 0.45)
-        .multiplyScalar(0.55 + 0.45 * light);
+        .lerp(this.uniforms.uFogColor.value, skySea ? 0.18 : 0.45)
+        .multiplyScalar(skySea ? 0.68 + 0.32 * light : 0.55 + 0.45 * light);
       // 和主水面同一套调色：高/中画质压向深海色 + 压亮度，远海不会比近海还亮
       const sat = this.uniforms.uSat.value;
       FOAM_TMP.lerp(DEEP_WATER, 1 - sat).multiplyScalar(this.uniforms.uExposure.value);
       // 主水面在掠射角下带天空倒影，远处会亮一档：远海也掺一点天光，
       // 350 米处才不会出现“亮水面 → 暗远海”的接缝
-      FOAM_TMP.lerp(this.uniforms.uSkyBottom.value, 0.16 * this.uniforms.uExposure.value);
+      FOAM_TMP.lerp(this.uniforms.uSkyBottom.value,
+        (skySea ? 0.07 : 0.16) * this.uniforms.uExposure.value);
       this.farSeaMat.color.copy(FOAM_TMP);
     }
   }
