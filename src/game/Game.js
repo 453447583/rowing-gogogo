@@ -2504,6 +2504,17 @@ export class Game {
       const auth = state[10];
       const boat = this.boats.get(id);
       if (!boat) continue;
+      // 天梯：快照 y 就是楼层甲板高度。towerLand 是事件包，偶尔丢一条或晚到一两帧，
+      // 远端艇的 skyLayer 就会停在旧层；这里直接从高度反推当前层，双向都能自愈。
+      // 只在天梯且不是自己时写，别影响其它赛道的 diveTargetY 语义。
+      if (this.isSkyTower && id !== this.myId && Number.isFinite(y) && y > 4) {
+        const ys = SKY_TOWER.LAYER_Y;
+        let near = 0;
+        for (let i = 1; i < ys.length; i++) {
+          if (Math.abs(y - (ys[i] + 0.4)) < Math.abs(y - (ys[near] + 0.4))) near = i;
+        }
+        boat.skyLayer = near;
+      }
       // 主机本地模拟的 AI 不需要快照
       if (this.isHost && this.aiBoats.includes(boat)) continue;
       // 自己永远以本地预测为准——服务端回传的是滞后快照，写进本地预测只会打架。

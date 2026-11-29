@@ -46,6 +46,10 @@ export function instantiateMonsterModel(gltf, { height, sink = 0.45, rotationY =
     if (!obj.isMesh) return;
     obj.castShadow = true;
     obj.receiveShadow = false;
+    // 蒙皮动画会改写骨骼包围盒，Three 的主动剔除会按加载时的旧包围球算，
+    // 攻击姿态一变形就可能在客机视角里被整块剔掉 0.x 秒（主机相机角度不同所以正常）。
+    // BOSS/召唤物数量很少，直接关剔除换稳定显示。
+    obj.frustumCulled = false;
     // 每个实例独立材质，受击闪白互不影响
     if (Array.isArray(obj.material)) obj.material = obj.material.map((m) => m.clone());
     else if (obj.material) obj.material = obj.material.clone();
@@ -2550,6 +2554,16 @@ export class Boss {
           : { x: this.pos.x, z: this.pos.z };
         if (warn.skill?.hitFx) this.fx?.play(warn.skill.hitFx, at.x, 1.3, at.z, warn.skill.hitFxScale ?? 2.0);
         this.#clearWarning();
+        // 客机的 update() 在 netTarget 分支提前返回，不会走主机那套
+        // "预警结束 → state=chase → #play(idle/move)"。以前这里只清红圈，
+        // state 卡在 telegraph、攻击 clip 继续 LoopRepeat，于是加入方会看到
+        // 龙骑士一直保持挥砍姿势，某些帧侧身/被柱子挡住就像闪没一下。
+        // 预警到点后明确回 idle，下一招会由新的 towerBossCast 覆盖。
+        if (this.netTarget) {
+          this.state = 'idle';
+          this.hopY = 0;
+          this.#play('idle');
+        }
         return;
       }
     }

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider, addArchColliders } from './skyTowerPropColliders.js';
 import { audio } from '../audio/AudioEngine.js';
 
 /**
@@ -70,6 +71,7 @@ export class SkyTowerShrinkRun {
     this.onToast = opts.onToast || (() => {});
     this.teamOf = typeof opts.teamOf === 'function' ? opts.teamOf : null;
     this.isAi = typeof opts.isAi === 'function' ? opts.isAi : () => false;
+    this.colliders = opts.colliders || null;
 
     this.boats = new Map();       // 本层上的船（每帧由 mode 传入）
     this.seen = new Set();        // 本层出现过的人：结算按它算，中途上楼也不会漏
@@ -180,10 +182,13 @@ export class SkyTowerShrinkRun {
     const R = layerRadius(this.layer);
     for (let i = 0; i < S.POLE_COUNT; i++) {
       const a = (i / S.POLE_COUNT) * TWO_PI + Math.PI / 11;
+      const px = Math.cos(a) * R * 0.97;
+      const pz = Math.sin(a) * R * 0.97;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.97, 0.05, Math.sin(a) * R * 0.97);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'shrink-pole';
@@ -193,11 +198,15 @@ export class SkyTowerShrinkRun {
     }
     for (let i = 0; i < S.ARCH_COUNT; i++) {
       const a = (i / S.ARCH_COUNT) * TWO_PI + Math.PI / 4;
+      const px = Math.cos(a) * R * 0.9;
+      const pz = Math.sin(a) * R * 0.9;
+      const yaw = -a + Math.PI / 2;
+      addArchColliders(this.colliders, px, pz, yaw, this.deckY, { span: 8, r: 0.9, h: 11 });
       cloneProp('/models/canyon/arch.glb', 11, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.9, 0.05, Math.sin(a) * R * 0.9);
-          m.rotation.y = -a + Math.PI / 2;
+          m.position.set(px, 0.05, pz);
+          m.rotation.y = yaw;
           m.userData.glb = 'canyon_arch';
           m.name = 'shrink-arch';
           this.group.add(m);

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { BOSS_SKILLS } from '../data/bosses.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider, addArchColliders } from './skyTowerPropColliders.js';
 import { audio } from '../audio/AudioEngine.js';
 
 /**
@@ -45,6 +46,7 @@ export class SkyTowerThunderRun {
     this.onScore = opts.onScore || (() => 0);
     this.onEvent = opts.onEvent || (() => {});
     this.onToast = opts.onToast || (() => {});
+    this.colliders = opts.colliders || null;
 
     this.boats = new Map();        // 当前在本层的船（每帧由 mode 传入）
     this.seen = new Set();         // 本层出现过的人：结算按这个集合算，中途上楼也不漏
@@ -137,10 +139,13 @@ export class SkyTowerThunderRun {
     const R = layerRadius(this.layer);
     for (let i = 0; i < T.POLE_COUNT; i++) {
       const a = (i / T.POLE_COUNT) * TWO_PI + Math.PI / 10;
+      const px = Math.cos(a) * R * 0.96;
+      const pz = Math.sin(a) * R * 0.96;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.96, 0.05, Math.sin(a) * R * 0.96);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'thunder-pole';
@@ -150,11 +155,15 @@ export class SkyTowerThunderRun {
     }
     for (let i = 0; i < T.ARCH_COUNT; i++) {
       const a = (i / T.ARCH_COUNT) * TWO_PI + Math.PI / 6;
+      const px = Math.cos(a) * R * 0.85;
+      const pz = Math.sin(a) * R * 0.85;
+      const yaw = -a + Math.PI / 2;
+      addArchColliders(this.colliders, px, pz, yaw, this.deckY, { span: 9, r: 0.9, h: 11 });
       cloneProp('/models/props/flag_gate.glb', 11, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.85, 0.05, Math.sin(a) * R * 0.85);
-          m.rotation.y = -a + Math.PI / 2;
+          m.position.set(px, 0.05, pz);
+          m.rotation.y = yaw;
           m.userData.glb = 'flag_gate';
           m.name = 'thunder-arch';
           this.group.add(m);

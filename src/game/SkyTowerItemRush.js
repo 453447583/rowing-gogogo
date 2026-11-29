@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { ItemManager } from './Items.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider, addArchColliders } from './skyTowerPropColliders.js';
 
 /**
  * 第 3 层：道具箱大乱斗。
@@ -56,6 +57,7 @@ export class SkyTowerItemRush {
     this.net = opts.net || { send() {} };
     this.teamOf = typeof opts.teamOf === 'function' ? opts.teamOf : null;
     this.fx = opts.fx || null;
+    this.colliders = opts.colliders || null;
 
     this.boats = new Map();
     this.bx = new Map();          // id -> 吃到的箱子数（A）
@@ -126,7 +128,8 @@ export class SkyTowerItemRush {
    * - 场边灯柱（`low_poly_street_light_pole.glb`）沿最外圈站成一圈当泛光灯；
    * - 4 座石拱（`canyon/arch.glb`）当进场门。原来铺了 8 座 `shortcut_arch`，
    *   同一段赛道素材重复太密，视觉上像复制粘贴，减半并换成峡谷石拱。
-   * 都不参与碰撞（这一层只有箱子和船，撞到灯杆反而会莫名其妙掉速）。
+   * 2026-11-29 起灯杆/门柱也写入 arena.shoreColliders，船撞上去会正常弹开；
+   * 门洞本身保持通行，只把两根立柱作为碰撞圆。
    *
    * 2026-11-24 换掉 `props/portal.glb`：它本质是一圈发光环，缩到 15m 之后就是
    * 一个粉色塑料呼啦圈，占掉半个屏幕还跟冷玻璃完全不搭（截图才看出来）。
@@ -136,10 +139,13 @@ export class SkyTowerItemRush {
     const R = layerRadius(this.layer);
     for (let i = 0; i < D.POLE_COUNT; i++) {
       const a = (i / D.POLE_COUNT) * TWO_PI + Math.PI / 8;
+      const px = Math.cos(a) * R * 0.97;
+      const pz = Math.sin(a) * R * 0.97;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.97, 0.05, Math.sin(a) * R * 0.97);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'rush-pole';
@@ -150,12 +156,16 @@ export class SkyTowerItemRush {
     }
     for (let i = 0; i < D.ARCH_COUNT; i++) {
       const a = (i / D.ARCH_COUNT) * TWO_PI + Math.PI / 8;
+      const px = Math.cos(a) * R * 0.88;
+      const pz = Math.sin(a) * R * 0.88;
+      const yaw = -a + Math.PI / 2;
+      addArchColliders(this.colliders, px, pz, yaw, this.deckY, { span: 8, r: 0.9, h: 11 });
       cloneProp('/models/canyon/arch.glb', 11, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
           // 摆最外圈箱子（半径 53）外侧，别盖住箱子
-          m.position.set(Math.cos(a) * R * 0.88, 0.05, Math.sin(a) * R * 0.88);
-          m.rotation.y = -a + Math.PI / 2;
+          m.position.set(px, 0.05, pz);
+          m.rotation.y = yaw;
           m.userData.glb = 'canyon_arch';
           m.name = 'rush-arch';
           this.group.add(m);

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider } from './skyTowerPropColliders.js';
 import { makeBubbleMaterial } from '../utils/bubbleMaterial.js';
 
 /**
@@ -191,10 +192,13 @@ export class SkyTowerPaintRun {
   #buildDecor() {
     for (let i = 0; i < D.POLE_COUNT; i++) {
       const a = (i / D.POLE_COUNT) * TWO_PI + Math.PI / 9;
+      const px = Math.cos(a) * R * 0.95;
+      const pz = Math.sin(a) * R * 0.95;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.95, 0.05, Math.sin(a) * R * 0.95);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'paint-pole';

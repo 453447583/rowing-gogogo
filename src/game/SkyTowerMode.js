@@ -151,6 +151,7 @@ export class SkyTowerMode {
       solo: this.solo,
       track: this.arena,
       fx: this.fx,
+      colliders: this.arena.shoreColliders,
       // ItemManager 直接调 net.send()，所以这里包一层（solo 时 #netEvent 自己会吞掉）
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
@@ -166,6 +167,7 @@ export class SkyTowerMode {
       solo: this.solo,
       fx: this.fx,
       camera: this.camera,
+      colliders: this.arena.shoreColliders,
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
       onScore: (id, dmg, kind) => this.#onBossRushScore(id, dmg, kind),
@@ -178,6 +180,7 @@ export class SkyTowerMode {
       isHost: this.isHost,
       solo: this.solo,
       fx: this.fx,
+      colliders: this.arena.shoreColliders,
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onThunderScore(id, pts, kind),
@@ -194,6 +197,7 @@ export class SkyTowerMode {
       fx: this.fx,
       camera: this.camera,
       input: this.input,
+      colliders: this.arena.shoreColliders,
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onDefenseScore(id, pts, kind),
@@ -207,6 +211,7 @@ export class SkyTowerMode {
       isHost: this.isHost,
       solo: this.solo,
       fx: this.fx,
+      colliders: this.arena.shoreColliders,
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onShrinkScore(id, pts, kind),
@@ -329,10 +334,12 @@ export class SkyTowerMode {
     }
 
     // 出生：第 1 层按水球赛开球站位（各自半场、面向对方球门）
-    this.ids.forEach((id, i) => {
-      const boat = this.boats.get(id);
-      if (!boat) return;
-      const s = this.#spawnTransform(id, i);
+    // 注意要遍历 boats 而不是 ids：ids 只取前 3/6 人，多出来的真人艇同样需要
+    // skyLayer 作为「天梯艇」标记，否则它上楼后快照 y 会被 Boat 当成普通高度丢掉。
+    let spawnIndex = 0;
+    for (const [id, boat] of this.boats) {
+      if (!boat) continue;
+      const s = this.#spawnTransform(id, spawnIndex++);
       boat.pos.set(s.x, layerY(0) + 0.4, s.z);
       boat.heading = s.heading;
       boat.vel.set(0, 0, 0);
@@ -340,7 +347,7 @@ export class SkyTowerMode {
       boat.diveTargetY = layerY(0) + 0.4;
       boat.waveJumpEnabled = false;
       boat.waveLaunchEnabled = false;
-    });
+    }
 
     this.hud = {};
     this.#syncHud();

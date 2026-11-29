@@ -46,6 +46,7 @@ export class SkyTowerFootball {
     this.teamOf = typeof opts.teamOf === 'function' ? opts.teamOf : () => null;
     this.onGoal = opts.onGoal || (() => {});
     this.onEvent = opts.onEvent || (() => {});
+    this.boatColliders = opts.colliders || null;   // 球门柱也要挡船（postColliders 只给球用）
 
     this.group = new THREE.Group();
     this.group.name = 'sky-tower-football';
@@ -223,6 +224,13 @@ export class SkyTowerFootball {
         { x, z: -C.GOAL_W / 2, r: C.POST_R },
         { x, z: C.GOAL_W / 2, r: C.POST_R },
       );
+      // 艇用的同一批柱子（带楼层高度，其它层不会误撞），门洞中间保持畅通。
+      for (const zs of [-1, 1]) {
+        this.boatColliders?.push({
+          x, z: zs * C.GOAL_W / 2, r: Math.max(0.8, C.POST_R * 1.6),
+          bottomY: this.deckY - 1, topY: this.deckY + C.GOAL_H,
+        });
+      }
     }
   }
 

@@ -3,6 +3,7 @@ import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { BOSSES, BOSS_SKILLS } from '../data/bosses.js';
 import { Boss } from './Boss.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider, addArchColliders } from './skyTowerPropColliders.js';
 import { DamageNumbers } from '../ui/damageNumbers.js';
 
 /**
@@ -59,6 +60,7 @@ export class SkyTowerBossRun {
     this.layer = D.LAYER;
     this.deckY = DECK_Y;
     this.myId = opts.myId;
+    this.colliders = opts.colliders || null;
     this.isHost = opts.isHost !== false;
     this.solo = !!opts.solo;
     this.fx = opts.fx || null;
@@ -102,10 +104,13 @@ export class SkyTowerBossRun {
     const R = layerRadius(this.layer);
     for (let i = 0; i < D.POLE_COUNT; i++) {
       const a = (i / D.POLE_COUNT) * TWO_PI + Math.PI / 8;
+      const px = Math.cos(a) * R * 0.97;
+      const pz = Math.sin(a) * R * 0.97;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.97, 0.05, Math.sin(a) * R * 0.97);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'boss-pole';
@@ -115,11 +120,15 @@ export class SkyTowerBossRun {
     }
     for (let i = 0; i < D.ARCH_COUNT; i++) {
       const a = (i / D.ARCH_COUNT) * TWO_PI + Math.PI / 8;
+      const px = Math.cos(a) * R * 0.86;
+      const pz = Math.sin(a) * R * 0.86;
+      const yaw = -a + Math.PI / 2;
+      addArchColliders(this.colliders, px, pz, yaw, this.deckY, { span: 8, r: 0.9, h: 11 });
       cloneProp('/models/props/palace_gate_frame.glb', 11, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.86, 0.05, Math.sin(a) * R * 0.86);
-          m.rotation.y = -a + Math.PI / 2;
+          m.position.set(px, 0.05, pz);
+          m.rotation.y = yaw;
           m.userData.glb = 'palace_gate_frame';
           m.name = 'boss-arch';
           this.group.add(m);
@@ -201,6 +210,7 @@ export class SkyTowerBossRun {
     if (!this.boss && entries.length) {
       this.boss = this.#createBoss();
       this.boss.group.position.y = this.deckY;
+      this._bossLiftApplied = this.deckY;
     }
 
     if (!this.started && entries.length) {
@@ -213,7 +223,15 @@ export class SkyTowerBossRun {
     }
 
     if (this.boss) {
-      if (entries.length) this.boss.update(dt, this.elapsed);
+      // #liftBossToDeck 每帧往 group.y 上加 deckY；Boss.update 正常会先由 #applyPose
+      // 把 y 写回基准值，但 ready=false / 冻结帧会早退。这里先把上一帧补的层高减掉，
+      // 保证早退帧不会把 BOSS 一帧一帧顶出画面（客户端加载慢时就是"闪没一下"）。
+      if (this._bossLiftApplied) {
+        this.boss.group.position.y -= this._bossLiftApplied;
+        this._bossLiftApplied = 0;
+      }
+      const clientWaiting = !this.isHost && !this.solo && !this.boss.netTarget;
+      if (entries.length && !clientWaiting) this.boss.update(dt, this.elapsed);
       else this.boss.updateIdle(dt);
       this.#avoidSpire();
       this.#liftBossToDeck();
@@ -262,6 +280,7 @@ export class SkyTowerBossRun {
     if (!b?.group) return;
     // applyPose 里是 waveHeight + bob - diveSink + hopY + liftY
     b.group.position.y += this.deckY;
+    this._bossLiftApplied = this.deckY;
     if (b.warning) b.warning.position.y = this.deckY + 0.35;
   }
 
@@ -433,10 +452,20 @@ export class SkyTowerBossRun {
 
   // ---------------------------------------------------------------- 网络
 
-  // Boss 内部自己会发怪物模式的 bossCast（读条），这一层不用它：
-  // 客机靠 towerBossCast 复现预警，重复发只会多一份无效流量。
+  // Boss 内部自己会发怪物模式的 bossCast（读条），这一层转发成 towerBossCast：
+  // 订阅表/白名单只认后者，直接丢会让客机既没预警也没挥砍动作。
   #send(msg) {
-    if (this.solo || msg?.t === 'bossCast') return;
+    if (this.solo) return;
+    // Boss 内部发的是怪物模式的 bossCast，天梯的订阅表/白名单只认 towerBossCast。
+    // 以前直接丢掉：客机看不到读条、播不到挥砍动作，只能看见 BOSS 突然挪一下，
+    // 视觉上就像"攻击时闪一下"。这里换名转发，字段保持 Boss 原生格式。
+    if (msg?.t === 'bossCast') {
+      this.net.send?.({
+        t: 'towerBossCast',
+        skill: msg.skill, x: msg.x, z: msg.z, h: msg.h, dur: msg.dur, target: msg.target,
+      });
+      return;
+    }
     this.net.send?.(msg);
   }
 
@@ -469,7 +498,7 @@ export class SkyTowerBossRun {
         break;
       case 'towerBossCast':
         if (!this.isHost && b && BOSS_SKILLS[e.skill]) {
-          b.showWarning(e.skill, e.x, e.z, e.h, e.dur);
+          b.showWarning(e.skill, e.x, e.z, e.h, e.dur, e.target || null);
         }
         break;
       case 'towerBossHit':

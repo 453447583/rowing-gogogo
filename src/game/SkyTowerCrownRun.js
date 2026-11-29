@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { cloneProp } from './propLoader.js';
+import { addPoleCollider, addGateColliders } from './skyTowerPropColliders.js';
 import { makeBubbleMaterial } from '../utils/bubbleMaterial.js';
 import { audio } from '../audio/AudioEngine.js';
 
@@ -169,6 +170,9 @@ export class SkyTowerCrownRun {
       this.zones.push({ side, x, ring });
 
       const gx = x + (side === 0 ? -3.4 : 3.4);
+      // 门洞（z 方向）可通行，只给两侧门柱和半开的门扇写实碰撞。
+      addGateColliders(this.colliders, gx, 0, this.deckY, 8.5, { r: 0.9, h: 8.5 });
+      addPoleCollider(this.colliders, gx + (side === 0 ? 0.2 : -0.2), 2.1, this.deckY, { r: 1.5, h: 6.4 });
       cloneProp('/models/props/palace_gate_frame.glb', 8.5, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
@@ -216,10 +220,13 @@ export class SkyTowerCrownRun {
     const R = layerRadius(this.layer);
     for (let i = 0; i < D.POLE_COUNT; i++) {
       const a = (i / D.POLE_COUNT) * TWO_PI + Math.PI / 8;
+      const px = Math.cos(a) * R * 0.95;
+      const pz = Math.sin(a) * R * 0.95;
+      addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
       cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
         .then((m) => {
           if (this.disposed) return;
-          m.position.set(Math.cos(a) * R * 0.95, 0.05, Math.sin(a) * R * 0.95);
+          m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'crown-pole';

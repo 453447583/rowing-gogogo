@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SKY_TOWER, layerY } from '../data/skyTowerRun.js';
 import { makeBubbleMaterial } from '../utils/bubbleMaterial.js';
 import { cloneProp } from './propLoader.js';
+import { addGateColliders } from './skyTowerPropColliders.js';
 
 /**
  * 第 2 层：泡泡送包子。
@@ -137,6 +138,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.onScore = opts.onScore || (() => {});
     this.onEvent = opts.onEvent || (() => {});
     this.netSend = opts.netSend || (() => {});
+    this.colliders = opts.colliders || null;
 
     this.group = new THREE.Group();
     this.group.name = 'sky-tower-deliver';
@@ -248,6 +250,9 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.gateFx.push({ curtain, zone, tint, chevron });
       this.gates.push({ side: s, x, zone, holder });
 
+      // 旗门开口仍可走，只给两侧立柱加碰撞（判定环本身留在门洞中央）
+      addGateColliders(this.colliders, x, 0, this.deckY, D.GATE_SPAN,
+        { r: 1.0, h: 11, axis: 'z' });
       // GLB 旗门：赛道上现成的 `/models/props/flag_gate.glb`（开口朝 ±Z，按 yaw 转 90°）
       cloneProp('/models/props/flag_gate.glb', D.GATE_SPAN, { by: 'max' })
         .then((model) => {
