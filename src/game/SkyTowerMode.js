@@ -101,6 +101,10 @@ export class SkyTowerMode {
       fx: this.fx,
       authority: this.isHost,
       colliders: this.arena.shoreColliders,
+      // 线上 RTT 高时，客机先本地踢球再用 footBall 补报；复用同一条白名单消息
+      myId: this.myId,
+      netSend: (msg) => this.#netEvent(msg),
+      rtt: () => Number(this.net?.rtt) || 0,
       // 组队局：蓝队固定攻 +X 门、红队攻 -X 门；个人局仍按序号奇偶分边
       teamOf: (id) => this.players.get(id)?.team || null,
       onGoal: (side, lastTouch) => this.#onFootballGoal(side, lastTouch),
@@ -111,6 +115,8 @@ export class SkyTowerMode {
     this.deliver = new SkyTowerBubbleRun(this.scene, {
       fx: this.fx,
       authority: this.isHost,
+      myId: this.myId,
+      indexOf: (id) => this.ids.indexOf(id),
       netSend: (msg) => this.#netEvent(msg),
       onScore: (id, pts) => this.#onDeliverScore(id, pts),
       onEvent: (e) => this.#onDeliverEvent(e),
@@ -1488,6 +1494,9 @@ export class SkyTowerMode {
    *
    * 注意：这里同时修掉了镜像问题 —— 落雷 / BOSS 技能 / 小怪打人原本用滞后位
    * 判"客机被命中"，客机看着自己躲开了却挨劈；换成外推位后两端一致。
+   *
+   * 线上 RTT 接近 1s 时，0.15s 的外推上限仍不够，所以第 1/2 层的「客机主动碰道具」
+   * 另走本地预判 + footBall/deliverGrab 补报；这里继续只服务房主侧的被动判定。
    */
   #judgeBoat(id, boat) {
     if (!this.isHost || this.solo || id === this.myId || !boat?.remoteSnaps?.length) return boat;
@@ -2357,8 +2366,25 @@ export class SkyTowerMode {
         this.#finish(false);
       }
     } else if (e.t === 'footBall') {
+      if (e.hit) {
+        // 客机的"我撞到球了"补报：只让房主接受，其他客机忽略（否则会把球画乱）。
+        // 用 footBall 老白名单消息，Render 服务端零改动。
+        const p = this.players.get(e.id);
+        if (!p || p.layer !== 0 || this.layerIndex !== 0 || this.layerPhase !== 'round') return;
+        if (this.isHost && this.football?.applyHitRequest(e, this.boats.get(e.id))) {
+          this.footNet = 0; // 立刻把踢完的球发回去，不等 15Hz 下一拍
+        }
+        return;
+      }
       // 客机：不跑物理，只跟房主快照（球是全场唯一的动态刚体）
       this.football?.applyRemote(e);
+    } else if (e.t === 'deliverGrab' && e.req) {
+      // 客机的"我抢到包子了"补报：房主用即时上报位置复核后发权威 deliverGrab
+      const p = this.players.get(e.id);
+      if (!p || p.layer !== R.DELIVER.LAYER || this.layerIndex !== R.DELIVER.LAYER
+        || this.layerPhase !== 'round') return;
+      if (this.isHost) this.deliver?.applyGrabRequest(e, this.boats.get(e.id));
+      return;
     } else if (e.t === 'deliverGrab' || e.t === 'deliverDrop' || e.t === 'bubbleSpawn' || e.t === 'bubblePop') {
       this.deliver?.applyNet(e);
     } else if (e.t === 'deliverScore') {

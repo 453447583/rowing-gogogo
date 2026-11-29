@@ -32,6 +32,52 @@ export const BALL_PHYS = {
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
+/**
+ * 船撞球的一次性冲量解算（stepBall 第 5 步抽出来复用）。
+ *
+ * 联机里客机撞球时，房主拿到的船位是旧快照，本地预判和房主补报都要用同一份
+ * 冲量公式；否则两端会算出不同方向/不同速度，预判看起来像"球乱弹一下又缩回去"。
+ * 这里不推进时间、不判边界，只处理球-船这一下接触。
+ *
+ * @returns {{id:string, ix:number, iz:number, speed:number, touch:boolean}|null}
+ */
+export function applyBoatImpulse(ball, b, world) {
+  if (ball?.dead || !b) return null;
+  const dx = ball.x - b.x;
+  const dz = ball.z - b.z;
+  let d = Math.hypot(dx, dz);
+  const rSum = world.r + b.r;
+  if (d >= rSum) return null;
+
+  let nx, nz;
+  if (d > 1e-4) { nx = dx / d; nz = dz / d; } else {
+    nx = Math.sin(b.heading || 0); nz = Math.cos(b.heading || 0); d = 1e-4;
+  }
+  // 球被顶出去（船是主动体，位置不让）
+  ball.x = b.x + nx * rSum;
+  ball.z = b.z + nz * rSum;
+  const rvx = ball.vx - b.vx;
+  const rvz = ball.vz - b.vz;
+  const vn = rvx * nx + rvz * nz;
+  ball.lastTouch = b.id;
+  ball.touchAge = 0;
+
+  let ix = 0, iz = 0;
+  if (vn < 0) {
+    const invM = 1 / world.ballMass + 1 / Math.max(0.5, b.mass);
+    const j = -(1 + BALL_PHYS.E_BOAT) * vn / invM;
+    ball.vx += (nx * j) / world.ballMass;
+    ball.vz += (nz * j) / world.ballMass;
+    const back = (j * BALL_PHYS.BOAT_PUSH_K) / Math.max(0.5, b.mass);
+    ix = -nx * back;
+    iz = -nz * back;
+    if (-vn > BALL_PHYS.HOP_MIN_SPEED) {
+      ball.vy = Math.max(ball.vy, Math.min(BALL_PHYS.HOP_MAX, -vn * 0.14));
+    }
+  }
+  return { id: b.id, ix, iz, speed: -vn, touch: vn < -1 };
+}
+
 /** 新球状态：中圈、静止 */
 export function createBallState(x = 0, z = 0) {
   return {
@@ -167,43 +213,11 @@ export function stepBall(ball, dt, w) {
 
   // ---------- 5. 船（冲量解算）----------
   for (const b of w.boats || []) {
-    const dx = ball.x - b.x;
-    const dz = ball.z - b.z;
-    let d = Math.hypot(dx, dz);
-    const rSum = w.r + b.r;
-    if (d >= rSum) continue;
-    let nx, nz;
-    if (d > 1e-4) { nx = dx / d; nz = dz / d; } else {
-      nx = Math.sin(b.heading || 0); nz = Math.cos(b.heading || 0); d = 1e-4;
-    }
-    // 球被顶出去（船是主动体，位置不让）
-    ball.x = b.x + nx * rSum;
-    ball.z = b.z + nz * rSum;
-    const rvx = ball.vx - b.vx;
-    const rvz = ball.vz - b.vz;
-    const vn = rvx * nx + rvz * nz;
-    ball.lastTouch = b.id;
-    ball.touchAge = 0;
-    if (vn < 0) {
-      // 1/m1 + 1/m2 的法向冲量：重球吃走大部分速度，轻船撞不动球
-      const invM = 1 / w.ballMass + 1 / Math.max(0.5, b.mass);
-      const j = -(1 + P.E_BOAT) * vn / invM;
-      ball.vx += (nx * j) / w.ballMass;
-      ball.vz += (nz * j) / w.ballMass;
-      // 反作用：冲量要除以船的质量才是"掉多少速度"，只回传一部分，
-      // 否则顶一下球自己就停住，手感很闷
-      const back = (j * P.BOAT_PUSH_K) / Math.max(0.5, b.mass);
-      ev.push({
-        type: 'boat', id: b.id,
-        ix: -nx * back, iz: -nz * back,
-        speed: -vn,
-      });
-      if (-vn > P.HOP_MIN_SPEED) {
-        ball.vy = Math.max(ball.vy, Math.min(P.HOP_MAX, -vn * 0.14));
-      }
-    }
+    const hit = applyBoatImpulse(ball, b, w);
+    if (!hit) continue;
+    if (hit.speed > 0) ev.push({ type: 'boat', id: hit.id, ix: hit.ix, iz: hit.iz, speed: hit.speed });
     // 只在"真的碰上去"时报 touch：球贴着船慢慢蹭不该每帧刷事件
-    if (vn < -1) ev.push({ type: 'touch', id: b.id, speed: -vn });
+    if (hit.touch) ev.push({ type: 'touch', id: hit.id, speed: hit.speed });
   }
 
   // ---------- 6. 限速 ----------

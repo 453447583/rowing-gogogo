@@ -2,7 +2,7 @@
 //   node tests/sky_tower_football.test.mjs
 // 覆盖：滚动阻尼 / 围板反弹 / 进球与不算进球 / 门柱与障碍反弹 / 船撞球的冲量与反作用 / 30 秒乱踢不出界
 import { SKY_TOWER } from '../src/data/skyTowerRun.js';
-import { createBallState, resetBall, stepBall, BALL_PHYS } from '../src/game/skyTowerBall.js';
+import { createBallState, resetBall, stepBall, BALL_PHYS, applyBoatImpulse } from '../src/game/skyTowerBall.js';
 
 const C = SKY_TOWER.FOOTBALL;
 const LIM_X = C.HALF_L - C.BALL_R;
@@ -171,6 +171,28 @@ console.log('[7] 30 秒乱踢：球永远出不了球场');
     { escapes, maxAbsX: +maxAbsX.toFixed(1), maxAbsZ: +maxAbsZ.toFixed(1) });
   ok(NaN !== 0 && Number.isFinite(b.x) && Number.isFinite(b.vx), '数值没有 NaN', { x: b.x, vx: b.vx });
   ok(goals >= 0, '进球计数正常', { goals });
+}
+
+console.log('[8] 一次性冲量补报（客机本地预判 / 房主补报）');
+{
+  // 补报走 applyBoatImpulse，必须和 stepBall 的船撞球解算同一口径，
+  // 否则客机先踢一脚、房主再补一脚时方向/速度会不一致。
+  const spec = { id: 'guest', x: 0, z: -4.0, vx: 0, vz: 30, r: C.BALL_R, mass: 4.6, heading: 0 };
+  const a = createBallState(0, 0);
+  const hit = applyBoatImpulse(a, spec, world());
+  const b = createBallState(0, 0);
+  stepBall(b, 1e-6, world({ boats: [spec] }));
+  ok(!!hit && hit.id === 'guest', '补报返回碰撞事件', hit);
+  ok(near(a.vx, b.vx, 0.2) && near(a.vz, b.vz, 0.2), '冲量速度与 stepBall 一致',
+    { a: [+a.vx.toFixed(2), +a.vz.toFixed(2)], b: [+b.vx.toFixed(2), +b.vz.toFixed(2)] });
+  ok(a.lastTouch === 'guest', '补报也记最后触球人', a.lastTouch);
+
+  const far = createBallState(0, 20);
+  ok(applyBoatImpulse(far, spec, world()) === null, '离得远不产生补报冲量');
+
+  const dead = createBallState(0, 0);
+  dead.dead = true;
+  ok(applyBoatImpulse(dead, spec, world()) === null, '进球后 dead 球不再吃补报冲量');
 }
 
 console.log('\n结果: ' + (fails ? `失败 ${fails} 项` : '全部通过'));

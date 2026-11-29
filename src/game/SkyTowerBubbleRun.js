@@ -135,6 +135,8 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.deckY = layerY(this.layer) + 0.30;
     this.fx = opts.fx || null;
     this.authority = opts.authority !== false;
+    this.myId = opts.myId || null;
+    this.indexOf = typeof opts.indexOf === 'function' ? opts.indexOf : () => 0;
     this.onScore = opts.onScore || (() => {});
     this.onEvent = opts.onEvent || (() => {});
     this.netSend = opts.netSend || (() => {});
@@ -157,6 +159,9 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.elapsed = 0;
     this.arriveFlash = 0;
     this.disposed = false;
+    // 客机本地预判抢货：线上 RTT 接近 1s 时，等房主 deliverGrab 才会"背上了"。
+    // 命中先本地附着，房主确认后清标记；若房主判给别人/货掉了，权威状态会覆盖。
+    this.predGrab = null;
 
     this.gateFx = [];
     this.bubbleMats = [];
@@ -395,6 +400,23 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this._lastEntries = entries;
     for (const [k, v] of this.cooldown) this.cooldown.set(k, Math.max(0, v - dt));
 
+    // 预判抢货兜底：正常情况下房主 deliverGrab 会在几百毫秒内回来并清掉标记。
+    // 久等不到就回滚，别让客机一直以为自己背着货。
+    if (this.predGrab) {
+      this.predGrab.t -= dt;
+      if (this.predGrab.t <= 0) {
+        const id = this.predGrab.id;
+        if (this.carrierId === id) {
+          this.carrierId = null;
+          this.cargo.held = false;
+          this.respawnIn = 0;
+          this.cargoReturn = false;
+          this.cargoGroup.visible = true;
+        }
+        this.predGrab = null;
+      }
+    }
+
     // 货的"重新可拾取"倒计时：送成/掉线 → 回中央；被炸 → 就落在原地
     if (!this.cargo.held && this.respawnIn > 0) {
       this.respawnIn -= dt;
@@ -406,7 +428,15 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       }
     }
 
-    // 拾取：谁先碰到谁背（判定只在房主做，客机等 deliverGrab）
+    // 拾取：房主仍是权威；客机只在自己碰到货时先本地附着，再补报给房主确认
+    if (!this.authority && entries.length && !this.carrierId && !this.predGrab
+      && !this.cargo.held && this.respawnIn <= 0) {
+      const me = entries.find((x) => x.id === this.myId);
+      if (me && Math.hypot(me.boat.pos.x - this.cargo.x, me.boat.pos.z - this.cargo.z)
+        <= D.CARGO_PICK_R + 0.4) {
+        this.#optimisticGrab(me);
+      }
+    }
     if (this.authority && !this.cargo.held && this.respawnIn <= 0) {
       for (const e of entries) {
         const d = Math.hypot(e.boat.pos.x - this.cargo.x, e.boat.pos.z - this.cargo.z);
@@ -442,6 +472,8 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
   }
 
   #grab(id, index) {
+    // 客机补报和房主旧快照判定可能同帧到达；同一 id 已经拿着货就不重复播报/发包
+    if (this.carrierId === id && this.cargo.held) return false;
     this.carrierId = id;
     this.cargo.held = true;
     // 被背着期间 cargo.x/z 每帧跟着船更新（见 updateVisuals），这里只是先放个合理值
@@ -450,6 +482,39 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.fx?.play?.('ring', 0, this.deckY + 2, D.PEDESTAL_Z, 1.6);
     this.onEvent({ type: 'grab', id, index });
     this.netSend({ t: 'deliverGrab', id });
+    return true;
+  }
+
+  /** 客机：碰到货立即本地附着，并用老 deliverGrab 白名单消息补报房主 */
+  #optimisticGrab(entry) {
+    if (!entry?.boat || this.carrierId || this.cargo.held || this.respawnIn > 0) return;
+    const id = entry.id;
+    const index = Number.isInteger(entry.index) ? entry.index : this.indexOf(id);
+    this.carrierId = id;
+    this.cargo.held = true;
+    this.respawnIn = 0;
+    this.cargoReturn = false;
+    this.cargoGroup.visible = true;
+    this.beacon.visible = false;
+    // 3s 兜底：线上 RTT 通常 1s 左右，确认回来就好了；超时回滚避免假背货
+    this.predGrab = { id, index, t: 3 };
+    this.fx?.play?.('ring', entry.boat.pos.x, this.deckY + 2, entry.boat.pos.z, 1.4);
+    this.netSend({
+      t: 'deliverGrab', req: 1, id,
+      x: +entry.boat.pos.x.toFixed(2), z: +entry.boat.pos.z.toFixed(2),
+    });
+  }
+
+  /** 房主：收到客机补报，用客机上报的即时位置复核后走权威拾取 */
+  applyGrabRequest(e, boat) {
+    if (!this.authority || this.carrierId || this.cargo.held || this.respawnIn > 0) return false;
+    const x = Number(e?.x), z = Number(e?.z);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+    if (Math.hypot(x - this.cargo.x, z - this.cargo.z) > D.CARGO_PICK_R + 2.2) return false;
+    // 只是防明显串层/乱包；不能拿房主的滞后 boat.pos 做严格判定，那正是要修的延迟
+    if (boat && Math.hypot(boat.pos.x - this.cargo.x, boat.pos.z - this.cargo.z) > 25) return false;
+    const index = Number.isInteger(e.index) ? e.index : this.indexOf(e.id);
+    return this.#grab(e.id, index);
   }
 
   #dropCargo(reason, at) {
@@ -668,6 +733,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
 
   /** 本层 1 分钟结束：包子 / 泡泡全部消失（场地与终点门保留） */
   clearPickups() {
+    this.predGrab = null;
     this.carrierId = null;
     this.cargo.held = false;
     this.cargoReturn = true;
@@ -703,6 +769,9 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
   /** 网络：接收房主广播 */
   applyNet(e) {
     if (!e) return;
+    // 补报只给房主：Mode.handleNet 会转到 applyGrabRequest；其他客机忽略，
+    // 免得房主还没同意就把包子画到别人船上。
+    if (e.req) return;
     if (e.t === 'bubbleSpawn') {
       if (this.bubbles.some((b) => b.id === e.id)) return;
       this.#addBubble({ id: e.id, owner: e.o, x: e.x, z: e.z, vx: e.vx || 0, vz: e.vz || 0 });
@@ -716,6 +785,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
         this.fx?.play?.('ring', e.x, this.deckY + 1.2, e.z, 1.6);
       }
     } else if (e.t === 'deliverGrab') {
+      if (this.predGrab?.id === e.id) this.predGrab = null;
       this.carrierId = e.id;
       this.cargo.held = true;
       // 抢到货 = 立刻结束"等待重生"状态并显示包子（见 #updateVisuals 的注释）
@@ -724,6 +794,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.cargoGroup.visible = true;
       this.beacon.visible = false;
     } else if (e.t === 'deliverDrop') {
+      this.predGrab = null;
       this.carrierId = null;
       this.cargo.held = false;
       // 落点必须和房主一致（被泡泡炸掉是落在原地）。旧版没带坐标，客机的包子
@@ -738,6 +809,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.respawnIn = this.cargoReturn ? D.CARGO_RESPAWN : 0.7;
       this.cargoGroup.visible = true;
     } else if (e.t === 'deliverScore') {
+      this.predGrab = null;
       this.scores.set(e.id, (this.scores.get(e.id) || 0) + 1);
       this.carrierId = null;
       this.cargo.held = false;
