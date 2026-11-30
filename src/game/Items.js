@@ -1002,7 +1002,8 @@ export class ItemManager {
       life,
       loop,
       // Barrior03 has a larger authored radius than the regular barrier.
-      scale: () => boat.getEffectEnvelope?.().scale || 1.25,
+      // 上限 3.2：异常放大的船体包围盒会把护盾特效铺满整屏，粒子直接把 GPU 压死。
+      scale: () => Math.min(3.2, boat.getEffectEnvelope?.()?.scale || 1.25),
     });
   }
 

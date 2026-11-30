@@ -267,7 +267,15 @@ export class SkyTowerItemRush {
     // 与竞速同口径：被炸沉/打转/关异世界时不能放道具
     if (boat.stunTimer > 0 || boat.sinkTimer > 0 || boat.spinTimer > 0
       || boat.voidTimer > 0 || boat.capsizeTimer > 0) return false;
-    const consumed = this.items.useItem(this.myId, item, slot);
+    let consumed = true;
+    try {
+      consumed = this.items.useItem(this.myId, item, slot);
+    } catch (err) {
+      // 天使护盾这类道具出异常时也必须把格子吃掉：否则每帧重放，
+      // 音效会被节流成一直循环，主循环还会被异常拖到像卡机。
+      console.error('[skytower] useItem 异常', item, err);
+      consumed = true;
+    }
     if (consumed !== false) {
       this.items.myItems[slot] = null;
       this.items.syncHeld(this.myId);

@@ -877,10 +877,16 @@ export class Track {
           }
           // 树冠/云/泡沫不投影：上万片叶子投出来的是一片噪点，而且阴影贴图要多渲一遍整棵林
           o.castShadow = !/tree|cloud|foam|water|isles/i.test(nmLow);
-          o.receiveShadow = true;
+          // 2026-11-30：洞体/塔面不接收太阳阴影贴图。阴影相机覆盖近 1km，洞壁和冰面
+          // 上会出现随镜头爬动的黑色锯齿（用户反馈“阴影一直在闪现”）；洞内已有暖光灯。
+          const shellLike = /^(cave_shell|forest_shell|fall_shell|return_shell|cloud_|stairs_|tower_|start_tunnel|cave_arch)/i.test(nmLow);
+          o.receiveShadow = !shellLike;
           o.frustumCulled = false;
-          // 只有真的带 COLOR_0 的模型才开顶点色；贴图模型（新蘑菇）强制开会变黑
-          o.material.vertexColors = !!(o.geometry && o.geometry.attributes && o.geometry.attributes.color);
+          // 贴图模型不再叠加顶点色：cave_props 的 COLOR_0 是导出占位（偏黑），
+          // 叠上去蘑菇/草会整片发黑，远看就像一团会闪的黑色阴影。
+          const hasBaseMap = !!o.material.map;
+          o.material.vertexColors = !hasBaseMap
+            && !!(o.geometry && o.geometry.attributes && o.geometry.attributes.color);
           o.material.side = THREE.DoubleSide;
           // 岸带顶点色是按线性空间存的，黄昏/夜景光照一低就整片压成纯黑
           // （截图里"码头那里一坨黑色"就是它）。这里整体抬一档。
@@ -1277,7 +1283,9 @@ export class Track {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = 'start_tunnel';
     mesh.castShadow = false;
-    mesh.receiveShadow = true;
+    // 2026-11-30：洞拱不接收阴影。阴影相机覆盖近 1km，洞壁/冰面上会爬出黑色锯齿，
+    // 就是玩家截图里“一直闪动的阴影/乱码”。洞内亮度由暖光灯和自发光负责。
+    mesh.receiveShadow = false;
     mesh.frustumCulled = false;
     this.group.add(mesh);
   }

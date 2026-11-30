@@ -140,6 +140,7 @@ export class SkyTowerMode {
       this.players.set(e.id, {
         id: e.id, name: e.name || e.id, ai: !!e.ai, avatar: e.avatar || '',
         team: e.team || '',
+        style: e.style || null,
         score: 0, layerPts: new Map(), cargo: [], layer: 0, alive: true,
         energy: R.DASH_ENERGY_MAX, overheat: 0, dashTimes: [], ramCd: 0,
         respawn: 0, invuln: 0, pushCd: 0,
@@ -1139,7 +1140,14 @@ export class SkyTowerMode {
       }
       this.#hideLayerCard();
     }
-    this.upliftOpen = this.layerPhase === 'travel';
+    // 客机：房主一离开 round（倒计时归零）就按“刚结束的那层”点亮升降梯。
+    // 以前只等 towerOpen 或本地计时归零；客机计时稍慢时 phase 先变成 wait，
+    // 本地预测不再触发，表现就是“倒计时 0 了，升降梯还要过几十秒才出现”。
+    if (prevPhase === 'round' && this.layerPhase !== 'round' && this.layerPhase !== 'done') {
+      this.#applyRemoteUplift(prev);
+    }
+    if (this.layerPhase === 'cutscene' || this.layerPhase === 'done') this.upliftOpen = false;
+    else if (this.layerPhase === 'travel') this.upliftOpen = true;
   }
 
   /** 超时强拉：本地船 / AI 直接挪到目标层，客机收到 towerPull 自己挪 */
@@ -1653,8 +1661,15 @@ export class SkyTowerMode {
     // 不能在这里一把清掉（否则第 4 层按 1 发不出炮弹）
     const me = this.players.get(this.myId);
     if (live && this.itemQueued >= 0 && (me?.layer ?? -1) === R.ITEMRUSH.LAYER) {
-      this.itemRush.useSlot(this.itemQueued);
-      this.itemQueued = -1;
+      // 用 try/finally 兜底：道具释放里任何异常都不能让 itemQueued 留到下帧，
+      // 否则每帧重试同一次释放 → 音效被 60ms 节流成“循环播放”，画面也像卡死。
+      try {
+        this.itemRush.useSlot(this.itemQueued);
+      } catch (err) {
+        console.error('[skytower] 道具释放失败', this.itemQueued, err);
+      } finally {
+        this.itemQueued = -1;
+      }
     }
     this.itemRush.update(dt, live ? this.#layerEntries(R.ITEMRUSH.LAYER) : []);
   }
@@ -2190,6 +2205,7 @@ export class SkyTowerMode {
       towerPlayers: [...this.players.values()].map((p) => ({
         id: p.id, name: p.name, ai: p.ai, me: p.id === this.myId,
         team: p.team || '',
+        style: p.style || null,
         score: p.score, layer: p.layer + 1, cargo: p.cargo.length,
         goals: this.football?.goals.get(p.id) || 0,
         deliver: this.deliver?.scores.get(p.id) || 0,
