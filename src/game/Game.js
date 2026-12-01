@@ -2507,7 +2507,7 @@ export class Game {
       // 天梯：快照 y 就是楼层甲板高度。towerLand 是事件包，偶尔丢一条或晚到一两帧，
       // 远端艇的 skyLayer 就会停在旧层；这里直接从高度反推当前层，双向都能自愈。
       // 只在天梯且不是自己时写，别影响其它赛道的 diveTargetY 语义。
-      if (this.isSkyTower && id !== this.myId && Number.isFinite(y) && y > 4) {
+      if (this.isSkyTower && id !== this.myId && !boat.towerFall && Number.isFinite(y) && y > 4) {
         const ys = SKY_TOWER.LAYER_Y;
         let near = 0;
         for (let i = 1; i < ys.length; i++) {
@@ -2519,6 +2519,7 @@ export class Game {
       if (this.isHost && this.aiBoats.includes(boat)) continue;
       // 自己永远以本地预测为准——服务端回传的是滞后快照，写进本地预测只会打架。
       // 服务器以 auth:true 推送的权威校正（碰撞回正/作弊纠错等）走专用通道。
+      if (boat.towerFall) continue; // 落水位姿由房主 Start/End 独占，快照不能覆盖
       if (auth) {
         if (id !== this.myId) boat.applyNetworkCollisionState?.({ x, z, y, heading: h, speed: s, vx, vz, roll });
       } else if (id !== this.myId) {
@@ -2554,6 +2555,9 @@ export class Game {
       // 只判 boat 的话 void 艇自己当 localBoat 时仍会去撞别人。
       // 这一处在 solo(主机权威) / 局域网主机 / 联机主机 / 联机客机全部路径共用。
       if (localBoat.voidTimer > 0 || boat.voidTimer > 0) continue;
+      // 天梯落水演出中的船不参与船体碰撞：它的位置由共享 payload 独占，
+      // 分离冲量会把两端推到不同落点，回到场上一帧就穿模/分叉。
+      if (localBoat.towerFall || boat.towerFall) continue;
       const pairKey = [localId, id].sort().join('|');
       if (this.collisionPairKeys?.has(pairKey)) continue;
 
@@ -2918,6 +2922,8 @@ export class Game {
         isHost: id === this.hostId,
         // 组队赛制下给排名板画队伍色圆点；个人赛制为 undefined，UI 不渲染
         team: this.format === 'team' ? (e?.team || '') : '',
+        // 头像框 / 称号 / 徽章：比赛名词栏也要按装备显示，不能只在商城预览看得见
+        style: e?.style || null,
         items: canSeeItems ? this.items.getHeldItems(id) : [],
       };
     });

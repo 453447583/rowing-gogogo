@@ -23,7 +23,7 @@ import { iconImg, MAP_ICON, MODE_ICON, WEATHER_ICON, DIFF_ICON } from './ui/icon
 // 大厅「挑战模式」卡片要显示当前影子记录（这张图 × 这条船的最快一圈）
 import { readGhost } from './game/GhostStore.js';
 import {
-  AVATAR_DEFS, DEFAULT_AVATAR_ID, avatarMarkup,
+  AVATAR_DEFS, DEFAULT_AVATAR_ID, avatarMarkup, framedAvatarHtml,
   compressAvatarFile, isCustomAvatar, isValidAvatar,
 } from './ui/avatars.js';
 
@@ -389,7 +389,12 @@ walletPanel.init({
   onAvatar: () => openAvatarDialog(),
   onRename: () => openDialog('dlg-name'),
   // 钱包一变就刷自己的名牌光效 / 徽章（换装备后立刻能看到）
-  onStyle: () => applyEquipStyle(),
+  onStyle: () => {
+    applyEquipStyle();
+    patchSelfLobbyStyle();
+    // 钱包晚到时补刷一次名单：否则自己那一行要等下一次名单广播才换上新框
+    if (roster && !soloMode && !UI.el('lobby')?.classList.contains('hidden')) renderLobbyNow();
+  },
   onLuckyItem: (item) => {
     const granted = game?.items?.grantRandomItem?.(myId);
     if (granted) UI.toast(item === 'hex_support' ? '支援券：开局获得一件随机道具' : '幸运券：获得一件随机道具');
@@ -537,6 +542,27 @@ function syncNamePlate() {
 }
 
 const FX_KEYS = ['fx_warm', 'fx_ice', 'fx_jade', 'fx_volt', 'fx_aurora', 'fx_cyan', 'fx_prism'];
+
+/**
+ * 联机名单里「自己」这一行：服务端名单可能是冷缓存（style 为空，线上首次进房
+ * 钱包还没从家里拉回来），而本机 wallet 已经显示"已拥有"。
+ * 这里只用本机钱包补上服务端没给的字段，避免「小店显示有框、左下角却没框」。
+ * 服务端已有值的字段一律以服务端为准。
+ */
+function patchSelfLobbyStyle() {
+  if (soloMode || !roster?.players?.length) return;
+  const me = roster.players.find((p) => p.id === myId);
+  if (!me) return;
+  const local = walletPanel.getStyle();
+  const s = { ...(me.style || {}) };
+  for (const k of ['frame', 'frameColor', 'title', 'titleName', 'titleImg',
+    'fx', 'fxColor', 'paint', 'paintColor', 'nitroFx']) {
+    if (!s[k] && local[k]) s[k] = local[k];
+  }
+  if (!(s.badges || []).length && local.badges?.length) s.badges = local.badges;
+  me.style = s;
+}
+
 /** 把"自己装备了什么"画到右上角名牌：光效 class + 徽章小牌。服务端只下发 equip */
 function applyEquipStyle() {
   const equip = walletPanel.data?.equip || {};
@@ -1237,6 +1263,8 @@ function startSoloRace(opts = {}) {
   const order = [{
     id: 'me', name: getMyName(), boatId: myRunBoatId, ai: false, avatar: myAvatar,
     team: teamPlayable ? soloMyTeam : null,
+    // 单人没有服务器下发 style：用本机钱包缓存还原，框 / 称号 / 徽章照常显示
+    style: walletPanel.getStyle(),
   }];
   const used = new Set([myRunBoatId]);
   for (let i = 0; i < aiCount; i++) {
@@ -1422,6 +1450,8 @@ function soloRosterNow() {
     players: [{
       id: 'me', name: getMyName(), boatId: hexRandomBoat ? null : myBoatId, ai: false, avatar: myAvatar,
       team: team ? soloMyTeam : null,
+      // 单人练习也从本机钱包缓存还原外观（拥有过的框 / 称号 / 徽章不能只在联机里看得见）
+      style: walletPanel.getStyle(),
     }],
     settings: {
       laps: soloLaps,
@@ -2466,6 +2496,8 @@ function buildSoloResults(info) {
       ai: entry.ai,
       avatar: entry.avatar || '',
       team: entry.team || null,
+      // 单人结算也要带外观：领奖台头像框 / 结果页称号徽章都读它
+      style: entry.style || (entry.id === myId ? walletPanel.getStyle() : null),
       rank: 0,
       time: finished ? progress.finishTime : null,
       bestLap: entry.id === myId ? (game?.bestLap ?? info.bestLap) : null,
@@ -2499,6 +2531,7 @@ function buildSoloResults(info) {
     avatar: r.avatar,
     boatId: r.boatId,
     team: r.team,
+    style: r.style || null,
     score: r.totalScore ?? r.points,
   }));
   if (!match || match.format !== 'team') return { results: rows, standings, format: 'solo' };
@@ -2867,7 +2900,7 @@ function showPodium(msg, mode) {
   audio.play(entries.some((r) => r.id === myId) ? 'win' : 'lose');
   UI.el('podium-players').innerHTML = entries.slice(0, 3).map((r, i) => (
     `<div class="podium-player">`
-    + `<div class="podium-avatar">${avatarMarkup(r.avatar, r.ai, r.id)}</div>`
+    + framedAvatarHtml(`<div class="podium-avatar">${avatarMarkup(r.avatar, r.ai, r.id)}</div>`, r.style?.frame)
     + `<div class="rank">${teamMode ? (i === 0 ? `${iconImg('uiChampion', 'medal-ico') || '🏆'} ${teamLabel}` : '队员') : ['冠军', '亚军', '季军'][i]}</div>`
     + `<div class="name">${r.name || '玩家'}</div></div>`
   )).join('');
@@ -3173,6 +3206,8 @@ net.on('welcome', (e) => {
   // welcome 自组名单、不走 roster 处理器：这里同步播种「上一份名单」，
   // 否则迎宾 diff 永远拿不到前值、后来的人进房不会弹欢迎
   prevRosterPlayers = roster.players;
+  // 首份名单可能来自服务端冷钱包缓存（style 为空）：用本机钱包补自己这一行
+  patchSelfLobbyStyle();
   // 自己加入房间时也弹一次欢迎（主机 / 客机 / 贵宾本人一视同仁）
   if (!soloMode && !game) pendingSelfWelcome = true;
   // 重连续座：先把服务器已经确认的选艇记下来，选艇看护就不会误判成"没同步上"
@@ -3236,6 +3271,7 @@ net.on('roster', (e) => {
   prevRosterPlayers = msg.players;
   roster = msg;
   hostId = msg.hostId;
+  patchSelfLobbyStyle();
   voice.handleRoster(msg.players || []);
   // P0 之后的服务端才会下发 format / teams。旧进程没重启时，客户端先乐观显示组队，
   // 下一条 roster 一到就会"跳回个人"——这里明确提示，避免被误判成赛制自己乱改。

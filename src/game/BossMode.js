@@ -1690,7 +1690,7 @@ export class BossMode {
         this.#dealBossDamage(dmg, { stagger: dmg * BOSS_STAGGER.gainOther });
         audio.play(boosting ? 'ram_boss_nitro' : 'ram_boss', { gap: 180 });
         if (boosting) audio.play('boss_nitro', { gap: 300, at: 0.03 });
-        this.fx.play('hit', this.localBoat.pos.x, 1.4, this.localBoat.pos.z, 1.2);
+        // 蓝白 hit 光圈已移除：撞 BOSS 不再在船上套 2~3 秒的白色圆筒。
         // 带冲角护符的撞击额外补一圈声爆环，和普通擦碰区分开
         if (crest) this.fx.play('fxSonicBoom', this.localBoat.pos.x, 1.6, this.localBoat.pos.z, 0.6);
         if (!crest) {
@@ -1711,9 +1711,8 @@ export class BossMode {
    * 统一扣血入口。
    * @param {object} [opts.source] 伤害来源标签（如「🔥 喷火吐息」「⚡ 落雷」），
    *   用于阵亡界面与结算里的承伤统计；不传就记成“未知来源”。
-   * @param {object} [opts.hp] 第三 / 四关默认只算击退与承伤、不真扣血（那两关靠机制施压，
-   *   见 #updateChargeLink 的注释）。实打实的碰撞伤害要传 true 才走血量：
-   *   巨鲸鲨泡泡就是这种——玩家要求「碰到就掉血」，不能只是被推一下。
+   * @param {object} [opts.hp] 兼容旧调用：早期第三 / 四关默认只算击退、不真扣血，
+   *   现已取消该无敌规则，所有关卡一律按 dmg 真扣血；传 true 仅保留语义，不影响结果。
    */
   #damagePlayer(id, amount, {
     awayFrom = null, knockback = true, source = null, hp = false,
@@ -1734,7 +1733,7 @@ export class BossMode {
       this.#dealBossDamage(dmg * this.hexMods.reflectPct, { pos: { x: p.boat.pos.x, z: p.boat.pos.z } });
     }
     const src = source || '未知来源';
-    if (hp || (this.ruleStage !== 3 && this.ruleStage !== 4)) p.hp -= dmg;
+    p.hp -= dmg;
     // 承伤统计：本关累计 + 按来源分类 + 最后一次挨的打（死亡时另存一份）
     p.taken += dmg;
     p.takenBy.set(src, (p.takenBy.get(src) || 0) + dmg);
@@ -1836,14 +1835,12 @@ export class BossMode {
       p.boat.vel.y += (dz / len) * BOSS_HIT_KNOCKBACK * 1.5;
     }
     if (!quiet) {
+      // 蓝白 hit 光圈已移除：本机/队友受击只保留抖屏、红闪、音效和飘字，
+      // 不再在船身上留一个 2~3 秒的白蓝色圆筒。红火圈属于 BOSS 火系技能，照常保留。
       if (id === this.myId) {
         // 本机受击：更重的命中音效 + 船身抖动 + 屏幕边缘红闪
-        this.fx.play('hit', p.boat.pos.x, 1.2, p.boat.pos.z, 2.6);
         p.boat.hitShake = Math.max(p.boat.hitShake || 0, HIT_SHAKE_TIME);
         this.hurtFlash = Math.max(this.hurtFlash, 0.55);
-      } else {
-        // 队友被打：主机端也要看得见那一下，否则多人时只看到血条莫名下降
-        this.fx.play('hit', p.boat.pos.x, 1.2, p.boat.pos.z, 1.4);
       }
       // 挨打的声音只给本地玩家：队友掉血不该在这里响
       if (id === this.myId) audio.play('player_hit', { gap: 180 });

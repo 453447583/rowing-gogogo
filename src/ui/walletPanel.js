@@ -6,7 +6,7 @@ import { SHOP_ITEMS, SHOP_MAP } from '../data/shop.js';
 import { audio } from '../audio/AudioEngine.js';
 import { accountPanel, clearAccountToken, getAccountToken } from './accountPanel.js';
 import { AVATAR_ART } from './icons.js';
-import { DEFAULT_AVATAR_ID, isCustomAvatar } from './avatars.js';
+import { DEFAULT_AVATAR_ID, FRAME_GEO, isCustomAvatar } from './avatars.js';
 import { badgeChips } from './badges.js';
 import * as UI from './ui.js';
 
@@ -17,16 +17,32 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
 
 const AVATAR_FALLBACK = AVATAR_ART[DEFAULT_AVATAR_ID];
 
-// ---- 头像框 / 光效素材的几何尺寸（从 PNG 实测，别凭感觉调）----
-// 每个框都是一张方图，中间镂空、四周一圈画：hole = 镂空直径 / 画布宽，art = 不透明外接直径 / 画布宽。
-// 把框画布按 1/hole 放大，镂空正好等于头像直径 —— 这就是「框只套在头像外侧、不盖脸」的唯一算法。
-const FRAME_GEO = {
-  frame_bronze: { hole: 0.555, art: 0.862 }, // 珊瑚浪花框
-  frame_silver: { hole: 0.527, art: 0.800 }, // 潮汐珍珠框
-  frame_gold: { hole: 0.482, art: 0.940 },   // 鎏金冲线框（翅膀顶到画布边，环带最厚）
-  frame_cyber: { hole: 0.587, art: 0.815 },  // 赛博霓虹框
-  frame_season: { hole: 0.536, art: 0.850 }, // 赛季限定框
-};
+/**
+ * 本机钱包缓存 → 与服务端 walletStyle 同形状的 style 对象。
+ * 单人练习没有服务器下发 style，但玩家先前在联机里买过的外观必须照样显示。
+ */
+export function styleFromEquip(equip = {}) {
+  const item = (k) => SHOP_MAP[k] || null;
+  const frame = item(equip.frame);
+  const title = item(equip.title);
+  const fx = item(equip.fx);
+  const paint = item(equip.paint);
+  const badges = (Array.isArray(equip.badges) ? equip.badges : [])
+    .map(item).filter(Boolean)
+    .map((b) => ({
+      key: b.key, name: b.name, color: b.color || '', glyph: b.glyph || '',
+      img: b.img || '', imgSm: b.imgSm || '',
+    }));
+  return {
+    frame: equip.frame || '', frameColor: frame?.color || '',
+    title: equip.title || '', titleName: title?.name || '', titleImg: title?.img || '',
+    fx: equip.fx || '', fxColor: fx?.color || '',
+    paint: equip.paint || '', paintColor: paint?.color || '',
+    nitroFx: equip.nitroFx || '', badges,
+  };
+}
+
+// 头像框几何搬去了 avatars.js（FRAME_GEO），大厅 / 榜单 / 比赛名次栏也要按同一口径套框。
 // 名牌光效 haloB_*.png 是一整张方图：「奶油光床」（直径 0.35~0.53）+ 最外圈装饰环（0.53~0.68）。
 // 光床在奶油底上几乎看不见，还会把头像糊成一团，所以预览里用 CSS 蒙版把光床挖掉、只留装饰环，
 // 再把环内沿放大到框外沿 —— 这样才是「头像 → 框 → 光效」真正的三层，而不是三张图糊在一起。
@@ -162,6 +178,12 @@ export class WalletPanel {
       if (buy) { this.#send('shopBuy', { item: buy.dataset.wsBuy }); return; }
       const equip = e.target.closest?.('[data-ws-equip]');
       if (equip) { this.#send('shopEquip', { item: equip.dataset.wsEquip, slot: equip.dataset.wsSlot }); return; }
+      // 背包里的「取消装备」：单槽直接清空，徽章摘掉指定那一枚
+      const off = e.target.closest?.('[data-ws-unequip]');
+      if (off) {
+        this.#send('shopUnequip', { item: off.dataset.wsUnequip || '', slot: off.dataset.wsSlot });
+        return;
+      }
       const pick = e.target.closest?.('[data-ws-pick]');
       if (pick) {
         // 积分够但当前不能买：灰按钮点不动，玩家只能点卡片，这里补一句原因。
@@ -223,6 +245,9 @@ export class WalletPanel {
     this.onStyle?.(this.data?.equip || {});
     return this;
   }
+
+  /** 单人模式没有服务端 style，用本机钱包缓存还原一份同样的外观状态 */
+  getStyle() { return styleFromEquip(this.data?.equip || {}); }
 
   get isOpen() {
     return !!this.root && !this.root.classList.contains('hidden');
@@ -618,7 +643,6 @@ export class WalletPanel {
     if (!items.length) {
       return `<div class="ws-empty">背包还是空的。<br>去商城换点头像框和称号，或者先打一局赚积分。</div>`;
     }
-    const equip = this.#equip();
     return items.map((it) => {
       const equipped = this.#wearing(it);
       return `
@@ -630,11 +654,10 @@ export class WalletPanel {
         </div>
         ${it.type === 'ticket'
           ? `<span class="ws-tagp">${it.key === 'hex_support' ? '仅怪物房' : '仅联机道具赛'}</span>`
-          : it.type === 'badge' && equipped
-            ? `<button class="ws-b1" type="button" data-ws-equip="${it.key}" data-ws-slot="badge">摘 下</button>`
-            : equipped
-              ? '<span class="ws-tagp">使用中</span>'
-              : `<button class="ws-b1" type="button" data-ws-equip="${it.key}" data-ws-slot="${it.type}">装 备</button>`}
+          : equipped
+            // 已穿戴：每件都给出「取消装备」，穿不穿完全由玩家决定（徽章一次摘一枚）
+            ? `<button class="ws-b1 ws-off" type="button" data-ws-unequip="${it.key}" data-ws-slot="${it.type}" title="取消装备，放回背包">卸 下</button>`
+            : `<button class="ws-b1" type="button" data-ws-equip="${it.key}" data-ws-slot="${it.type}">装 备</button>`}
       </div>`;
     }).join('') + '<div class="ws-tail">装备会立刻保存到账号，换电脑登录同一账号仍在</div>';
   }

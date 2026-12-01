@@ -72,9 +72,21 @@ async function unitChecks() {
     'W3 没有券时拒绝使用');
   wallet2.raw()[uid2].pts = 1000;
   wallet2.apply({ id: 'buy-2', uid: uid2, kind: 'buy', item: 'frame_bronze' });
+  ok(wallet2.snapshot(uid2).equip.frame === '',
+    'W3 买完只进背包，不会自动装备（穿不穿由玩家自己决定）');
   ok(wallet2.apply({ id: 'equip-1', uid: uid2, kind: 'equip', item: 'frame_bronze', slot: 'frame' }).ok
     && wallet2.snapshot(uid2).equip.frame === 'frame_bronze',
   'W3 装备头像框：只认自己背包里的物品');
+  ok(wallet2.apply({ id: 'unequip-1', uid: uid2, kind: 'unequip', slot: 'frame' }).ok
+    && wallet2.snapshot(uid2).equip.frame === '',
+  'W3 背包卸下头像框：单槽位清空');
+  wallet2.raw()[uid2].pts = 5000; // 前面买框已经花掉大半，徽章单独补足余额
+  wallet2.apply({ id: 'buy-4', uid: uid2, kind: 'buy', item: 'badge_wave' });
+  wallet2.apply({ id: 'equip-4', uid: uid2, kind: 'equip', item: 'badge_wave', slot: 'badge' });
+  ok(wallet2.snapshot(uid2).equip.badges.includes('badge_wave'), 'W3 徽章可以戴上');
+  ok(wallet2.apply({ id: 'unequip-2', uid: uid2, kind: 'unequip', item: 'badge_wave', slot: 'badge' }).ok
+    && !wallet2.snapshot(uid2).equip.badges.includes('badge_wave'),
+  'W3 背包卸下徽章：只摘指定那一枚');
   wallet2.raw()[uid2].pts = 10000;
   ok(wallet2.apply({ id: 'buy-3', uid: uid2, kind: 'buy', item: 'jet_volt' }).ok
     && wallet2.snapshot(uid2).inv.jet_volt === 1,

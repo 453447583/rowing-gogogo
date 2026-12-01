@@ -11,6 +11,22 @@ import { buildSurfacePalace } from './SurfacePalace.js';
 
 const marineModelCache = new Map();
 
+/**
+ * 把「归一化整数属性」的原始值还原成真实浮点。
+ * three 里普通 BufferAttribute 的 getX() 不做反归一化（只有交错属性会），
+ * 所以手写一份：int8/int16/int32 按 [-1,1] 映射，无符号按 [0,1] 映射。
+ */
+function denormValue(v, arr) {
+  if (arr instanceof Float32Array) return v;
+  if (arr instanceof Int8Array) return Math.max(v / 127, -1);
+  if (arr instanceof Uint8Array) return v / 255;
+  if (arr instanceof Int16Array) return Math.max(v / 32767, -1);
+  if (arr instanceof Uint16Array) return v / 65535;
+  if (arr instanceof Int32Array) return Math.max(v / 2147483647, -1);
+  if (arr instanceof Uint32Array) return v / 4294967295;
+  return v;
+}
+
 // 蹭墙助滑的切向速度下限（m/s）。船头斜顶在护栏上、玩家还给着油门时，
 // 沿墙那一份速度至少补到这里，读起来是"贴着墙滑过去"而不是"贴死在原地"。
 // 6m/s ≈ 巡航极速的 1/5，不会变成"蹭墙更快"。
@@ -827,11 +843,27 @@ export class Track {
             // 回程末段（188~206）从洞口外侧擦过，仍然只切这一段。
             if (def.returnBank) this.#cutBakedFromCorridor(o, 188, 206);
           } else if (def.returnBank && /^cave_mushrooms/i.test(o.name || '')) {
-            this.#clearBakedOverCorridor(o, 86, 206, 'push');
+            // 2026-11-30 用户反馈「隧道里的蘑菇没了、但碰撞还在」——根因就在这一行。
+            // 这批蘑菇的 position 属性是 **int16 归一化**（glTF 量化导出，见 cave_props.glb
+            // 的 POSITION accessor），而 #clearBakedOverCorridor('push') 会把浮点局部坐标
+            // 用 setXYZ 直接写进去：0.007 写进 Int16Array 立刻截断成 0，全部顶点被拉回
+            // 局部原点 —— 13 棵蘑菇在洞里塌成一坨黑色尖片（远看像浮着的阴影）。
+            // 碰撞读的是 baked-track.js 的 obstacles，与 GLB 无关，所以"能撞到、看不到"。
+            // 现在是「先反量化成 Float32 再改」，见 #floatifyGeo；这批蘑菇本来就在
+            // 航道两侧（就是碰撞点），不需要再往外推，直接不推。
           }
-          // 水面：直接借用主游戏 Water 的 ShaderMaterial → 波浪/天光/配色与海面完全一致
+          // 水面：借用主游戏 Water 的 ShaderMaterial → 波浪/天光/配色与海面一致。
+          // ⚠️ 2026-11-30 根因（探针实拍归因）：烘焙水面网格在 GLB 里被节点缩放到
+          // 真实尺寸（约 140×），而 Water 的顶点着色器在**物体空间**叠加浪高/艇扰。
+          // 浪高被同一层缩放放大上百倍（0.5m 浪 → 70m），整片水翻成几十米高的
+          // "冰墙 / 水幕" 挂在赛道上方，随浪起伏闪动 —— 就是玩家截图里
+          // "地图上面乱七八糟、一直有阴影、乱码一直漂浮"。
+          //   ① 山洞 / 阶梯 / 云端这三片 GLB 水面是旧走线残留（塔已程序化重建），
+          //      且都跨在赛道头顶，直接隐藏；洞内水位由主海面 Water（y=0）覆盖。
+          //   ② 森林 / 回程水面在 y≈0，保留视觉效果，但换成"关掉浪高"的克隆材质。
           const nmLow = (o.name || '').toLowerCase();
           if (/cloud_water|forest_water|stairs_water|cave_water|return_water/.test(nmLow)) {
+            if (/^(cave|cloud|stairs)_water$/.test(nmLow)) { o.visible = false; return; }
             if (nmLow === 'return_water' && def.returnBank) {
               // 回程水面收窄到石堤内沿（门 86..最后一门），消掉摊在白堤外的 34m 耳朵
               const from = def.returnBank.from ?? 86;
@@ -846,13 +878,22 @@ export class Track {
             }
             const wm = this.#findGameWaterMaterial();
             if (wm) {
-              o.material = wm;
+              const wm2 = wm.clone();
+              if (wm2.uniforms) {
+                // 时间 uniform 共享（水面仍有流动感）；浪高/艇扰归零，平面不再被放大成墙
+                wm2.uniforms.uTime = wm.uniforms.uTime;
+                if (wm2.uniforms.uWaveScale) wm2.uniforms.uWaveScale.value = 0;
+                if (wm2.uniforms.uBoats?.value) {
+                  wm2.uniforms.uBoats.value = wm2.uniforms.uBoats.value.map(() => new THREE.Vector4(0, 0, 0, 0));
+                }
+              }
+              o.material = wm2;
               // 水面和岸带在 11m 处几乎贴在一起，深度值打到同一位面 →
               // 远处整条沙滩"若隐若现"，看着像显卡坏了。把水面往深度里推一点。
-              wm.polygonOffset = true;
-              wm.polygonOffsetFactor = -1.5;
-              wm.polygonOffsetUnits = -3;
-              wm.needsUpdate = true;
+              wm2.polygonOffset = true;
+              wm2.polygonOffsetFactor = -1.5;
+              wm2.polygonOffsetUnits = -3;
+              wm2.needsUpdate = true;
               o.castShadow = false;
               o.receiveShadow = false;
               o.frustumCulled = false;
@@ -965,6 +1006,42 @@ export class Track {
   }
 
   /**
+   * 改写顶点前先把「量化属性」换成普通 Float32 —— 这套 GLB 的地形/道具是 glTF 量化导出：
+   * position 多为 int16 归一化、uv 为 uint8/uint16 归一化。往这种 BufferAttribute
+   * 里 `setXYZ(浮点)` 会被整数缓冲区截断（0.007 → 0），顶点整片塌回局部原点，
+   * 渲染出来就是一坨贴在场景里的黑片 —— 2026-11-30「隧道蘑菇消失」就是这么来的。
+   *
+   * 因此凡是 `#narrowBakedWaterToBank / #trimBakedCorridor / #cutBakedFromCorridor /
+   * #clearBakedOverCorridor` 这类就地改几何的方法，一律改从这里取 position，
+   * 顺带把 normal 也反量化（否则随后的 computeVertexNormals 会往 int8 里写浮点）。
+   */
+  #floatifyGeo(geo) {
+    if (!geo || !geo.attributes || !geo.attributes.position) return null;
+    const conv = (name) => {
+      const a = geo.attributes[name];
+      if (!a) return;
+      // 已经是普通 Float32 的属性就不用动
+      if (!a.normalized && !a.isInterleavedBufferAttribute) return;
+      const sz = a.itemSize;
+      const arr = new Float32Array(a.count * sz);
+      for (let i = 0; i < a.count; i++) {
+        if (a.isInterleavedBufferAttribute) {
+          // 交错属性：getX/Y/Z 内部会按 normalized 反归一化
+          arr[i * sz] = a.getX(i);
+          if (sz > 1) arr[i * sz + 1] = a.getY(i);
+          if (sz > 2) arr[i * sz + 2] = a.getZ(i);
+        } else {
+          for (let c = 0; c < sz; c++) arr[i * sz + c] = denormValue(a.array[i * sz + c], a.array);
+        }
+      }
+      geo.setAttribute(name, new THREE.BufferAttribute(arr, sz));
+    };
+    conv('position');
+    conv('normal');
+    return geo.attributes.position;
+  }
+
+  /**
    * 把烘焙水面横向压回石堤内沿（秘境漂流回程段专用）。
    *
    * 2026-11-18：return_water 是按老控制点烘的，中线两侧各有一圈顶点伸到 34m，
@@ -975,7 +1052,7 @@ export class Track {
    */
   #narrowBakedWaterToBank(mesh, fromGate, toGate) {
     const geo = mesh.geometry;
-    const pos = geo && geo.attributes && geo.attributes.position;
+    const pos = this.#floatifyGeo(geo);
     if (!pos) return 0;
     const limit = Math.max(2, this.gateWidth - 0.4);
     mesh.updateMatrixWorld(true);
@@ -1007,7 +1084,7 @@ export class Track {
    */
   #trimBakedCorridor(mesh) {
     const geo = mesh.geometry;
-    const pos = geo && geo.attributes && geo.attributes.position;
+    const pos = this.#floatifyGeo(geo);
     if (!pos) return;
     const N = this.gates.length;
     const HW = this.gateWidth;
@@ -1050,7 +1127,7 @@ export class Track {
    */
   #cutBakedFromCorridor(mesh, fromGate, toGate) {
     const geo = mesh.geometry;
-    const pos = geo && geo.attributes && geo.attributes.position;
+    const pos = this.#floatifyGeo(geo);
     if (!pos) return 0;
     const N = this.gates.length;
     const PAD = this.gateWidth + 1.6;
@@ -1100,10 +1177,15 @@ export class Track {
    *     差 8~18m），所以抬成岩檐也不行：镜头会整个埋进岩体里，屏幕一片黑。
    *     压到水下后走廊看得到水，被拉出来的三角面沉在水下看不见。
    *   · `push`（蘑菇这类小件）：沿离开中心线的方向推到走廊外，小物件看不出形变。
+   *
+   * ⚠ 2026-11-30 起**留作工具方法，当前无调用点**：最后那个用户是 `cave_mushrooms`
+   * 的 `push`，而这批蘑菇的 position 是 int16 归一化 —— 往里面写浮点会把整棵蘑菇
+   * 塌成一个黑片（"蘑菇没了、碰撞还在"就是这么来的）。蘑菇本来就在航道两侧，
+   * 已改为不推。以后若有新网格要复用本方法，务必先从 `#floatifyGeo()` 拿 position。
    */
   #clearBakedOverCorridor(mesh, fromGate, toGate, mode = 'lift') {
     const geo = mesh.geometry;
-    const pos = geo && geo.attributes && geo.attributes.position;
+    const pos = this.#floatifyGeo(geo);
     if (!pos) return 0;
     const N = this.gates.length;
     const PAD = this.gateWidth + 2.2;

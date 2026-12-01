@@ -14,6 +14,9 @@ import { SkyTowerShrinkRun } from './SkyTowerShrinkRun.js';
 import { SkyTowerCrystalRun } from './SkyTowerCrystalRun.js';
 import { SkyTowerPaintRun } from './SkyTowerPaintRun.js';
 import { SkyTowerCrownRun } from './SkyTowerCrownRun.js';
+import { SkyTowerFall } from './SkyTowerFall.js';
+// 看台内壁的几何参数从这里取，保证碰撞和视觉共用同一份数字
+import { arenaStandWall } from './ArenaStadium.js';
 // 第 3 层道具栏图标/名称/说明直接取道具赛那张表（HUD 三条槽用的是同一份结构）
 import { ITEM_DEFS } from './Items.js';
 // 2026-11-28 天梯专属 BGM / 事件音（攀爬循环 + 终局 + 升降门）
@@ -141,7 +144,7 @@ export class SkyTowerMode {
         id: e.id, name: e.name || e.id, ai: !!e.ai, avatar: e.avatar || '',
         team: e.team || '',
         style: e.style || null,
-        score: 0, layerPts: new Map(), cargo: [], layer: 0, alive: true,
+        score: 0, layerPts: new Map(), cargo: [], layer: 0, alive: true, falls: 0,
         energy: R.DASH_ENERGY_MAX, overheat: 0, dashTimes: [], ramCd: 0,
         respawn: 0, invuln: 0, pushCd: 0,
       });
@@ -150,6 +153,29 @@ export class SkyTowerMode {
     this.ids = this.order.map((e) => e.id).slice(0, this.teamMode ? 6 : 3);
     // BOSS 层「伤害 → 赋分」的已发放分（按累计伤害取整，零头不丢）
     this.bossAwarded = new Map();
+
+    // 2026-11-30 出界落水演出（视觉版）：房主唯一权威，客机先本地预测再对齐房主 payload。
+    // 实例放在这里是因为它需要 players / boats / ids 全部就位。
+    this.fall = new SkyTowerFall({
+      boats: this.boats,
+      players: this.players,
+      fx: this.fx,
+      myId: this.myId,
+      isHost: this.isHost,
+      solo: this.solo,
+      // 竞技场看台内壁：边界 r 取自天梯 arena（88），和 Game 建看台时用同一个值
+      wall: arenaStandWall(this.arena?.boundary?.r ?? 88),
+      netSend: (msg) => this.#netEvent(msg),
+      onToast: (m) => this.onToast(m),
+      onRespawn: () => this.onRespawn?.(),
+      // 入水扣分：只有房主 / solo 真的改分，客机只收 towerScore 的绝对值
+      onSplash: (id, layer) => this.#onWaterSplash(id, layer),
+      // 结算用：确认落水/掉层各记一次，房主与客机都按权威 Start 累计同一口径
+      onFallCount: (id) => {
+        const p = this.players.get(id);
+        if (p) p.falls = (p.falls || 0) + 1;
+      },
+    });
 
     // 第 3 层：道具箱大乱斗（复用道具赛的 ItemManager，见 SkyTowerItemRush 顶部注释）
     this.itemRush = new SkyTowerItemRush(this.scene, {
@@ -639,7 +665,8 @@ export class SkyTowerMode {
     p.energy = Math.min(R.DASH_ENERGY_MAX, p.energy + R.DASH_REGEN * dt);
     p.overheat = Math.max(0, p.overheat - dt);
     p.ramCd = Math.max(0, p.ramCd - dt);
-    p.invuln = Math.max(0, p.invuln - dt);
+    // invuln 不在这里递减：远端艇不跑 #driveOne，放在这里会让房主/客机
+    // 对同一个人的无敌时间各算各的。统一挪到 update() 里按玩家表全量递减。
     const now = performance.now() / 1000;
     p.dashTimes = p.dashTimes.filter((t) => now - t <= R.DASH_WINDOW);
 
@@ -793,13 +820,16 @@ export class SkyTowerMode {
     if (this.phase !== 'fight') return;
     const id = [...this.boats.entries()].find(([, b]) => b === boat)?.[0];
     if (!id) return;
+    // 落水演出中的船不参与撞击/掉货/推人：它的位姿由动画独占，
+    // 此时改 vel 或掉货会让两端结算分叉。
+    if (boat.towerFall) return;
     const p = this.players.get(id);
     if (!p || p.ramCd > 0 || p.overheat > 0) return;
     for (const otherId of this.ids) {
       if (otherId === id) continue;
       const ob = this.boats.get(otherId);
       const op = this.players.get(otherId);
-      if (!ob || !op) continue;
+      if (!ob || !op || ob.towerFall) continue;
       // 不同层的船撞不到
       if (Math.abs((ob.pos.y || 0) - (boat.pos.y || 0)) > 5) continue;
       const d = Math.hypot(ob.pos.x - boat.pos.x, ob.pos.z - boat.pos.z);
@@ -839,6 +869,9 @@ export class SkyTowerMode {
   update(dt, elapsed = 0) {
     if (this.disposed) return;
     this.scenery.update(dt);
+    // 落水演出：安全点采样 + 两端同一套位姿公式。放在所有阶段之前，
+    // 免得过场/结算期间已经有状态在播却被跳过，船停在半空。
+    this.fall.update(dt, elapsed);
 
     // 开场流程
     if (this.phase === 'intro') {
@@ -902,7 +935,12 @@ export class SkyTowerMode {
     // ---- fight ----
     this.timeLeft -= dt;
     this.fightTime += dt;
-    for (const p of this.players.values()) p.pushCd = Math.max(0, p.pushCd - dt);
+    // 无敌时间按玩家表全量递减（含远端艇）：落水回场两端用同一份 End，
+    // 计时口径必须一致，否则房主显示 1.5s、客机已经归零。
+    for (const p of this.players.values()) {
+      p.pushCd = Math.max(0, p.pushCd - dt);
+      p.invuln = Math.max(0, p.invuln - dt);
+    }
     // 只有「本层正在比赛」时才把船喂给该层小游戏；过场/等上楼/上楼途中一律空表，
     // 这样不会在规则过场里偷偷计分，也不会在上一层结算后继续刷分。
     const live = this.layerPhase === 'round' ? this.layerIndex : -1;
@@ -918,6 +956,7 @@ export class SkyTowerMode {
     this.#updatePaint(dt, live === 8);
     this.#updateCrown(dt, live === 9);
     this.#updateRespawns(dt);
+    this.#watchRemoteFalls();
     this.#checkPickups();
     this.#checkDeposit();
     // 逐层状态机：等全员 → 过场 → 比赛 → 清场开门 → 上一层
@@ -1425,6 +1464,8 @@ export class SkyTowerMode {
     const id = [...this.boats.entries()].find(([, b]) => b === boat)?.[0];
     const p = this.players.get(id);
     if (!p || !p.alive) return;
+    // 落水演出期间船仍在平台半径外：跳过，否则每帧都会再触发一次（重复扣分/重复动画）
+    if (boat.towerFall) return;
     const L = layer | 0;
     // 第 7 层缩圈有自己的"掉圈扣里程 + 抓回安全圈"口径，保持原样
     if (L === R.SHRINK.LAYER) {
@@ -1433,8 +1474,74 @@ export class SkyTowerMode {
     }
     // 皇冠层：持冠者出界先把皇冠留在原地
     if (L === R.CROWN.LAYER) this.crown?.noteFall(id);
-    // 其余所有楼层统一：不掉层、不落水、不淘汰，只把船重置回本层内侧
-    this.#resetOnLayer(id, p, boat, L);
+    // 开场/结算阶段仍走原来的瞬时重置：那些阶段没有比赛，落水动画只会拖住流程
+    if (this.phase !== 'fight') {
+      this.#resetOnLayer(id, p, boat, L);
+      return;
+    }
+    // 房主和客机都用同一份 payload 跑同一个公式；差异只在"谁先发现"：
+    // 房主发现→广播 Start；客机先发现→本地预测 + 补报，收到房主 Start 后带着相位对齐。
+    const spec = {
+      id, layer: L,
+      x: boat.pos.x, y: boat.pos.y, z: boat.pos.z,
+      vx: boat.vel.x, vz: boat.vel.y, h: boat.heading,
+      safe: this.fall.safePoint(id, L),
+      duration: SkyTowerFall.duration(L),
+    };
+    if (this.solo) {
+      this.fall.start(spec, false);
+    } else if (this.isHost) {
+      this.fall.announceStart(this.fall.start(spec, false));
+    } else {
+      this.fall.requestStart(this.fall.start(spec, true));
+    }
+  }
+
+  /** 房主兜底：客机的 towerFallReq 丢了也能从快照发现自己在往下掉 */
+  #watchRemoteFalls() {
+    if (!this.isHost || this.solo || this.phase !== 'fight') return;
+    for (const [id, boat] of this.boats) {
+      if (id === this.myId || boat.towerFall) continue;
+      const p = this.players.get(id);
+      if (!p || !p.alive || p.ai) continue;
+      const L = p.layer | 0;
+      if (boat.pos.y > layerY(L) - 2) continue;
+      if (Math.hypot(boat.pos.x, boat.pos.z) <= layerRadius(L) + 2) continue;
+      // 用客机当前快照当起点；客机收到 Start 后会带着自己已有相位对齐，不会弹回去
+      this.fall.announceStart(this.fall.start({
+        id, layer: L,
+        x: boat.pos.x, y: boat.pos.y, z: boat.pos.z,
+        vx: boat.vel.x, vz: boat.vel.y, h: boat.heading,
+        safe: this.fall.safePoint(id, L),
+        duration: SkyTowerFall.duration(L),
+      }, false));
+    }
+  }
+
+  /**
+   * 入水那一刻扣分（2026-11-30 数值版）。
+   * 房主是唯一权威：他自己落水就直接扣，客机落水也由房主扣；客机本地预测只播动画，
+   * 不碰分数，等 towerScore 带绝对值回来覆盖。组队分就是队员个人分之和，
+   * 所以扣落水者 10 分 = 队伍总分 -10，不需要再单独记一份队伍分。
+   */
+  #onWaterSplash(id, layer) {
+    const p = this.players.get(id);
+    if (!p || !p.alive) return;
+    if (!this.isHost && !this.solo) return;
+    const penalty = R.FALL.SCORE_PENALTY;
+    p.score -= penalty;
+    // 结算页的「各层得分明细」也要看得到这一笔，否则总分对不上明细
+    const L = layer | 0;
+    p.layerPts.set(L, (p.layerPts.get(L) || 0) - penalty);
+    if (this.isHost && !this.solo) {
+      this.#netEvent({ t: 'towerScore', id, s: p.score, fallPenalty: 1 });
+    }
+    const me = this.players.get(this.myId);
+    if (id === this.myId) {
+      this.onToast(`💦 落水 -${penalty} 分`);
+    } else if (this.teamMode && p.team && me?.team === p.team) {
+      this.onToast(`💦 队友落水 · 队伍 -${penalty} 分`);
+    }
   }
 
   // ---------------------------------------------------------------- 第 1 层：水球赛
@@ -2057,9 +2164,14 @@ export class SkyTowerMode {
     this.winner = sorted[0]?.id ?? null;
     const me = this.players.get(this.myId);
     // 结算消息带上到达层：服务器按「最高层优先」记天梯榜 + 发积分
+    // 结算页需要每人：各层得分 / 层第一次数 / 掉层+落水次数。
+    // 缩圈层（第 7 层）的掉圈走 SkyTowerShrinkRun 自己的计数，不在 SkyTowerFall 里，单独并入。
     const scores = sorted.map((p) => ({
       id: p.id, name: p.name, score: p.score, ai: p.ai,
       layer: (p.layer || 0) + 1, team: p.team || '',
+      layerPts: Object.fromEntries(p.layerPts),
+      layerWins: layerWins.get(p.id) || 0,
+      falls: (p.falls || 0) + (this.shrink?.fallsOf(p.id) || 0),
     }));
     const layer = scores.reduce((m, s) => Math.max(m, s.layer || 1), 1);
 
@@ -2070,6 +2182,7 @@ export class SkyTowerMode {
     if (this.teamMode) {
       const rows = ['blue', 'red'].map((team) => {
         const list = sorted.filter((p) => p.team === team);
+        const top = [...list].sort((a, b) => b.score - a.score)[0];
         return {
           team,
           name: this.teamNames[team] || (team === 'blue' ? '蓝队' : '红队'),
@@ -2077,6 +2190,10 @@ export class SkyTowerMode {
           wins: list.reduce((s, p) => s + (layerWins.get(p.id) || 0), 0),
           topLayer: list.reduce((m, p) => Math.max(m, p.layer || 0), 0),
           ids: list.map((p) => p.id),
+          // 队伍面板：成员明细 + 全队掉落 + 队内积分最高者（房主/客机拿到的是同一份）
+          falls: list.reduce((s, p) => s + (p.falls || 0) + (this.shrink?.fallsOf(p.id) || 0), 0),
+          members: list.map((p) => ({ id: p.id, name: p.name, score: p.score, ai: !!p.ai })),
+          topPlayer: top ? { id: top.id, name: top.name, score: top.score } : null,
         };
       }).filter((t) => t.ids.length);
       rows.sort((a, b) => (b.score - a.score) || (b.wins - a.wins) || (b.topLayer - a.topLayer));
@@ -2097,6 +2214,9 @@ export class SkyTowerMode {
       winnerTeam,
       teamNames: this.teamNames,
       myTeam: me?.team || '',
+      // 统一用时口径：房主权威计时，客机只展示这份数据，避免各自算表出现不同秒数
+      elapsed: Math.max(0, Math.round(this.fightTime || 0)),
+      layerMax: layerCount(),
     };
     this.onEnd(data);
     // 原来只发 winner/winnerTeam，客机收到后既算不出榜单也弹不了结算页。
@@ -2373,7 +2493,15 @@ export class SkyTowerMode {
           ? (!!me?.team && me.team === d.winnerTeam)
           : this.myId === d.winner;
         if (me) {
-          d.score = me.score;
+          // 分数与各层明细一律以房主那份为准：客机本地可能有同步延迟，
+          // 不能让两端结算页出现不同分数 / 不同掉落次数。
+          const mine = (d.scores || []).find((s) => s.id === this.myId);
+          if (mine) {
+            me.score = mine.score;
+            d.score = mine.score;
+          } else {
+            d.score = me.score;
+          }
           d.myTeam = me.team || '';
         }
         this.onEnd(d);
@@ -2381,6 +2509,24 @@ export class SkyTowerMode {
         // 兼容旧房主（只发 winner/winnerTeam）：本地按自己的玩家表补算，不再回发
         this.#finish(false);
       }
+    } else if (e.t === 'towerFallReq') {
+      // 客机先发现出界：房主用客机同一份 payload 建权威状态，再回广播 Start。
+      // f 保持一致，客机收到后只确认、不重播（见 SkyTowerFall.applyStart）。
+      if (!this.isHost || this.solo) return;
+      const p = this.players.get(e.id);
+      if (!p || !p.alive || (p.layer | 0) !== (e.layer | 0)) return;
+      if (this.fall.has(e.id)) return;
+      this.fall.announceStart(this.fall.start({
+        id: e.id, f: e.f, layer: e.layer | 0,
+        x: e.x, y: e.y, z: e.z, vx: e.vx, vz: e.vz, h: e.h,
+        safe: e.safe, duration: e.duration,
+      }, false));
+    } else if (e.t === 'towerFallStart') {
+      // 房主是唯一权威，自己不接收别处的 Start
+      if (!this.isHost) this.fall.applyStart(e);
+    } else if (e.t === 'towerFallEnd') {
+      // 回场只认房主 End：客机绝不自己决定落点
+      this.fall.applyEnd(e);
     } else if (e.t === 'footBall') {
       if (e.hit) {
         // 客机的"我撞到球了"补报：只让房主接受，其他客机忽略（否则会把球画乱）。
@@ -2469,6 +2615,7 @@ export class SkyTowerMode {
     this.crystal?.dispose();
     this.paint?.dispose();
     this.crown?.dispose();
+    this.fall?.dispose();
     this.scenery?.dispose();
     this.arena?.dispose();
     if (this.cargoGroup) {
@@ -2495,6 +2642,9 @@ export const SKY_TOWER_NET_TYPES = [
   'towerDash', 'towerScore', 'towerOpen', 'towerEnd',
   // 2026-11-27 逐层赛制：房主广播当前层/阶段/倒计时；超时强拉；每个人落地广播
   'towerLayer', 'towerPull', 'towerLand',
+  // 2026-11-30 落水演出：客机补报 → 房主权威 Start → 房主 End（唯一回场信号）。
+  // 服务器 RELAY_TYPES 必须同步加这三条，局域网和线上同源 /ws 都走同一张表。
+  'towerFallReq', 'towerFallStart', 'towerFallEnd',
   // 第 1 层水球赛：球的位姿（房主 15Hz 广播）+ 进球
   'footBall', 'footGoal',
   // 第 2 层泡泡送包子：抢货 / 掉货 / 送达 / 泡泡生成与爆炸

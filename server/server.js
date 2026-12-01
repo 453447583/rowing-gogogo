@@ -60,6 +60,8 @@ const RELAY_TYPES = new Set([
   'towerDash', 'towerScore', 'towerOpen', 'towerEnd',
   // 2026-11-27 逐层赛制：房主广播层/阶段/倒计时、超时强拉、每人落地
   'towerLayer', 'towerPull', 'towerLand',
+  // 2026-11-30 落水演出：客机补报 / 房主权威 Start / 房主 End
+  'towerFallReq', 'towerFallStart', 'towerFallEnd',
   'footBall', 'footGoal',
   // 第 2 层泡泡送包子：抢货 / 掉货 / 送达 / 泡泡生成与爆炸
   'deliverGrab', 'deliverDrop', 'deliverScore', 'bubbleSpawn', 'bubblePop',
@@ -837,7 +839,14 @@ function sendWallet(p) {
  * 这里单独异步补发，welcome 不受影响。
  */
 function sendFreshWallet(p) {
-  wallet.refresh(true).catch(() => {}).finally(() => sendWallet(p));
+  wallet.refresh(true).catch(() => {}).finally(() => {
+    sendWallet(p);
+    // 2026-11-30：钱包是异步从家里权威端拉的，刚进房时 welcome/roster 里的
+    // style 很可能还是冷缓存（空的）→ 联机房间里左下角玩家行不显示头像框，
+    // 但小店拿到 wallet 后已经显示"已拥有"。刷新完补一条名单，让
+    // 自己和其他玩家都立刻拿到正确的外观（框 / 称号 / 徽章）。
+    try { broadcast(rosterPayload()); } catch { /* 房间还没建好，忽略 */ }
+  });
 }
 
 /** 外观状态随名单 / 榜单一起下发：客户端只负责画，不自己决定谁有什么框 */
@@ -1150,16 +1159,23 @@ function handleConnection(ws, req = null) {
     // ---- 积分钱包：查询 / 兑换 / 穿戴 / 非排位幸运券 ----
     // 钱包按 uid 记账，不按名字；所有扣款都在服务器校验余额，客户端只发物品 key。
     if (msg.t === 'walletGet') {
-      wallet.refresh().catch(() => {}).finally(() => sendWallet(me));
+      // 客户端 welcome / 重连时会主动来拿一次钱包（线上首包可能还是冷的）。
+      // 同一时刻名单里的 style 也是按旧快照算的，所以刷完钱包要补发名单，
+      // 否则会出现"小店显示已拥有、房间左下角却没有头像框"的错位。
+      wallet.refresh().catch(() => {}).finally(() => {
+        sendWallet(me);
+        try { broadcast(rosterPayload()); } catch { /* 忽略 */ }
+      });
       return;
     }
-    if (msg.t === 'shopBuy' || msg.t === 'shopEquip') {
+    if (msg.t === 'shopBuy' || msg.t === 'shopEquip' || msg.t === 'shopUnequip') {
       if (!me.uid) return;
       const buying = msg.t === 'shopBuy';
+      const unequipping = msg.t === 'shopUnequip';
       const op = {
-        id: newOpId(buying ? 'buy' : 'equip', me.uid),
+        id: newOpId(buying ? 'buy' : unequipping ? 'unequip' : 'equip', me.uid),
         uid: me.uid,
-        kind: buying ? 'buy' : 'equip',
+        kind: buying ? 'buy' : unequipping ? 'unequip' : 'equip',
         item: String(msg.item || '').slice(0, 32),
         slot: ['title', 'fx', 'paint', 'badge', 'nitroFx'].includes(String(msg.slot || '')) ? String(msg.slot) : 'frame',
         n: me.name,
@@ -1167,10 +1183,16 @@ function handleConnection(ws, req = null) {
       const res = wallet.apply(op, { localOnly: gameStore.kind === 'remote' });
       if (res.ok) {
         sendWallet(me);
-        sendTo(me, { t: 'toast', msg: buying ? '兑换成功，已放进背包' : '已装备' });
+        // 房间名单里带 style：换 / 卸外观之后，其他人也要立刻看到（不用等下一次准备/选艇）
+        broadcast(rosterPayload());
+        sendTo(me, {
+          t: 'toast',
+          msg: buying ? '兑换成功，已放进背包' : unequipping ? '已卸下' : '已装备',
+        });
       } else {
         const reason = res.reason === 'not-enough' ? '积分不够'
-          : res.reason === 'badge-full' ? '徽章最多同时戴 3 枚' : '兑换失败，请稍后再试';
+          : res.reason === 'badge-full' ? '徽章最多同时戴 3 枚'
+            : unequipping ? '卸下失败，请稍后再试' : '兑换失败，请稍后再试';
         sendTo(me, { t: 'toast', msg: reason });
       }
       return;

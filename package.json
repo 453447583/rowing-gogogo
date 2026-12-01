@@ -53,7 +53,8 @@
     "test:hex:summon": "node tests/hex_early_summon_probe.mjs",
     "test:hex": "node tests/hex_roguelite_probe.mjs",
     "test:hex:endless": "node tests/hex_endless_flow_probe.mjs",
-    "test:hex:newboss": "node tests/hex_new_boss_probe.mjs"
+    "test:hex:newboss": "node tests/hex_new_boss_probe.mjs",
+    "test:tower:fall": "node tests/sky_tower_fall.test.mjs"
   },
   "dependencies": {
     "mysql2": "^3.24.6",

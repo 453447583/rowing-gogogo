@@ -221,6 +221,27 @@ function buildGateLightGeometry() {
  * @param {object} opts.scoreProvider 每次轮询返回实时比分
  *   { myName, foeName, myScore, foeScore, myHp, foeHp, round, phase }，没有就显示占位版
  */
+/**
+ * 看台内壁的几何参数（视觉与碰撞共用同一份，避免各写一套数字）。
+ * 返回正 n 边形内壁：每个面的外法线 + 内切圆半径 innerR，
+ * 以及看台真实存在的高度区间 [bottomY, topY]。
+ */
+export function arenaStandWall(r) {
+  const rTarget = r + FRONT_GAP + STAND_DEPTH / 2;
+  const n = Math.max(10, Math.ceil(Math.PI / Math.atan((STAND_LENGTH - JOINT_OVERLAP) / (2 * rTarget))));
+  const ap = (STAND_LENGTH - JOINT_OVERLAP) / (2 * Math.tan(Math.PI / n));
+  return {
+    n,
+    innerR: ap - STAND_DEPTH / 2,   // 看台最前排所在的正多边形内切圆
+    depth: STAND_DEPTH,
+    bottomY: 0,                     // 看台从水面那层起（不是从 -6 的海面）
+    topY: ARENA_ROOF_Y,
+    bounce: 0.7,          // 撞内壁保速比例（用户选的中等手感）
+    roofBounce: 0.3,      // 从上方砸到看台顶的竖直回弹系数，别把船弹上天
+    maxBounces: 2,
+  };
+}
+
 export function createArenaStadium(scene, arenaDef, opts = {}) {
   const scoreProvider = opts.scoreProvider || null;
   const group = new THREE.Group();

@@ -46,7 +46,7 @@ export function sanitizeWalletOp(raw, { homeClock = false } = {}) {
   const uid = cleanUid(raw.uid);
   if (!id || !uid) return null;
   const kind = String(raw.kind ?? '');
-  if (!['grant', 'buy', 'useTicket', 'equip'].includes(kind)) return null;
+  if (!['grant', 'buy', 'useTicket', 'equip', 'unequip'].includes(kind)) return null;
   const op = {
     id, uid, kind,
     n: String(raw.n ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 12),
@@ -74,6 +74,15 @@ export function sanitizeWalletOp(raw, { homeClock = false } = {}) {
     if (slot === 'nitroFx' && SHOP_MAP[String(raw.item)]?.type !== 'nitroFx') return null;
     op.slot = slot;
     op.item = String(raw.item);
+  } else if (kind === 'unequip') {
+    // 卸下：单槽位不需要 item；徽章一次摘一枚，必须带 key（同 key 只出现一次）
+    const slot = String(raw.slot ?? '');
+    if (!['frame', 'title', 'fx', 'paint', 'badge', 'nitroFx'].includes(slot)) return null;
+    op.slot = slot;
+    if (slot === 'badge') {
+      if (!ITEM_RE.test(String(raw.item ?? ''))) return null;
+      op.item = String(raw.item);
+    }
   }
   return op;
 }
@@ -128,6 +137,7 @@ export function createWallet({ store, db }) {
       p.spent = (Number(p.spent) || 0) + cost;
       p.inv ||= {};
       p.inv[op.item] = (Number(p.inv[op.item]) || 0) + 1;
+      // 买完只进背包，穿不穿由玩家在「我的背包」里自己点（2026-11-30 用户口径）
       remember(p, op, `兑换 ${item.name} -${cost}`, localOnly);
     } else if (op.kind === 'useTicket') {
       p.inv ||= {};
@@ -152,6 +162,19 @@ export function createWallet({ store, db }) {
         p.equip[op.slot] = op.item;
       }
       remember(p, op, `装备 ${SHOP_MAP[op.item]?.name || op.item}`, localOnly);
+    } else if (op.kind === 'unequip') {
+      // 背包里的「取消装备」：单槽直接清空，徽章按 key 摘一枚
+      p.equip ||= { frame: '', title: '', fx: '', paint: '', nitroFx: '', badges: [] };
+      const key = op.slot === 'badge' ? op.item : (p.equip[op.slot] || '');
+      if (op.slot === 'badge') {
+        const list = Array.isArray(p.equip.badges) ? p.equip.badges : [];
+        const at = list.indexOf(op.item);
+        if (at >= 0) list.splice(at, 1);
+        p.equip.badges = list;
+      } else {
+        p.equip[op.slot] = '';
+      }
+      remember(p, op, `卸下 ${SHOP_MAP[key]?.name || '外观'}`, localOnly);
     }
 
     store?.writePlayer?.(op.uid, p, op);

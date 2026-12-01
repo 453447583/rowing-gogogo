@@ -9,6 +9,31 @@
 // 和其余图标同一处维护；AI 用 'bot' 那张，不再走 ART.bot。
 
 import { AVATAR_ART, AI_AVATAR_ROTATION } from './icons.js';
+import { SHOP_MAP } from '../data/shop.js';
+
+// 头像框 PNG 的实测几何：hole = 镂空直径 / 画布宽。
+// 框画布按 1/hole 放大，镂空正好套住头像 —— 商城预览、大厅选手行、榜单、比赛名次栏共用同一套算法。
+export const FRAME_GEO = {
+  frame_bronze: { hole: 0.555, art: 0.862 }, // 珊瑚浪花框
+  frame_silver: { hole: 0.527, art: 0.800 }, // 潮汐珍珠框
+  frame_gold: { hole: 0.482, art: 0.940 },   // 鎏金冲线框
+  frame_cyber: { hole: 0.587, art: 0.815 },  // 赛博霓虹框
+  frame_season: { hole: 0.536, art: 0.850 }, // 赛季限定框
+};
+
+/**
+ * 给任意头像 HTML 套上已装备的 PNG 框。
+ * 不传 frameKey（没装备 / AI / 老账号没图）时原样返回，不留空壳。
+ * 框覆盖在头像外层，不受头像容器 overflow:hidden 影响；CSS 见 index.html 的 .av-framed。
+ */
+export function framedAvatarHtml(innerHtml, frameKey, extraClass = '') {
+  const item = SHOP_MAP[frameKey];
+  const geo = FRAME_GEO[frameKey];
+  if (!item?.img || !geo) return innerHtml;
+  const scale = (1 / geo.hole).toFixed(4);
+  return `<span class="av-framed${extraClass ? ' ' + extraClass : ''}" style="--av-fs:${scale}">${innerHtml}`
+    + `<img class="av-frame" src="${esc(item.img)}" alt="" draggable="false"></span>`;
+}
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',

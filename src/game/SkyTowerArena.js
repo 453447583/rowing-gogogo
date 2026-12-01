@@ -157,6 +157,9 @@ export class SkyTowerArena {
       this.#advanceLift(boat, dt);
       return;
     }
+    // 落水演出中船仍在平台半径外：必须跳过边界判定，否则每帧重复触发 onFall；
+    // diveTargetY 也不能写回甲板高度（会把抛物线硬拽回平台上）。
+    if (boat.towerFall) return;
     const layer = boat.skyLayer ?? 0;
     const R = layerRadius(layer);
     const d = Math.hypot(boat.pos.x, boat.pos.z);

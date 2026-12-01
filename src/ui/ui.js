@@ -2,7 +2,7 @@ import { BOATS } from '../data/boats.js';
 import { HEX_CORES, HEX_RULES, HEX_HAZARDS, HEX_CARDS } from '../data/hexRun.js';
 import { MAPS, WEATHERS } from '../data/maps.js';
 import { getBoatWeapon } from '../data/boatWeapons.js';
-import { avatarMarkup } from './avatars.js';
+import { avatarMarkup, framedAvatarHtml } from './avatars.js';
 import { badgeChips } from './badges.js';
 import {
   ICONS, ITEM_ART, iconImg, setIcon, iconSrc,
@@ -972,7 +972,10 @@ export function renderLobby(roster, myId, hostId, lanIps, teamEditable = true, s
     const badgeHtml = badgeChips(acctStyle.badges);
     // 房间 / 大厅里的头像只做展示：换头像统一在初始界面的激流小店（右侧穿搭预览 / 选艇页小圆章），
     // 选手行再挂一个跳转入口会和商城重复，还容易被误点。
-    const face = `<div class="pavatar" style="box-shadow:0 0 0 2px ${frameColor}">${avatarMarkup(p.avatar, p.ai, p.id)}</div>`;
+    // 头像框 PNG 必须盖在头像外面：只画 frameColor 描边的话，珊瑚浪花 / 鎏金翅膀那些
+    // 有造型的框在房间选手行里等于完全没显示（商城预览却看得到，玩家会以为是 bug）。
+    const faceInner = `<div class="pavatar" style="box-shadow:0 0 0 2px ${frameColor}">${avatarMarkup(p.avatar, p.ai, p.id)}</div>`;
+    const face = framedAvatarHtml(faceInner, acctStyle.frame);
     row.innerHTML = `
       ${face}
       <div class="pname-wrap">
@@ -1425,9 +1428,14 @@ function ordinal(n) {
 function renderRankList(panel, list) {
   // 头像可能是一长串 dataURL：签名只取长度 + 尾巴，不每帧拼整张图
   // 道具图标也要进签名：吃到/用掉后名字名次都没变，但图标必须跟着刷新
+  const styleSig = (s) => {
+    const st = s.style || {};
+    return `${st.frame || ''}|${st.titleImg || ''}|${st.titleName || ''}|${st.fx || ''}|${
+      (Array.isArray(st.badges) ? st.badges : []).map((b) => (typeof b === 'string' ? b : b?.key || '')).join(',')}`;
+  };
   const sig = list.map((s) => `${s.rank}:${s.name}:${s.isMe ? 1 : 0}:${s.isHost ? 1 : 0}:${s.team || ''}:${
     s.avatar ? `${s.avatar.length}${s.avatar.slice(-8)}` : ''}${s.ai ? 'a' : ''
-    }:h${(s.items || []).map((it) => it?.name || '').join(',')}`).join('|');
+    }:h${(s.items || []).map((it) => it?.name || '').join(',')}:${styleSig(s)}`).join('|');
   if (sig === rankListSig) return;
   rankListSig = sig;
   panel.textContent = '';
@@ -1438,18 +1446,35 @@ function renderRankList(panel, list) {
     // 前三名前缀 1st/2nd/3rd 用金色徽章，其余用蓝灰徽章兜底
     badge.className = 'rank-medal' + (s.rank > 3 ? ' plain' : '');
     badge.textContent = ordinal(s.rank);
-    const face = document.createElement('span');
-    face.className = 'rank-avatar';
-    face.innerHTML = avatarMarkup(s.avatar, s.ai, s.id);
+    // 头像框 PNG 放在 .rank-avatar 外面：头像容器 overflow:hidden 会把框裁掉。
+    // .av-framed 只包住头像，框按 hole 放大后正好套在头像外圈。
+    const faceWrap = document.createElement('span');
+    faceWrap.innerHTML = framedAvatarHtml(
+      `<span class="rank-avatar">${avatarMarkup(s.avatar, s.ai, s.id)}</span>`, s.style?.frame,
+    );
+    const face = faceWrap.firstElementChild || faceWrap;
+    const st = s.style || {};
     const name = document.createElement('span');
-    name.className = 'rank-name';
+    name.className = 'rank-name' + (st.fx ? ` nfx ${st.fx}` : '');
+    if (st.fx) name.style.setProperty('--fx', st.fxColor || '#ffcf8b');
     // 组队赛制：名字前画队伍色圆点（蓝队 / 红队）
     if (s.team) {
       const dot = document.createElement('i');
       dot.className = 'rank-team-dot ' + (s.team === 'blue' ? 'blue' : 'red');
       name.appendChild(dot);
     }
-    name.appendChild(document.createTextNode(s.name || '玩家'));
+    // 称号字牌 + 徽章：比赛中也要跟着装备走，不能只在商城 / 大厅看得见
+    if (st.titleImg) {
+      name.insertAdjacentHTML('beforeend',
+        `<img class="rank-title-img" src="${escHtml(st.titleImg)}" alt="" title="${escHtml(st.titleName || '')}">`);
+    } else if (st.titleName) {
+      name.insertAdjacentHTML('beforeend', `<em class="rank-title-tag">${escHtml(st.titleName)}</em>`);
+    }
+    const nameTxt = document.createElement('span');
+    nameTxt.className = 'rank-name-txt';
+    nameTxt.textContent = s.name || '玩家';
+    name.appendChild(nameTxt);
+    name.insertAdjacentHTML('beforeend', badgeChips(st.badges));
     row.append(badge, face, name);
     // 名次栏右侧的持有道具（最多 3 件，横排）。只显示自己与同队的：
     // Game.js 已经按队伍过滤过，没资格看的玩家 items 是空数组。
@@ -1705,7 +1730,20 @@ function renderTowerExtras(d, on) {
   // 右上第一条：自己的名次条（名字 · 层数 · 本层战绩 + 总分圆标）
   const me = players.find((p) => p.me) || players[0];
   const prowTxt = $('th-prow-txt');
-  if (prowTxt) prowTxt.textContent = me ? `${me.name} · ${me.layer}层 · ${tail(me)}` : '玩家';
+  if (prowTxt) {
+    const st = me?.style || {};
+    prowTxt.classList.toggle('nfx', !!st.fx);
+    if (st.fx) {
+      prowTxt.classList.add(st.fx);
+      prowTxt.style.setProperty('--fx', st.fxColor || '#ffcf8b');
+    }
+    const title = st.titleImg
+      ? `<img class="th-title-img" src="${escHtml(st.titleImg)}" alt="" title="${escHtml(st.titleName || '')}">`
+      : st.titleName ? `<em class="th-title-tag">${escHtml(st.titleName)}</em>` : '';
+    prowTxt.innerHTML = me
+      ? `${title}${escHtml(me.name)} · ${me.layer}层 · ${escHtml(tail(me))}${badgeChips(st.badges)}`
+      : '玩家';
+  }
   const prowScore = $('th-prow-score');
   if (prowScore) prowScore.textContent = String(me?.score ?? 0);
 
@@ -1735,13 +1773,18 @@ function renderTowerExtras(d, on) {
   if (boards) {
     const others = players.map((p, i) => ({ p, rank: i + 1 })).filter((x) => !x.p.me);
     const sig = `${foot}${dlv}${rush}${boss}${thun}${defn}${shrk}${crw}|` + others.map(({ p, rank }) =>
-      `${rank}${p.name}${p.ai ? 1 : 0}${p.layer}${p.score}${tail(p)}`).join('|');
+      `${rank}${p.name}${p.ai ? 1 : 0}${p.layer}${p.score}${tail(p)}`
+      + `|${p.style?.titleImg || ''}|${p.style?.fx || ''}|${(p.style?.badges || []).map((b) => b.key || '').join(',')}`).join('|');
     if (boards.dataset.sig !== sig) {
       boards.dataset.sig = sig;
       boards.innerHTML = others.map(({ p, rank }) => {
         // 组队赛制下名字前面挂一个队伍色圆点，一眼分清队友/对手
         const dot = p.team ? `<i class="th-tdot ${p.team === 'blue' ? 'blue' : 'red'}"></i>` : '';
-        return `<div class="th-brow"><span>${dot}<i class="th-rank">${rank}</i>${escHtml(p.name)}${p.ai ? ' 🤖' : ''} · ${p.layer}层 · ${escHtml(tail(p))}</span><b>${p.score}</b></div>`;
+        const st = p.style || {};
+        const title = st.titleImg
+          ? `<img class="th-title-img" src="${escHtml(st.titleImg)}" alt="" title="${escHtml(st.titleName || '')}">`
+          : st.titleName ? `<em class="th-title-tag">${escHtml(st.titleName)}</em>` : '';
+        return `<div class="th-brow"><span class="${st.fx ? `nfx ${st.fx}` : ''}"${st.fx ? ` style="--fx:${escHtml(st.fxColor || '#ffcf8b')}"` : ''}>${dot}${title}<i class="th-rank">${rank}</i>${escHtml(p.name)}${p.ai ? ' 🤖' : ''} · ${p.layer}层 · ${escHtml(tail(p))}${badgeChips(st.badges)}</span><b>${p.score}</b></div>`;
       }).join('');
     }
   }
@@ -3051,42 +3094,164 @@ export function showArenaEnd(d) {
   });
 }
 
-/** 云端天梯结算：复用领奖面板骨架，列出各玩家累计入账分 */
+// ---------- 云端天梯结算 · 方案 C「云端皇冠」 ----------
+// 参考 settle_result_c.html：金冠标题 / 评级胶囊 / 雷达 / 榜单 / 三栏统计 / 彩虹返回。
+// 个人局只列个人维度；组队局双榜（队伍 + 全员个人），统计队伍与个人两套数据。
+const TR_CROWN_MINI = `<svg class="tr-crown-mini" viewBox="0 0 120 96" aria-hidden="true">
+  <path d="M10 74 L6 26 L34 46 L60 12 L86 46 L114 26 L110 74 Z" fill="#FFD34E" stroke="#8A5A08" stroke-width="6" stroke-linejoin="round"/>
+  <rect x="8" y="72" width="104" height="17" rx="6" fill="#FFE47A" stroke="#8A5A08" stroke-width="6"/>
+  <circle cx="6" cy="24" r="7" fill="#FFF3B0" stroke="#8A5A08" stroke-width="4"/>
+  <circle cx="60" cy="10" r="8" fill="#FFF3B0" stroke="#8A5A08" stroke-width="4"/>
+  <circle cx="114" cy="24" r="7" fill="#FFF3B0" stroke="#8A5A08" stroke-width="4"/>
+</svg>`;
+
+function trRadarHtml(sweepDeg) {
+  const C = 130, R = 104, rings = [30, 54, 78, 104];
+  const spoke = Array.from({ length: 8 }, (_, i) => {
+    const a = (Math.PI * 2 / 8) * i - Math.PI / 2;
+    return `<line x1="${C}" y1="${C}" x2="${(C + R * Math.cos(a)).toFixed(1)}" y2="${(C + R * Math.sin(a)).toFixed(1)}"
+      stroke="#BFE3F4" stroke-width="2.4" stroke-linecap="round"/>`;
+  }).join('');
+  const circles = rings.map((r) =>
+    `<circle cx="${C}" cy="${C}" r="${r}" fill="none" stroke="#BFE3F4" stroke-width="${r === R ? 4.4 : 2.4}"/>`).join('');
+  // 360° 时 SVG 弧首尾重合会退化成空图，满分直接画整圆
+  const sector = sweepDeg >= 359.5
+    ? `<circle cx="${C}" cy="${C}" r="${R}" fill="#FFE9A0" fill-opacity=".88" stroke="#FFD25A" stroke-width="2"/>`
+    : (() => {
+      const a1 = -Math.PI / 2, a2 = a1 + sweepDeg * Math.PI / 180;
+      const p = (a) => `${(C + R * Math.cos(a)).toFixed(1)},${(C + R * Math.sin(a)).toFixed(1)}`;
+      return `<path d="M${C},${C} L${p(a1)} A${R},${R} 0 ${sweepDeg > 180 ? 1 : 0} 1 ${p(a2)} Z"
+        fill="#FFE9A0" fill-opacity=".88" stroke="#FFD25A" stroke-width="2"/>`;
+    })();
+  return `<svg viewBox="0 0 260 260" role="img" aria-label="战报雷达">
+    <circle cx="${C}" cy="${C}" r="${R + 7}" fill="#FFFFFF" fill-opacity=".55"/>
+    <circle cx="${C}" cy="${C}" r="${R + 3.5}" fill="none" stroke="#A8D8EE" stroke-width="3"/>
+    ${circles}${sector}${spoke}
+    <circle cx="${C}" cy="${C}" r="7.5" fill="#FFFFFF" stroke="#9FD5EC" stroke-width="3"/>
+  </svg>`;
+}
+
+function trRowsHtml(list, opts = {}) {
+  return list.map((it, i) => {
+    const me = opts.meId !== undefined && it.id === opts.meId;
+    const extra = it.extra || (opts.showFalls ? `掉落 ${Number(it.falls) || 0} 次` : '');
+    return `<div class="tr-row ${me ? 'me' : 'other'}${i === 0 ? ' first' : ''}">
+      ${i === 0 ? TR_CROWN_MINI : ''}
+      <span class="badge tr-badge g${Math.min(i + 1, 4)}">${i + 1}</span>
+      <span class="tr-name">${escHtml(it.name)}</span>
+      ${extra ? `<span class="tr-extra">${escHtml(extra)}</span>` : ''}
+      <span class="tr-score">${Number(it.score) || 0}</span>
+    </div>`;
+  }).join('');
+}
+
+function trConfettiHtml() {
+  const colors = ['#FF8A8A', '#FFC46B', '#FFE07A', '#9BE08B', '#8BE3E6', '#9FBFF4', '#C9ADE8'];
+  return Array.from({ length: 22 }, (_, i) => {
+    const left = (i * 6.3 + Math.random() * 5) % 100;
+    const dur = 7 + Math.random() * 5;
+    const delay = -(Math.random() * 9);
+    const w = 6 + Math.random() * 6;
+    return `<span class="tr-confetti" style="left:${left.toFixed(1)}%;width:calc(${w.toFixed(1)}*var(--ru));
+      background:${colors[i % colors.length]};animation-duration:${dur.toFixed(1)}s;animation-delay:${delay.toFixed(1)}s"></span>`;
+  }).join('');
+}
+
+/** 云端天梯结算：全员都会收到同一份 data（房主 towerEnd 转发），按模式渲染两套维度 */
 export function showSkyTowerEnd(d) {
-  if (!d) { showBossEnd(null); return; }
-  const me = (d.scores || []).find((s) => s.id === (d.myId || 'me'));
-  const myScore = me?.score ?? d.score ?? 0;
-  // 组队模式：结算面板先给队伍总分（这是胜负依据），再列个人贡献
-  if (Array.isArray(d.teams) && d.teams.length) {
-    const names = d.teamNames || {};
-    const label = (t) => names[t] || (t === 'blue' ? '蓝队' : '红队');
-    const mine = d.myTeam ? d.teams.find((t) => t.team === d.myTeam) : null;
-    const foe = d.teams.find((t) => t.team !== d.myTeam) || d.teams[1] || d.teams[0];
-    const scoreText = mine && foe ? `${mine.score} : ${foe.score}` : `${d.teams[0]?.score ?? 0}`;
-    const lines = d.teams.map((t, i) =>
-      `${i + 1}. ${label(t.team)} — ${t.score} 分（${t.ids.map((id) => (
-        (d.scores || []).find((s) => s.id === id)?.name || id)).join('、')}）`);
-    if (mine) {
-      lines.push(`你所在的${label(mine.team)}：${mine.score} 分 · 个人贡献 ${myScore} 分`);
-    }
-    lines.push('第 1 层水球赛与第 10 层加冕按队伍计分，其余层按个人分累计');
-    showBossEnd({
-      victory: !!d.won,
-      title: d.won ? `🏆 ${label(d.winnerTeam)}获胜！` : '☁️ 本局结束',
-      grade: scoreText,
-      gradeWhenLost: scoreText,
-      lines,
-    });
-    return;
+  const root = $('tower-result');
+  if (!root) { showBossEnd(null); return; }
+  if (!d) { root.classList.add('hidden'); return; }
+
+  const scores = (Array.isArray(d.scores) ? [...d.scores] : [])
+    .sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+  const myId = d.myId || '';
+  const me = scores.find((s) => s.id === myId) || null;
+  const teams = Array.isArray(d.teams) && d.teams.length ? [...d.teams] : [];
+  const teamMode = !!d.teamMode && teams.length > 0;
+  const labelTeam = (t) => d.teamNames?.[t] || (t === 'blue' ? '蓝队' : '红队');
+  const myScore = me?.score ?? (Number(d.score) || 0);
+  const myTeamRow = teams.find((t) => t.team === (d.myTeam || me?.team)) || null;
+  const rating = teamMode ? (myTeamRow?.score ?? myScore) : myScore;
+  const title = teamMode
+    ? (d.won ? `${labelTeam(d.winnerTeam)}获胜！` : '本局结束')
+    : (d.won ? '天梯登顶！' : '本局结束');
+
+  root.classList.toggle('team-mode', teamMode);
+  const n = [...title].length;
+  root.style.setProperty('--tr-title-size', `calc(${n <= 5 ? 78 : n === 6 ? 70 : n === 7 ? 62 : 56}*var(--ru))`);
+  const tm = title.match(/^(.*?)([！!]+)$/);
+  $('tr-title').innerHTML = tm
+    ? `${escHtml(tm[1])}<span style="margin-left:calc(-12*var(--ru))">${escHtml(tm[2])}</span>`
+    : escHtml(title);
+  $('tr-rating').innerHTML = `评级 <b>${Number(rating) || 0}</b> 分`;
+
+  const topScore = Math.max(1, ...scores.map((s) => Number(s.score) || 0));
+  $('tr-radar').innerHTML = trRadarHtml(Math.max(12, Math.min(360, Math.round(360 * myScore / topScore))));
+
+  const teamBoard = $('tr-team-board');
+  if (teamMode) {
+    teams.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
+    teamBoard.classList.remove('hidden');
+    teamBoard.innerHTML = `<div class="tr-board-cap">队伍排名</div>` + trRowsHtml(teams.map((t) => ({
+      id: t.team, name: labelTeam(t.team), score: t.score || 0, falls: t.falls || 0,
+      extra: t.topPlayer ? `队内积分最多 ${t.topPlayer.name} ${t.topPlayer.score}` : '',
+    })), { meId: d.myTeam || me?.team });
+  } else {
+    teamBoard.classList.add('hidden');
+    teamBoard.innerHTML = '';
   }
-  const lines = (d.scores || []).map((s, i) =>
-    `${i + 1}. ${s.name}${s.ai ? '（AI）' : ''} — ${s.score} 分`);
-  showBossEnd({
-    victory: !!d.won,
-    title: d.won ? '🏆 天梯登顶！' : '☁️ 本局结束',
-    grade: `${myScore} 分`,
-    gradeWhenLost: `${myScore} 分`,
-    lines: lines.length ? lines : ['把货物带到顶层中央光环即可入账'],
+  $('tr-board').innerHTML = (teamMode ? '<div class="tr-board-cap">个人排名（全员）</div>' : '')
+    + trRowsHtml(scores, { meId: myId, showFalls: true });
+
+  const pts = me?.layerPts || {};
+  let bestLayer = -1, bestPts = 0;
+  for (const [layer, v] of Object.entries(pts)) {
+    if ((Number(v) || 0) > bestPts) { bestPts = Number(v); bestLayer = Number(layer); }
+  }
+  const myFalls = Number(me?.falls) || 0;
+  const myWins = Number(me?.layerWins) || 0;
+  const timeText = fmtTime(Math.max(0, Number(d.elapsed) || 0));
+  const cells = teamMode ? [
+    { label: '队伍积分最多', tone: 't-sky', value: myTeamRow?.topPlayer
+      ? `${labelTeam(myTeamRow.team)} · ${myTeamRow.topPlayer.name} ${myTeamRow.topPlayer.score} 分` : '暂无记录' },
+    { label: '队伍 / 个人掉落', tone: 't-lemon', value: `${myTeamRow?.falls || 0} 次 · 我 ${myFalls} 次` },
+    { label: '用时 / 层第一', tone: 't-berry', value: `${timeText} · 我 ${myWins} 次` },
+  ] : [
+    { label: '各层得分明细', tone: 't-sky', value: bestLayer >= 0
+      ? `最高第 ${bestLayer + 1} 层 +${bestPts} 分` : '暂无记录' },
+    { label: '掉落 / 最高层', tone: 't-lemon', value: `${myFalls} 次 · 第 ${d.layer || me?.layer || 1} 层` },
+    { label: '用时 / 层第一', tone: 't-berry', value: `${timeText} · ${myWins} 次` },
+  ];
+  $('tr-stats').innerHTML = cells.map((c) => `
+    <div class="tr-cell"><div class="tr-cell-h"><i class="${c.tone}"></i>${escHtml(c.label)}</div>
+    <div class="tr-cell-v${c.value === '暂无记录' ? ' dim' : ''}">${escHtml(c.value)}</div></div>`).join('');
+
+  const layerCount = Math.max(1, Number(d.layerMax) || 10);
+  $('tr-layers').innerHTML = Array.from({ length: layerCount }, (_, i) => {
+    const v = Number(pts[i] ?? pts[String(i)] ?? 0) || 0;
+    return `<div class="tr-layer${v > 0 ? ' hot' : ' zero'}"><b>${i + 1}层</b><span>${v > 0 ? `+${v}` : '-'}</span></div>`;
+  }).join('');
+
+  const conf = $('tr-confetti');
+  if (!conf.childElementCount) conf.innerHTML = trConfettiHtml();
+  root.classList.remove('hidden');
+}
+
+// 天梯结算「返回大厅」复用老板按钮已接好的链路（单人回主菜单 / 房主广播 backLobby）
+{
+  const btn = $('btn-tower-result-back');
+  if (btn) btn.addEventListener('click', () => {
+    const root = $('tower-result');
+    if (!root || root.classList.contains('hidden')) return;
+    root.classList.add('hidden');
+    const lobby = $('btn-boss-lobby');
+    if (lobby) lobby.click();
+  });
+  window.addEventListener('keydown', (e) => {
+    const root = $('tower-result');
+    if (!root || root.classList.contains('hidden')) return;
+    if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); $('btn-tower-result-back')?.click(); }
   });
 }
 
@@ -3371,7 +3536,7 @@ export function renderResults(containerId, results, myId, opts = {}) {
       <span class="nr-medal">${medal}</span>
       <span class="nr-name">${dot}${r.style?.titleImg
         ? `<img class="nr-title-img" src="${escHtml(r.style.titleImg)}" alt="${escHtml(r.style.titleName || '')}" title="${escHtml(r.style.titleName || '')}">`
-        : r.style?.titleName ? `<i class="nr-title-tag">${escHtml(r.style.titleName)}</i>` : ''}${escHtml(r.name || '玩家')}${r.ai ? '<i class="nr-ai">AI</i>' : ''}</span>
+        : r.style?.titleName ? `<i class="nr-title-tag">${escHtml(r.style.titleName)}</i>` : ''}${escHtml(r.name || '玩家')}${r.ai ? '<i class="nr-ai">AI</i>' : ''}${badgeChips(r.style?.badges)}</span>
       <span class="nr-boat">${escHtml(boat ? boat.name : '—')}</span>
       <span class="nr-val">${time}</span>
       <span class="nr-val">${best}</span>

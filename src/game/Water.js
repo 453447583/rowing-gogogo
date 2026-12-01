@@ -498,6 +498,19 @@ export class Water {
           // 旧写法会再多叠一次 uCenter=(350,200) → 相位错位，浪峰可高出起点线 3m
           // 把黑白格整块盖住。用 modelMatrix 对两者都正确。
           vec2 wpos = (modelMatrix * vec4(position, 1.0)).xz;
+          // 模型缩放归一化 —— 2026-11-30「乱码阴影一直浮动」的根因就在这里。
+          // 秘境漂流的 GLB 水面网格是「Blender 里的小坐标 + 节点放大」导出的：
+          // 洞内/云端/阶梯/森林/回程这几片的节点缩放是 118~411×。下面的浪高
+          // 是按**米**算的（晴天总振幅约 0.9m），直接加到 object space 的 pos.y
+          // 上，最后还会被 modelMatrix 再乘一次缩放 —— 0.9m 的浪当场变成
+          // 127~370m 的水幕，整片水面翻到赛道头顶，随浪周期起伏、随镜头左右飘，
+          // 玩家看到的就是「地图上乱七八糟的阴影/乱码一直在浮动」。
+          // 主水面 mesh 的缩放是 1，除以 1 像素级等价，不会有任何副作用；
+          // 被缩放的网格则回到正确尺度（浪高永远是 0.9m，不是 0.9×scale）。
+          // 这是根治：以后任何新 GLB 水面直接复用本材质都不会再翻成墙，
+          // 不用像 Track.#buildBaked 那样逐个网格去隐藏/关浪补丁。
+          float mScaleXZ = max(max(length(modelMatrix[0].xyz), length(modelMatrix[2].xyz)), 1e-4);
+          float mScaleY = max(length(modelMatrix[1].xyz), 1e-4);
           float h = 0.0;
           float dhx = 0.0;   // ∂h/∂x
           float dhz = 0.0;   // ∂h/∂z
@@ -523,8 +536,8 @@ export class Water {
           dhz *= uWaveScale;
           crest *= uWaveScale;
 
-          pos.x += disp.x * uWaveScale;
-          pos.z += disp.y * uWaveScale;
+          pos.x += disp.x * uWaveScale / mScaleXZ;
+          pos.z += disp.y * uWaveScale / mScaleXZ;
 
           // 艇扰动波：向外扩散的环形波，随距离衰减
           float turb = 0.0;
@@ -542,7 +555,8 @@ export class Water {
             turb += exp(-d * 0.30) * b.z * 0.8;
           }
 
-          pos.y += h;
+          // 同上：浪高是世界尺度（米），除以节点 Y 缩放才能得到正确的 object space 位移
+          pos.y += h / mScaleY;
           vHeight = h;
           vCrest = crest;
           vTurb = turb;

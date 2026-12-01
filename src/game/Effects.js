@@ -2,6 +2,11 @@
 // 依赖 public/effekseer/effekseer.min.js + effekseer.wasm（1.70e）
 // 特效资源在 public/effects/（含外置纹理，须保持相对目录结构）
 
+// 2026-11-30 用户要求：Simple_Ring_Shape2.efkefc（蓝白圆筒受击圈）在所有模式全部禁用。
+// 保留 hit / mine 这两个名字是为了让旧调用点静默 no-op；不再加载这段素材，
+// 即使以后有人把 FX_DEFS 补回来，下面的 DISABLED_FX 也会拦住播放。
+const DISABLED_FX = new Set(['hit', 'mine']);
+
 // 特效清单：name → { url, scale }
 // scale：加载缩放（特效原尺寸按几十米的场景制作，需缩小适配赛艇）
 export const FX_DEFS = {
@@ -11,7 +16,6 @@ export const FX_DEFS = {
   tornado:   { url: '/effects/Version16/ForceFieldTornado.efkefc', scale: 0.4 },        // 漩涡
   explosion: { url: '/effects/Basic/Simple_Turbulence_Fireworks.efkefc', scale: 0.5 },  // 爆炸（炸弹/闪电）
   ring:      { url: '/effects/Basic/Simple_Ring_Shape1.efkefc', scale: 0.5 },           // 冲击环（拾取/命中）
-  hit:       { url: '/effects/Basic/Simple_Ring_Shape2.efkefc', scale: 0.5 },           // 导弹命中
 };
 
 function effectScaleValue(scale) {
@@ -44,12 +48,10 @@ Object.assign(FX_DEFS, {
   tornado:  { url: '/effects/Version16/ForceFieldTornado.efkefc', scale: 0.4 },
   explosion:{ url: '/effects/Basic/Simple_Turbulence_Fireworks.efkefc', scale: 0.5 },
   ring:     { url: '/effects/Basic/Simple_Ring_Shape1.efkefc', scale: 0.5 },
-  hit:      { url: '/effects/Basic/Simple_Ring_Shape2.efkefc', scale: 0.5 },
   itemBeam: { url: '/effects/Basic/Laser02.efkefc', scale: 0.22 },
   missile:  { url: '/effects/Basic/Laser03.efkefc', scale: 0.2 },
   magnet:   { url: '/effects/Version16/Barrior02.efkefc', scale: 0.28 },
   ink:      { url: '/effects/Basic/Simple_Distortion.efkefc', scale: 0.3 },
-  mine:     { url: '/effects/Basic/Simple_Ring_Shape2.efkefc', scale: 0.35 },
   decoy:    { url: '/effects/Basic/Simple_Turbulence_Particles.efkefc', scale: 0.28 },
   tide:     { url: '/effects/Basic/Simple_Track1.efkefc', scale: 0.3 },
   bubble:   { url: '/effects/Version16/Aura01.efkefc', scale: 0.18 },
@@ -302,6 +304,7 @@ export class Effects {
 
   /** 一次性播放（scale 可选：BOSS 级技能需要放大才看得见） */
   play(name, x, y, z, scale = null) {
+    if (DISABLED_FX.has(name)) return null;
     const effect = this.effects[name];
     if (!this.ctx || !effect || this.brokenFx.has(name)) return null;
     try {
@@ -331,6 +334,7 @@ export class Effects {
    * @param {object} opts { life: 秒（到期自动停，0=一直）, rot: () => {x,y,z} 每帧更新朝向（弧度）, loop: 播完自动重播（默认开） }
    */
   playAttached(key, name, follow, opts = {}) {
+    if (DISABLED_FX.has(name)) return;
     if (!this.ctx || !this.effects[name] || this.brokenFx.has(name)) return;
     this.stopAttached(key);
     const effect = this.effects[name];

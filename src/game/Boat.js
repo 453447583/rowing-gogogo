@@ -527,6 +527,9 @@ export class Boat {
     this.octoGrabTimer = 0;  // 章鱼怪：转向锁死 + 偏航拖拽 + 速度 ×0.7
     this.geyserLiftTimer = 0; // 深海瀑布：水柱冲上天空
     this.voidTimer = 0;      // 泡泡蜻蜓：被关进异世界（赛道消失）
+    // 天梯出界落水演出：非空时绕过普通物理/快照回放，位姿由 SkyTowerFall 统一写。
+    // 两端靠同一份 fallState 跑同一公式，避免客机延迟、穿模或重复触发。
+    this.towerFall = null;
     // 落雷眩晕：复用异世界那三颗头顶金星，但**不会让船消失**。
     // 和 voidTimer 分开记，免得"被雷劈"顺手把实体也隐身了。
     this.stunStarsTimer = 0;
@@ -2196,6 +2199,9 @@ export class Boat {
    */
   updateLocal(dt, input, t, colliders, boundary) {
     this.prevPos.copy(this.pos);
+    // 天梯落水演出：位姿和外观统一由 SkyTowerFall.update 末尾的 refreshPose 刷一次。
+    // 这里不能再调 #applyPose，否则一帧两次会让本地艇和远端艇的侧倾收敛速度不同。
+    if (this.towerFall) return;
     // 把油门意图留给 Track.constrain 用：贴墙助滑只在"玩家还在给油"时补，
     // 松油门贴墙就该老老实实停住（不然会变成无动力自滑）。
     this.throttleInput = input ? (input.throttle || 0) : 0;
@@ -3218,8 +3224,18 @@ export class Boat {
     this.#updateRowing(dt, input.throttle);
   }
 
+  /**
+   * 外部状态机（天梯落水）改完 pos/姿态后刷新一次外观。
+   * 不这么做的话位姿这一帧写进 boat.pos、外观要等下一帧 updateLocal 才跟上，
+   * 房主/客机就会看到船"慢半拍"掉下去。
+   */
+  refreshPose() {
+    this.#applyPose(this.lastPoseT ?? 0, null);
+  }
+
   /** 应用波浪浮沉 + 姿态（潜行区平滑下潜/上浮） */
   #applyPose(t, input = null) {
+    this.lastPoseT = t;
     const x = this.pos.x;
     const z = this.pos.z;
     const h = waveHeight(x, z, t);
@@ -3516,6 +3532,17 @@ export class Boat {
    *   缺省退回本地 performance.now()，只给旧协议/测试用；正常联机一定带值。
    */
   setRemoteState(x, z, heading, speed, boosting, y, vx, vz, roll, timeMs) {
+    // 天梯落水期间：远端艇的位姿由 SkyTowerFall 用房主 payload 算，
+    // 不能再吃快照。否则房主的旧楼层快照会把正在下坠的船拉回平台（穿模）。
+    if (this.towerFall) return;
+    // 天梯回场保护：End 之后 1.5s 内，丢掉落水途中在途的旧快照
+    // （它们能把刚回到安全点的船又拉回水面落点）。只收安全点附近的位姿。
+    const guard = this.remoteFallGuard;
+    if (guard) {
+      const now = performance.now();
+      if (now >= guard.until) this.remoteFallGuard = null;
+      else if (Math.hypot(x - guard.x, z - guard.z) > 12) return;
+    }
     // 时间轴用「服务器收到位姿的时刻」而不是本地帧时钟：
     // 服务端 30Hz 会把同一份位姿重播多次，stateAt 相同的两次广播不含新位移，
     // 若当成两个采样点，插值就会出现「停一格 → 下一格双倍速度追」的锯齿。
@@ -3603,7 +3630,11 @@ export class Boat {
 
   /** Apply a server-broadcast collision correction without fighting prediction. */
   applyNetworkCollisionState(state) {
+    if (this.towerFall) return; // 落水演出由房主 Start/End 接管，权威校正不能插手
     if (!state || !Number.isFinite(state.x) || !Number.isFinite(state.z)) return;
+    const guard = this.remoteFallGuard;
+    if (guard && performance.now() < guard.until
+      && Math.hypot(state.x - guard.x, state.z - guard.z) > 12) return;
     const correction = {
       x: state.x, z: state.z,
       y: Number.isFinite(state.y) ? state.y : this.pos.y,
@@ -3639,6 +3670,9 @@ export class Boat {
    *   否则慢动作时回放钟会变慢，缓冲被撑爆后一次性快进 → 瞬移。
    */
   updateRemote(dt, t, realDt) {
+    // 落水期间不做延迟回放：位姿已由 SkyTowerFall 按共享 payload 写好，
+    // 回放缓冲里的旧快照会把船拽回甲板。结束时会清空缓冲再恢复回放。
+    if (this.towerFall) return; // 外观统一由 SkyTowerFall 刷，避免两端 applyPose 次数不同
     this.#updateWake(dt);
     this.remoteClock += dt;
     this.hitShake = Math.max(0, this.hitShake - dt);
