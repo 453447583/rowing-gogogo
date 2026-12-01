@@ -138,7 +138,18 @@ const lobbyPick = async (boatId) => {
   await waitFor(`!!document.querySelector('#lobby-pick-body [data-boat=\\"${boatId}\\"]')`, '选艇抽屉');
   await ev(`document.querySelector('#lobby-pick-body [data-boat=\\"${boatId}\\"]').click()`);
   await ev(`(function(){const c=document.querySelector('#btn-lobby-pick-close');if(c)c.click();return 1})()`);
-  await ev(`document.querySelector('#btn-lobby-ready').click()`);
+  // 准备键用 dispatchEvent：`el.click()` 在按钮处于 disabled 时会静默不发事件，
+  // 而且刚进大厅那一刻 NetClient 可能还没把 connected 置真，单次点击会丢。
+  // 这里点一次、看一眼按钮亮没亮（.ready），没亮就再点，最多 5 次。
+  await waitFor(`!!document.getElementById('btn-lobby-ready')`, '准备键就绪');
+  for (let i = 0; i < 5; i++) {
+    await ev(`(function(){const b=document.getElementById('btn-lobby-ready');
+      if(b) b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));
+      return 1})()`);
+    const lit = await softWait(`!!document.querySelector('#btn-lobby-ready.ready')`, '已准备', 12);
+    if (lit) return;
+    await sleep(400);
+  }
 };
 
 /** 房主按真实客户端的方式跑完一圈：逐门上报，最后一门带 totalTime */
@@ -152,6 +163,7 @@ const runHostLap = async (fromGate, N, totalTime) => {
 
 const host = new Host();
 let child = null;
+let hostBeat = null;
 const server = spawn(process.execPath, ['server/server.js'], {
   cwd: ROOT,
   env: {
@@ -227,10 +239,26 @@ try {
 
   // ======================= 竞速：单局制 → raceEnd =======================
   await lobbyPick('cow');
-  await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机' && p.ready), 15000);
+  await host.waitWhere('roster', (r) => r.players.some((p) => (p.name||'').endsWith('客机') && p.ready), 15000)
+    .catch(async (e) => {
+      console.error('  debug roster:', JSON.stringify([...host.msgs].reverse().find((m) => m.t === 'roster')?.players));
+      console.error('  debug dom:', await ev(`JSON.stringify({
+        lobby:document.querySelector('#lobby')?.className,
+        ready:document.getElementById('btn-lobby-ready')?.className,
+        net:window.__game?.net?.connected, big:document.body.innerText.replace(/\\s+/g,' ').slice(0,200)})`));
+      throw e;
+    });
   ok(true, '客机选艇 + 准备，房主收到');
   host.clear();
   host.send({ t: 'start' });
+  host.send({ t: 'inGame', on: true });
+  // 假房主要像真客户端一样持续上报自己的位姿：
+  // 服务器的"僵尸房间自愈"每 3 秒检查一次「还有没有 inGame 且 20 秒内报过位置的真人」，
+  // 脚本房主一句话不说就会被判成僵尸，整局被 resetRace + lobbyReset 打回大厅
+  // （表现为客机开局两三秒后莫名其妙回到选艇屏，后面所有断言全假失败）。
+  hostBeat = setInterval(() => host.send({
+    t: 'state', id: host.id, x: 0, z: 0, y: 0, h: 0, s: 0, b: false, vx: 0, vz: 0, r: 0,
+  }), 1000);
   const startMsg = await host.wait('start', 10000);
   const N = MAPS.find((m) => m.id === startMsg.mapId)?.gates.length || 24;
   ok(startMsg.mode === 'race' && startMsg.order.length === 3, 'R1 竞速开局：2 真人 + 1 AI', {
@@ -242,6 +270,11 @@ try {
     return JSON.stringify({ mode: g.mode, isHost: g.isHost, boats: g.boats.size, ai: g.aiBoats.length });
   })()`));
   ok(r1.mode === 'race' && r1.boats >= 3 && r1.ai >= 1, 'R1 客机场景里 3 条船（含 1 台 AI）', r1);
+  // 客机的 HUD 亮起来才算真的进入比赛。少了这一步，房主脚本会在客机还在建场景时
+  // 就把整圈跑完：后面 R2/R3/R4/R6 全是"消息早到了、客户端还没准备好"的假失败。
+  await softWait(`(()=>{const h=document.querySelector('#hud');
+    return !!h && !h.classList.contains('hidden');})()`, '客机比赛 HUD', 200);
+  await sleep(1500);
 
   // 装一个观察钩子：直接看客机收到了哪条结算消息（比猜 DOM 可靠）
   await ev(`(function(){
@@ -299,6 +332,14 @@ try {
     return null;
   })();
   ok(gateSynced === 4, 'R3 房主过门进度同步到客机（过完 3 号门 → 客机看到「下一个是 4 号」）', gateSynced);
+  if (gateSynced !== 4) {
+    console.error('  debug guest:', await ev(`(function(){const g=window.__game;return JSON.stringify({
+      conn:g&&g.net&&g.net.connected, myId:g&&g.myId, hostId:g&&g.hostId, mode:g&&g.mode,
+      hud:document.querySelector('#hud')?.className,
+      results:document.querySelector('#results')?.className,
+      last:window.__last, prog:g&&g.progressMap?[...g.progressMap].slice(0,2):null,
+      rs:g&&g.net&&g.net.ws&&g.net.ws.readyState});})()`));
+  }
 
   // ---------- R4：冲线 → 客机亮出完结观察期 ----------
   await runHostLap(4, N, 61.5);
@@ -338,7 +379,7 @@ try {
   host.send({ t: 'settings', settings: { rounds: 3, laps: 1, aiCount: 1 } });
   await host.waitWhere('roster', (r) => r.settings.rounds === 3, 8000);
   await lobbyPick('cow');
-  await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机' && p.ready), 15000);
+  await host.waitWhere('roster', (r) => r.players.some((p) => (p.name||'').endsWith('客机') && p.ready), 15000);
   host.clear();
   host.send({ t: 'start' });
   const start2 = await host.wait('start', 10000);
@@ -376,7 +417,7 @@ try {
   host.send({ t: 'mode', modeId: 'item' });
   await host.waitWhere('roster', (r) => r.mode === 'item', 8000);
   await lobbyPick('cow');
-  await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机' && p.ready), 15000);
+  await host.waitWhere('roster', (r) => r.players.some((p) => (p.name||'').endsWith('客机') && p.ready), 15000);
   host.clear();
   host.send({ t: 'start' });
   const itemStart = await host.wait('start', 10000);
@@ -452,6 +493,7 @@ try {
   console.error('竞速 / 道具联机 E2E 异常:', e.message);
   if (pageErrors.length) console.error('[pageErrors]', pageErrors.slice(0, 5).join(' | '));
 } finally {
+  try { clearInterval(hostBeat); } catch {}
   try { ws?.terminate(); } catch {}
   try { host.ws?.close(); } catch {}
   try { child?.kill('SIGKILL'); } catch {}

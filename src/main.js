@@ -2355,7 +2355,8 @@ function startRace(msg, netImpl = null) {
     onHud: (d) => { lastHudData = d; UI.updateHud(d); },
     onToast: (m, opts) => UI.toast(m, opts),
     onBossCutscene: (info) => UI.showBossCutscene(info),
-    // 海克斯三选一：点卡后交给当前对局处理（核心由房主选，卡牌各选各的）
+    // 海克斯三选一：点卡后交给当前对局处理
+    // （核心由房主选；通关卡单人各自选，组队联机房主统一选、全队共享）
     onHexCards: (info) => UI.showHexCards(info,
       (id) => game?.pickHexPick?.(id),
       (act) => game?.hexPickAction?.(act)),

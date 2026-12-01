@@ -29,6 +29,8 @@ const RELAY_TYPES = new Set([
   'itemPick', 'itemUse', 'itemHeld', 'itemHit', 'itemFx', 'lightning',
   // 怪物模式：主机广播 BOSS 状态 / 召唤 / 关卡推进，客户端回传命中
   'bossState', 'bossHit', 'bossSummon', 'bossStage', 'bossEnd', 'bossCast',
+  // 海克斯组队选卡：房主选定（或弃牌）后广播给全队，客机只读同步、全队共享同一张卡
+  'hexCardPick',
   // 破韧跪地：主机判定满槽、客机跟着跪。漏了这条客机永远看不到 BOSS 破防
   'bossStagger',
   // 双人配合：沉船通报 / 救援 / 协同合击（进度同步 + 预备握手 + 完整演出广播）
@@ -41,6 +43,8 @@ const RELAY_TYPES = new Set([
   // 技能演出 / 落雷 / 安全柱 / 熔岩 / 诱饵 / 血包 / 火力核心
   'bossSkill', 'bossThunder', 'bossVortex', 'bossPillar', 'bossLava', 'bossLure',
   'healPack', 'healSpawn', 'fireCoreSpawn', 'fireCore',
+  // 客机本地回血上报：队伍血量以房主为准，回血不报上去会被 10Hz 快照抹掉
+  'bossHeal', 'bossRespawn',
   // 第二关四核波次：核心位置 / 单个核心扣血 / 全破后的弱点窗口 / 波次结束
   'bossCoreWave', 'bossCoreHit', 'bossCoreWin', 'bossCoreWaveEnd',
   // 第四关血祭祭坛：主机广播落点，完成的玩家广播结果

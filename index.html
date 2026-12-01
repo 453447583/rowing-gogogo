@@ -2302,10 +2302,8 @@
     }
     #ink-overlay {
       position: absolute; inset: 0; pointer-events: none; opacity: 0;
-      /* 墨汁是“糊住视野”，不是黑屏：整体底色压薄，中间留出能看清航道的窗口 */
-      background:
-        radial-gradient(ellipse 52% 40% at 50% 54%, rgba(10,8,16,0) 34%, rgba(10,8,16,0.92) 76%),
-        rgba(8, 6, 14, 0.52);
+      /* 墨鱼喷墨命中：整屏全黑（恢复早期版本的效果），靠 CSS 过渡淡入淡出 */
+      background: #000;
       transition: opacity 0.25s;
     }
     #flash-overlay {
@@ -8655,9 +8653,13 @@
   .tower-layer-card .rules {
     position: relative; z-index: 2; display: flex; gap: calc(12 * var(--ru)); margin-bottom: calc(16 * var(--ru));
   }
+  /* 长规则（第 3/5 层）：两格并排会顶出卡片，改成整行竖排 + 自动换行 */
+  .tower-layer-card .rules.stacked { flex-direction: column; gap: calc(8 * var(--ru)); }
+  .tower-layer-card .rules.stacked .rcell { flex: 0 0 auto; width: 100%; }
   .tower-layer-card .rcell {
-    flex: 1; display: flex; align-items: center; gap: calc(10 * var(--ru)); height: calc(52 * var(--ru));
-    padding: 0 calc(13 * var(--ru)); border-radius: calc(16 * var(--ru));
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: calc(10 * var(--ru));
+    min-height: calc(52 * var(--ru)); padding: calc(8 * var(--ru)) calc(13 * var(--ru));
+    border-radius: calc(16 * var(--ru));
     background: linear-gradient(180deg, rgba(255, 255, 255, .16), rgba(255, 255, 255, .07));
     border: calc(2 * var(--ru)) solid rgba(140, 210, 255, .45);
     box-shadow: inset 0 calc(2 * var(--ru)) 0 rgba(255, 255, 255, .18);
@@ -8670,9 +8672,14 @@
     background: #fff; border: calc(2 * var(--ru)) solid #34465E; box-shadow: 0 calc(3 * var(--ru)) 0 #34465E;
   }
   .tower-layer-card .rcell .tx {
+    flex: 1 1 auto; min-width: 0;
     font-size: calc(18 * var(--ru)); font-weight: 800; color: #EAF4FF;
-    letter-spacing: calc(.6 * var(--ru)); white-space: nowrap;
+    letter-spacing: calc(.6 * var(--ru));
+    /* 以前是 nowrap：长句不换行、直接冲出格子。现在按格子宽度换行，最多两行也不越界 */
+    white-space: normal; text-align: left; line-height: 1.28;
+    overflow-wrap: anywhere; word-break: break-word;
   }
+  .tower-layer-card .rules.stacked .rcell .tx { max-width: 100%; }
   .tower-layer-card .timer {
     position: relative; z-index: 2; margin: 0 auto calc(14 * var(--ru));
     width: calc(92 * var(--ru)); height: calc(92 * var(--ru)); display: grid; place-items: center; border-radius: 50%;

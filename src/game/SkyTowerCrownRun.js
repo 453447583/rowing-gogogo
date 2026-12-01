@@ -10,7 +10,7 @@ import { audio } from '../audio/AudioEngine.js';
  *
  * 用户口径（2026-11-26）
  * --------------------
- * - 皇冠从塔顶落到绕塔 8m 的随机点，落定 1.5 秒后可抢；
+ * - 皇冠从空中（现为神像处，甲板上方 9m）落到绕塔 8m 的随机点，落定 1.5 秒后可抢；
  * - 持冠者极速 ×0.78、不能冲刺，头顶金色光柱；
  * - 每队一个 ±x 加冕区，在自家区里连续站 3 秒加冕一次 +8 分；
  *   出圈 / 被撞 / 被泡泡命中都会清零进度；
@@ -83,6 +83,7 @@ export class SkyTowerCrownRun {
     this.#buildZones();
     this.#buildObstacles();
     this.#buildDecor();
+    this.#buildGuardian();
     this.#pickSpawn();
   }
 
@@ -236,6 +237,90 @@ export class SkyTowerCrownRun {
     }
   }
 
+  /**
+   * 终局镇关神像：辉夜（纯装饰，无碰撞 / 无玩法判定）。
+   *
+   * 位置口径（2026-12-01 最终版）：
+   * 塔尖 y≈190 比第 10 层甲板高约 28m，船是俯视跟随相机，塔顶那版根本看不见——
+   * 用户拍板「最高层删掉中央塔、让辉夜完整展示在空中」：
+   * SkyTowerScenery 在第 10 层把 `sky-tower-spire` 整根收起，这里就把神像放回场地中心 (0,0)，
+   * 悬在甲板上方 4.8m、整尊 7.2m 高（13m 以上会被画面上沿切掉，实测值）。
+   * 不挡半径 22m 赛场与皇冠落点（皇冠贴地 1.35m，落点半径 8m，神像半宽约 4m）。
+   * 程序化上下浮动 + 缓慢自转，脚下法阵/环绕粒子走现有 FX。
+   * 模型是减面后的静态 GLB（无骨骼），只做整体变换，不碰 mixer。
+   */
+  #buildGuardian() {
+    // 尺寸口径（2026-12-01 真实相机实测）：
+    // 船是贴船尾的俯视跟随镜头，甲板上方 13m 以外就顶出画面上沿。
+    // 11m 高 + 悬 9m 的版本在现场只露半截、且夜里背光是一团黑，
+    // 所以压到 7.2m 高、悬在甲板上方 4.8m（船约 2m 高，空中不穿船）。
+    const GY = 4.8;
+    const GH = 7.2;
+    const GZ = 0;              // 中央塔已收起，神像居中
+    this.guardianBaseY = GY;
+    this.guardianHeight = GH;
+    this.guardianFxT = 0;
+    this.guardianFxN = 0;
+    this.guardian = new THREE.Group();
+    this.guardian.name = 'crown-guardian';
+    this.guardian.position.set(0, GY, GZ);
+    this.group.add(this.guardian);
+
+    cloneProp('/models/props/kaguya_statue.glb', GH, { by: 'height' })
+      .then((m) => {
+        if (this.disposed) return;
+        m.userData.glb = 'kaguya_statue';
+        m.name = 'kaguya-guardian';
+        // 夜场（星光/暴雨）里纯 PBR 会被压成剪影：给贴图挂同款自发光，
+        // 让神像自己“亮”起来，又不至于变成纯白发光块
+        m.traverse((o) => {
+          if (!o.isMesh) return;
+          const mats = Array.isArray(o.material) ? o.material : [o.material];
+          for (const mm of mats) {
+            if (!mm) continue;
+            if (mm.map) {
+              mm.emissive = new THREE.Color(0xffffff);
+              mm.emissiveMap = mm.map;
+            } else {
+              mm.emissive = new THREE.Color(0x33405e);
+            }
+            mm.emissiveIntensity = 0.5;
+            mm.needsUpdate = true;
+          }
+        });
+        this.guardian.add(m);
+        // 暖补光跟着神像走：背光面也有轮廓，不至于糊成黑块
+        this.guardianLamp = new THREE.PointLight(0xffe9c4, 90, 42, 2);
+        this.guardianLamp.position.set(0, GH * 0.72, 5.0);
+        this.guardian.add(this.guardianLamp);
+        // 登场：脚下六角法阵 + 头顶五芒星阵；圣光缩小并压在脚下，别把神像本体糊成一团白
+        const wy = this.deckY + GY;
+        this.fx?.play?.('fxMagic2Holy', 0, wy - 2.4, GZ, 1.2);
+        this.fx?.play?.('fxMagicCircle', 0, wy + GH + 0.8, GZ, 1.0);
+        this.fx?.play?.('fxBenediction', 0, wy - 2.8, GZ, 0.8);
+      })
+      .catch(() => {});
+  }
+
+  /** 神像每帧演出：浮动 + 自转 + 周期性华丽的法阵/粒子 */
+  #updateGuardian(dt) {
+    if (!this.guardian) return;
+    this.guardian.position.y = this.guardianBaseY + Math.sin(this.elapsed * 0.8) * 0.32;
+    this.guardian.rotation.y += dt * 0.13;
+    this.guardianFxT -= dt;
+    if (this.guardianFxT <= 0) {
+      // 错开轮换、间隔拉长：一次只放一个小特效，避免多个圣光叠在一起把神像糊掉
+      this.guardianFxT = 6;
+      const n = (this.guardianFxN = (this.guardianFxN || 0) + 1);
+      const wy = this.deckY + this.guardianBaseY;
+      const gz = this.guardian.position.z;
+      const GH = this.guardianHeight || 7.2;
+      if (n % 3 === 1) this.fx?.play?.('fxMagic2Holy', 0, wy - 2.4, gz, 0.9);
+      else if (n % 3 === 2) this.fx?.play?.('fxCosmicMist', 0, wy + GH + 0.6, gz, 0.7);
+      else this.fx?.play?.('fxBenediction', 0, wy - 2.8, gz, 0.6);
+    }
+  }
+
   #pickSpawn() {
     const a = Math.random() * TWO_PI;
     this.crown.x = Math.cos(a) * D.SPAWN_R;
@@ -279,6 +364,7 @@ export class SkyTowerCrownRun {
       this.#updateAiFire();
     }
     this.#updateBubbles(dt);
+    this.#updateGuardian(dt);
     for (const r of this.rotors) r.rotation.y += dt * 1.1;
     for (const z of this.zones) {
       z.ring.material.opacity = 0.34 + Math.sin(this.elapsed * 2.4 + z.side) * 0.08;
@@ -383,7 +469,7 @@ export class SkyTowerCrownRun {
     this.holder = null;
     this.charge = 0;
     this.chargeId = null;
-    // 加冕后皇冠回到塔顶，重新落一个随机点
+    // 加冕后皇冠回到空中（神像处），重新落一个随机点
     this.#pickSpawn();
     if (this.isHost) this.#broadcastCrown();
   }

@@ -309,6 +309,7 @@ export class SkyTowerScenery {
   #buildSpire() {
     const g = new THREE.Group();
     g.name = 'sky-tower-spire';
+    this.spire = g;   // 供最高层隐藏：第 10 层让出中心给辉夜神像
     // 2026-11-24：第 1 层改成水球赛，中圈要干净 —— 塔身从**第 2 层地板**起，
     // 不然一根 190m 的水晶柱悬在球场上空、又穿过第 2 层地板正中（石台/包子会埋进柱子）。
     // 底下的层环（layerRings）不跟着抬，它们本来就挂在每层平台边缘，位置是对的。
@@ -648,6 +649,9 @@ export class SkyTowerScenery {
     if (this.layerRings && layer != null) {
       this.layerRings.forEach((r, i) => { r.material.opacity = i === (layer | 0) ? 1 : 0.42; });
     }
+    // 第 10 层（加冕仪式）：中央水晶塔会让位给辉夜神像，整根收起。
+    // 升降光柱是独立 group（liftRings），不受影响；皇冠落点也不依赖塔身实体。
+    if (this.spire && layer != null) this.spire.visible = (layer | 0) !== SKY_TOWER.CROWN.LAYER;
   }
 
   /** 场景里跟着玩家高度走的太阳光方向（给 Water/Environment 用的可选接口） */

@@ -472,6 +472,8 @@ try {
 
   await run('[11] 第 8 层：水晶泡泡 + 扣血同步', async () => {
     await Promise.all([setLayer(host, 7), setLayer(guest, 7)]);
+    // 等客机本层模块跑过一帧：crystal.boats 是在 update(entries) 里重建的
+    await sleep(350);
     const info = await guest.j(`(()=>{const g=window.__game,c=g.bossMode.crystal;
       c.running=true;c.started=true;c.clockOn=true;c.charges.set(${JSON.stringify(guestId)},1);
       const diag={disposed:c.disposed,running:c.running,isHost:c.isHost,solo:c.solo,

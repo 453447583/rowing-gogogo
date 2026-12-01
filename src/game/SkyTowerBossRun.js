@@ -415,7 +415,10 @@ export class SkyTowerBossRun {
     this._lastFlash = { id: fromId, dmg: dealt };
     this.boss.addStagger?.(dealt * 0.18);
     this.onScore(fromId, dealt, kind);
-    if (!this.solo) this.net.send({ t: 'towerBossState', dmg: { [fromId]: dealt }, bump: 1 });
+    // 命中要立刻补一份「完整」状态：以前这里只发 { dmg, bump }，没有 x/z/h/hp。
+    // 客机把它当成一份位置快照塞进回放缓冲，插值出来就是 NaN —— 模型整块消失
+    // 约 0.1 秒再被下一次 10Hz 全量状态救回来，正是"龙骑士受击闪一下"。
+    if (!this.solo) this.#sendState({ dmg: { [fromId]: dealt }, bump: 1 });
     if (this.boss.dead) this.#finish(true);
   }
 
@@ -469,7 +472,12 @@ export class SkyTowerBossRun {
     this.net.send?.(msg);
   }
 
-  #sendState() {
+  /**
+   * 房主下发 BOSS 状态。
+   * @param {object} [extra] 额外字段：命中瞬间补的增量伤害 / 飘字标记。
+   *   不论什么用途都**必须带完整位姿**，否则客机会把半份状态当位置快照回放。
+   */
+  #sendState(extra = null) {
     const b = this.boss;
     if (!b) return;
     this.net.send?.({
@@ -478,6 +486,7 @@ export class SkyTowerBossRun {
       h: +b.heading.toFixed(3), hp: Math.max(0, b.hp),
       dead: !!b.dead, dmg: Object.fromEntries(this.damageBy),
       flash: this._lastFlash,
+      ...extra,
     });
     this._lastFlash = null;
   }
@@ -488,9 +497,18 @@ export class SkyTowerBossRun {
     switch (e.t) {
       case 'towerBossState':
         if (!this.isHost && b) {
-          b.setNetState({ x: e.x, z: e.z, h: e.h, hp: e.hp, stagger: 0 });
+          // 位姿只用「完整」快照：缺 x/z 的增量包（老版本客户端 / 任何新加的
+          // 精简消息）一律不许进回放缓冲，否则插值出 NaN、模型整块消失。
+          const hasPose = Number.isFinite(e.x) && Number.isFinite(e.z);
+          if (hasPose) {
+            b.setNetState({ x: e.x, z: e.z, h: e.h, hp: e.hp, stagger: 0 });
+          } else if (Number.isFinite(e.hp)) {
+            b.hp = Math.max(0, e.hp);
+          }
           if (e.dmg) this.damageBy = new Map(Object.entries(e.dmg).map(([k, v]) => [k, +v]));
           if (e.flash?.dmg > 0) {
+            // 客机也补一记受击闪白：命中判定在房主，但反馈必须两端一致
+            b.hitFlash = Math.max(b.hitFlash || 0, 0.22);
             this.#spawnDamage(e.flash.dmg, b.pos.x, this.deckY + 4.5, b.pos.z, false);
           }
           if (e.dead && !b.dead) b.die();

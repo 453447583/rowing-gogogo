@@ -879,9 +879,14 @@ export class Boss {
   /** 主机同步下来的状态（客机不跑 AI，只追随） */
   setNetState(state) {
     this.netTarget = state;
-    // 存一份带本地时间戳的快照，供 #followNet 回放（主机下发的是 10Hz）
-    this.netSnaps.push({ t: this.netClock, x: state.x, z: state.z, h: state.h || 0 });
-    if (this.netSnaps.length > 24) this.netSnaps.shift();
+    // 位置快照必须是有限数：曾经有一条只带 dmg 的增量消息也走这里，
+    // 插值出 NaN 后模型整块消失 0.1 秒（玩家看到的就是"受击闪一下"）。
+    // 缺位姿时只同步血量/状态，不进回放缓冲。
+    if (Number.isFinite(state.x) && Number.isFinite(state.z)) {
+      // 存一份带本地时间戳的快照，供 #followNet 回放（主机下发的是 10Hz）
+      this.netSnaps.push({ t: this.netClock, x: state.x, z: state.z, h: state.h || 0 });
+      if (this.netSnaps.length > 24) this.netSnaps.shift();
+    }
     if (state.hp != null) this.hp = state.hp;
     // 客机本地不跑 addStagger，韧性槽由主机快照覆盖；本地计时衰减只影响两帧之间
     if (state.stagger != null && this.staggerMax > 0) {
@@ -907,6 +912,10 @@ export class Boss {
   #followNet(dt) {
     this.netClock += dt;
     const buf = this.netSnaps;
+    if (!buf.length) return;
+    // 脏快照防御：万一有半份消息混进来（NaN/undefined），直接丢掉，
+    // 不能让它参与插值 —— 一帧 NaN 就会让整只 BOSS 从画面里消失。
+    while (buf.length && (!Number.isFinite(buf[0].x) || !Number.isFinite(buf[0].z))) buf.shift();
     if (!buf.length) return;
     const renderT = this.netClock - NET_REPLAY_DELAY;
     // 丢掉已经过去的帧，但至少留两帧出来做插值

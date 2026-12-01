@@ -1740,8 +1740,10 @@ function renderTowerExtras(d, on) {
     const title = st.titleImg
       ? `<img class="th-title-img" src="${escHtml(st.titleImg)}" alt="" title="${escHtml(st.titleName || '')}">`
       : st.titleName ? `<em class="th-title-tag">${escHtml(st.titleName)}</em>` : '';
+    // 组队赛制下和右上角榜单一样，在名字前挂队伍色圆点（房主/自己这条原来漏了）
+    const prowDot = me?.team ? `<i class="th-tdot ${me.team === 'blue' ? 'blue' : 'red'}"></i>` : '';
     prowTxt.innerHTML = me
-      ? `${title}${escHtml(me.name)} · ${me.layer}层 · ${escHtml(tail(me))}${badgeChips(st.badges)}`
+      ? `${prowDot}${title}${escHtml(me.name)} · ${me.layer}层 · ${escHtml(tail(me))}${badgeChips(st.badges)}`
       : '玩家';
   }
   const prowScore = $('th-prow-score');
@@ -2328,11 +2330,8 @@ export function updateHud(d) {
     } else {
       sb.classList.add('hidden');
     }
-    // 墨汁遮挡（透明度随剩余时间）：上限 0.6，封顶后仍是深色墨雾而不是全黑，
-    // 且随剩余时间递减——用 5 秒时长做满屏黑会直接看不清赛道
-    $('ink-overlay').style.opacity = d.mode === 'boss'
-      ? 0
-      : (d.ink > 0 ? Math.min(0.6, 0.12 + d.ink * 0.10).toFixed(2) : 0);
+    // 墨鱼喷墨命中：受击方整屏全黑（怪物模式不走这条，墨汁在 BOSS 战里是玩家技能）
+    $('ink-overlay').style.opacity = d.mode === 'boss' || !(d.ink > 0) ? 0 : 1;
   } else {
     slotsBar.classList.add('hidden');
     $('ink-overlay').style.opacity = 0;
@@ -3590,7 +3589,7 @@ export function showHexCards(info, onPick, onAction) {
         }).join('')}
       </div>
       <div class="hex-cards-foot">
-        ${info.timeout ? `超时自动拿第一张 · 关卡倒计时会等你选完再走` : ''}${info.allowPick === false ? ' · 等待房主选择' : ''}
+        ${info.timeout ? `超时自动拿第一张 · 关卡倒计时会等你选完再走` : ''}${info.allowPick === false ? ' · 等待房主选择' : ''}${info.kind === 'card' && info.teamShared ? ' · 全队共享这张卡' : ''}
         ${info.extra?.reroll ? `<button class="hex-extra-btn" data-act="reroll" type="button">${hexIco('hex/reroll.png')}重掷（每局 1 次）</button>` : ''}
         ${info.extra?.discard ? `<button class="hex-extra-btn" data-act="discard" type="button">${hexIco('hex/discard.png')}弃牌换血（回 15%）</button>` : ''}
       </div>

@@ -64,8 +64,13 @@ export class SkyTowerFootball {
     this.elapsed = 0;
     // 线上 RTT 接近 1s 时，房主用旧快照判客机撞球会慢一拍。客机本地先做一次
     // 同公式冲量，hold 期间只跑本地球物理、不跟房主旧快照，等补报的球状态回来。
-    this.pred = { hold: 0, next: 0, seq: 0 };
+    this.pred = { hold: 0, next: 0, seq: 0, ack: null };
     this.hitSuppress = new Map(); // 房主收到补报后短暂忽略同一 id 的普通碰撞，防双踢
+    // 高延迟下房主看到的客机船位要晚约一个 RTT 才到；补报踢过之后，旧船位还会
+    // 慢慢"追"到球上再踢第二脚，球速直接翻倍。这个窗口按 RTT 拉长，只用来屏蔽
+    // 普通物理碰撞，不影响玩家后续合法的补报触球。
+    this.ghostSuppress = new Map();
+    this.hitRejectWhy = '';       // 补报被拒原因（联机诊断用）
 
     this.obstacles = [];
     this.#buildPitch();
@@ -481,8 +486,12 @@ export class SkyTowerFootball {
     } else if (!this.authority) {
       // entries 非空 = 本层正在比赛（Mode 只在本层 live 时喂船）
       if (entries.length) this.#predictLocalContact(dt, entries);
-      if (this.pred.hold > 0) this.#stepPredictedBall(dt);
-      else this.#followRemote(dt);
+      // hold 结束后，如果房主快照还没反映出这一脚（高延迟下快照仍停在踢球前），
+      // 继续按本地预判滚，别让球先"停住/缩回中圈"再等下一批快照，那正是玩家
+      // 看到的"碰完要等 1 秒才动"。
+      const awaitingAck = !!(this.pred.ack && this.elapsed < this.pred.ack.exp && !this.#kickAcked());
+      if (this.pred.hold > 0 || awaitingAck) this.#stepPredictedBall(dt);
+      else { this.pred.ack = null; this.#followRemote(dt); }
     }
 
     this.#syncBallMesh(dt);
@@ -495,9 +504,11 @@ export class SkyTowerFootball {
     for (const e of entries) {
       const boat = e.boat;
       if (!boat) continue;
-      // 房主收到客机补报后短暂跳过这条船的普通碰撞：同一帧里快照也判定命中
-      // 的话会踢两脚，球会像被弹射出去。
-      if (this.hitSuppress.has(e.id)) continue;
+      // 房主收到客机补报后跳过这条船的普通碰撞：同一帧里快照也判定命中
+      // 的话会踢两脚，球会像被弹射出去。高延迟时旧船位追到球上的"幽灵第二脚"
+      // 也要靠 ghostSuppress（按 RTT 拉长）挡住。
+      if ((this.hitSuppress.get(e.id) || 0) > this.elapsed) continue;
+      if ((this.ghostSuppress.get(e.id) || 0) > this.elapsed) continue;
       // 开球保护：球刚回中圈时，贴在中圈里的船先不参与碰撞
       if (this.kickoffLock > 0 && Math.hypot(boat.pos.x - this.ball.x, boat.pos.z - this.ball.z) < C.KICKOFF_R) continue;
       const dx = this.ball.x - boat.pos.x;
@@ -570,6 +581,22 @@ export class SkyTowerFootball {
     }
   }
 
+  /** 房主快照是否已经反映出那一脚预判（方向和速度对得上，或球明显离开了起脚点） */
+  #kickAcked() {
+    const a = this.pred.ack, r = this.remote;
+    if (!a) return true;
+    if (!r) return false;
+    const asp = Math.hypot(a.vx, a.vz);
+    const rsp = Math.hypot(r.vx || 0, r.vz || 0);
+    if (asp > 2 && rsp > 2) {
+      const dot = ((r.vx || 0) * a.vx + (r.vz || 0) * a.vz) / (asp * rsp);
+      if (dot > 0.5) return true;
+    }
+    const dx = (Number.isFinite(r.x) ? r.x : a.x0) - a.x0;
+    const dz = (Number.isFinite(r.z) ? r.z : a.z0) - a.z0;
+    return Math.hypot(dx, dz) > 1.0;
+  }
+
   /** 客机：只跟房主快照，不跑物理（球的权威永远在房主） */
   #followRemote(dt) {
     const r = this.remote;
@@ -619,11 +646,17 @@ export class SkyTowerFootball {
       heading: boat.heading,
       r, mass: boatCollisionMass(boat.def || {}),
     };
+    const x0 = this.ball.x, z0 = this.ball.z;
     const hit = applyBoatImpulse(this.ball, spec, this.#makeWorld([]));
     if (!hit || hit.speed <= 0.5) return;
 
     this.pred.hold = Math.max(0.45, Math.min(1.35, (Number(this.rtt()) || 0) / 1000 + 0.25));
     this.pred.next = 0.35;
+    // 记住这一脚：hold 结束后等房主快照"认账"，别被踢球前的旧快照拉回去
+    this.pred.ack = {
+      vx: this.ball.vx, vz: this.ball.vz, x0, z0,
+      exp: this.elapsed + 1.5,
+    };
     this.ball.spin += Math.hypot(this.ball.vx, this.ball.vz) / C.BALL_R * dt;
     this.#applyEvents([{ type: 'boat', id: this.myId, ix: 0, iz: 0, speed: hit.speed }], []);
     this.netSend({
@@ -632,6 +665,8 @@ export class SkyTowerFootball {
       x: +boat.pos.x.toFixed(2), z: +boat.pos.z.toFixed(2),
       vx: +boat.vel.x.toFixed(2), vz: +boat.vel.y.toFixed(2),
       h: +boat.heading.toFixed(3), seq: ++this.pred.seq,
+      // 带上客机自己测到的 RTT：房主用它在高延迟时挡住"旧船位追上来再踢一脚"
+      rtt: Math.round(Number(this.rtt()) || 0),
     });
   }
 
@@ -640,17 +675,29 @@ export class SkyTowerFootball {
    * 实测距离允许比碰撞半径宽一点，因为球和船都在动、上报还带量化误差。
    */
   applyHitRequest(e, boat) {
-    if (!this.authority || !boat || this.ball.dead || this.resetTimer > 0) return false;
+    if (!this.authority || !boat || this.ball.dead || this.resetTimer > 0) {
+      this.hitRejectWhy = !boat ? 'no-boat' : 'state';
+      return false;
+    }
     const bx = Number(e?.bx), bz = Number(e?.bz);
     const x = Number(e?.x), z = Number(e?.z);
-    if (![bx, bz, x, z].every(Number.isFinite)) return false;
+    if (![bx, bz, x, z].every(Number.isFinite)) { this.hitRejectWhy = 'nan'; return false; }
     // 球位置明显对不上（比如补报是上一层的旧消息）就不踢
-    if (Math.hypot(bx - this.ball.x, bz - this.ball.z) > 8) return false;
+    if (Math.hypot(bx - this.ball.x, bz - this.ball.z) > 8) { this.hitRejectWhy = 'far-ball'; return false; }
     const d = Math.hypot(bx - x, bz - z) || 1;
     const nx = (bx - x) / d, nz = (bz - z) / d;
     const r = this.#boatRadius(boat, nx, nz);
-    if (d > C.BALL_R + r + 2.0) return false;
-    if ((this.hitSuppress.get(e.id) || 0) > this.elapsed) return false;
+    if (d > C.BALL_R + r + 2.0) { this.hitRejectWhy = 'far-boat'; return false; }
+    if ((this.hitSuppress.get(e.id) || 0) > this.elapsed) { this.hitRejectWhy = 'suppress'; return false; }
+    // 客机上报的是「踢完那一帧」的球位，正好落在接触面上（d≈BALL_R+r，经两位
+    // 小数取整后可能刚好略大于半径）。applyBoatImpulse 用的是严格 d<rSum，这种
+    // 合法补报会随机被漏掉，球只能等房主自己用旧船位再碰一次 → 又变成"慢半拍"。
+    // 这里无条件把球拉回接触面内侧 6cm：补报本身已过 +2.0m 距离校验，只是把
+    // "贴面"归一化，不会把远处的球吸过来。
+    const rSum = C.BALL_R + r;
+    const k = Math.min(1, (rSum - 0.06) / d);
+    this.ball.x = x + (bx - x) * k;
+    this.ball.z = z + (bz - z) * k;
 
     const spec = {
       id: e.id, x, z,
@@ -659,8 +706,15 @@ export class SkyTowerFootball {
       r, mass: boatCollisionMass(boat.def || {}),
     };
     const hit = applyBoatImpulse(this.ball, spec, this.#makeWorld([]));
-    if (!hit || hit.speed <= 0.5) return false;
+    if (!hit || hit.speed <= 0.5) {
+      this.hitRejectWhy = !hit ? `overlap(d=${d.toFixed(2)},rSum=${(C.BALL_R + r).toFixed(2)})` : `slow(${hit.speed.toFixed(2)})`;
+      return false;
+    }
+    this.hitRejectWhy = '';
     this.hitSuppress.set(e.id, this.elapsed + 0.28);
+    // 用客机上报的 RTT（不是房主自己的 RTT —— 房主到服务器很近，量不到客机的滞后）
+    const lagMs = Math.max(0, Number(e.rtt) || 0);
+    this.ghostSuppress.set(e.id, this.elapsed + Math.min(1.8, 0.4 + lagMs / 1000));
     this.#applyEvents([{ type: 'boat', id: e.id, ix: hit.ix, iz: hit.iz, speed: hit.speed }], this._lastEntries || []);
     return true;
   }
@@ -726,6 +780,27 @@ export class SkyTowerFootball {
     this.goals.set(id, (this.goals.get(id) || 0) + 1);
   }
 
+  /**
+   * 新一层正式开赛：把球恢复成中圈活球。
+   *
+   * 为什么必须显式重置：clearPickups() 会把 resetTimer 拉到 1e9 让球永久消失。
+   * 只要客机曾经被误清场过一次，它的本地预判（撞球即踢）就会永远被
+   * `resetTimer > 0` 挡住，表现就是"碰球后要等房主快照，约 1 秒球才动"。
+   * 开赛时统一重置，两端从同一份干净状态起步。
+   */
+  startRound() {
+    resetBall(this.ball, 0, 0);
+    this.resetTimer = 0;
+    this.kickoffLock = 0.6;
+    this.remote = null;
+    this.pred.hold = 0;
+    this.pred.next = 0;
+    this.pred.ack = null;
+    this.hitSuppress.clear();
+    this.ghostSuppress.clear();
+    this.#syncBallMesh(0);
+  }
+
   /** 本层 1 分钟结束：球直接消失（不重置、不再判定进球），场线/球门/障碍保留 */
   clearPickups() {
     this.ball.dead = true;
@@ -749,6 +824,7 @@ export class SkyTowerFootball {
     if (s?.dead) {
       // 进球是权威事件：哪怕正在预判保留窗口，也要立刻认。
       this.pred.hold = 0;
+      this.pred.ack = null;
       this.ball.dead = true;
       if (this.resetTimer <= 0) this.resetTimer = C.RESET_DELAY;
     }

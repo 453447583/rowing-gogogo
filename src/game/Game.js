@@ -568,13 +568,15 @@ export class Game {
       });
       const bossNetTypes = [
         'bossState', 'bossHit', 'bossSummon', 'bossStage', 'bossEnd', 'bossCast',
+        // 海克斯组队选卡：房主选定/弃牌后广播，客机据此全队同步卡牌效果
+        'hexCardPick',
         'bossDown', 'bossRescue', 'bossStagger',
         // 协同合击：进度同步 / 预备握手 / 完整演出广播（旧 bossCombo 已废弃）
         'bossComboState', 'bossComboArm', 'bossComboFire',
         // 技能演出 / 落雷 / 安全柱 / 熔岩 / 诱饵 / 血包 / 火力核心：
         // 漏掉任意一条，客机就只剩红圈没有演出，或干脆看不到拾取物
         'bossSkill', 'bossThunder', 'bossVortex', 'bossPillar', 'bossLava', 'bossLure',
-        'healPack', 'fireCoreSpawn', 'fireCore',
+        'healPack', 'fireCoreSpawn', 'fireCore', 'bossHeal', 'bossRespawn',
         // 第二关符文安全圈 / 四核波次：客机靠这四条消息同步核心位置、扣血与弱点窗口
         'bossCoreWave', 'bossCoreHit', 'bossCoreWin', 'bossCoreWaveEnd',
         // 过关传送门：门的落点与每位玩家的“已准备”状态必须实时同步，

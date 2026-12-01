@@ -348,6 +348,8 @@ export class BossMode {
     this.hexCoreOptions = null;
     this.hexCardOffer = null;
     this.hexCardTimer = 0;
+    this.hexCardRev = 0;       // 组队：卡组版本（重掷 +1），客机据此覆盖只读面板
+    this.hexPendingPick = null; // 组队客机：结果比卡组先到时的暂存，收到卡组后立即落子
     this.hexCardsPicked = [];
     this.hexBuffs = new Map();
     this.hexEvents = [];
@@ -1664,8 +1666,10 @@ export class BossMode {
         if (p.pullT <= 0) p.pullFrom = null;
       }
       if (!p.alive && p.respawn > 0) {
-        p.respawn -= dt;
-        if (p.respawn <= 0) this.#respawnPlayer(p);
+        p.respawn = Math.max(0, p.respawn - dt);
+        // 复活只有房主结算（含代管的 AI 和远端真人），客机等 party 快照翻 alive。
+        // 以前两端都在倒计时并各自复活：AI 在客机本地满血诈尸、真人被扣两次复活次数。
+        if (p.respawn <= 0 && (this.isHost || this.solo)) this.#respawnPlayer(p);
       }
     }
     // 冲角护符的计时：无条件衰减，玩家在无敌帧里也不该被冻住倒计时
@@ -1716,7 +1720,7 @@ export class BossMode {
    */
   #damagePlayer(id, amount, {
     awayFrom = null, knockback = true, source = null, hp = false,
-    quiet = false, hitKind = null,
+    quiet = false, hitKind = null, exact = false,
   } = {}) {
     const p = this.players.get(id);
     if (!p || !p.alive || p.invuln > 0) return 0;
@@ -1724,12 +1728,15 @@ export class BossMode {
       if (id === this.myId) audio.play('shield_break');
       return 0;
     }
+    // exact：这一下是房主算完的最终伤害（bossHit 下发），减免/反伤都已经结过，
+    // 客机再乘一遍 hexTakenMul 就等于"海克斯减伤叠两次"。
+    const remoteSide = !this.isHost && !this.solo;
     // 海草半隐身：藏进草丛承伤 -12%（和断锁定一起构成"躲草"的收益）
     const hideMul = this.#inKelp(p.boat) ? 0.88 : 1;
-    const dmg = Math.max(0, amount) * this.#hexTakenMul(id) * hideMul;
+    const dmg = exact ? Math.max(0, amount) : Math.max(0, amount) * this.#hexTakenMul(id) * hideMul;
     const hb = this.hexBuffs.get(id);
     // 铁壁·反伤：把 20% 承伤打回 BOSS（核心效果，全队共享）
-    if (dmg > 0 && this.hexMods.reflectPct > 0 && this.boss && !this.boss.dead) {
+    if (dmg > 0 && !exact && this.hexMods.reflectPct > 0 && this.boss && !this.boss.dead) {
       this.#dealBossDamage(dmg * this.hexMods.reflectPct, { pos: { x: p.boat.pos.x, z: p.boat.pos.z } });
     }
     const src = source || '未知来源';
@@ -1846,7 +1853,7 @@ export class BossMode {
       if (id === this.myId) audio.play('player_hit', { gap: 180 });
     }
     // 逆流屏障：本局第一次沉船时原地免死（卡是玩家自己的，不消耗全队时间锚）
-    if (p.hp <= 0 && this.variant === 'hex' && hb?.lastStand > 0 && !hb.lastStandUsed) {
+    if (p.hp <= 0 && this.variant === 'hex' && hb?.lastStand > 0 && !hb.lastStandUsed && !remoteSide) {
       hb.lastStandUsed = true;
       p.hp = Math.max(1, Math.round((p.maxHp || PLAYER_MAX_HP) * hb.lastStand));
       p.invuln = Math.max(p.invuln || 0, 1.5);
@@ -1857,7 +1864,7 @@ export class BossMode {
       return dmg;
     }
     // P4 时间锚：本应沉船时自动消耗 1 次，原地免死并回半血（每 10 层 +1）
-    if (p.hp <= 0 && this.variant === 'hex' && !p.ai && this.timeAnchors > 0) {
+    if (p.hp <= 0 && this.variant === 'hex' && !p.ai && this.timeAnchors > 0 && !remoteSide) {
       this.timeAnchors -= 1;
       p.hp = Math.max(1, (p.maxHp || PLAYER_MAX_HP) * 0.5);
       p.invuln = Math.max(p.invuln || 0, 2);
@@ -1874,7 +1881,10 @@ export class BossMode {
       }
       return dmg;
     }
-    if (p.hp <= 0) this.#killPlayer(p);
+    // 客机：生死与复活次数由房主快照裁决（#applyPartySnapshot）。
+    // 本地只把血打到 0、把演出做完；以前这里也走 #killPlayer，
+    // 于是「客机自己出局还能开船 / 房主那边 AI 已出局但客机血条满格」。
+    if (p.hp <= 0 && !remoteSide) this.#killPlayer(p);
     return dmg;
   }
 
@@ -1912,8 +1922,22 @@ export class BossMode {
       if (p.id === this.myId) this.opts.onToast?.('💀 复活次数用尽，等待队友通关…');
     }
     this.#checkDefeat();
-    // 沉船要告诉队友：他们那边才能画出“救生圈”并开过来救援
-    if (!p.ai) this.net?.send({ t: 'bossDown', id: p.id, x: p.boat.pos.x, z: p.boat.pos.z });
+    // 沉船要告诉队友：他们那边才能画出“救生圈”并开过来救援。
+    // AI 也要发：客机的 AI 血条/出局标记全靠这条 + party 快照，
+    // 以前只发真人，客机就永远看不到 AI 沉船。
+    if (this.isHost || this.solo) {
+      this.net?.send({
+        t: 'bossDown', id: p.id, x: p.boat.pos.x, z: p.boat.pos.z,
+        // 阵亡面板的三块内容（最后一击 / 本关承伤 / 承伤来源表）只有房主算得出来，
+        // 客机的死亡演出必须带着一起下发，否则客机只看到「未知来源 · 0 伤害」。
+        src: p.deathHit?.source || '未知来源',
+        dmg: Math.round(p.deathHit?.dmg || 0),
+        tk: Math.round(p.taken || 0),
+        tb: [...p.takenBy.entries()]
+          .sort((a, c) => c[1] - a[1]).slice(0, 4)
+          .map(([s, v]) => [s, Math.round(v)]),
+      });
+    }
   }
 
   /**
@@ -1975,6 +1999,12 @@ export class BossMode {
   respawnLocal() {
     const me = this.players.get(this.myId);
     if (!me || me.alive || me.revives <= 0 || this.phase !== 'fight') return false;
+    // 客机：复活次数与生死由房主裁决，本地直接复活会被下一次 party 快照打回去
+    // （表现就是"按 R 起了半秒又被按回水里"）。这里只发请求。
+    if (!this.isHost && !this.solo) {
+      this.net?.send({ t: 'bossRespawn', id: this.myId });
+      return true;
+    }
     me.respawn = 0;
     this.#respawnPlayer(me);
     return true;
@@ -4196,6 +4226,8 @@ export class BossMode {
       this.fx.play('ring', pk.x, 1.2, pk.z, 2.4);
       this.opts.onToast?.('💚 拾取医疗包 +' + BOSS_HEAL_PACK.heal + ' HP');
       this.net?.send({ t: 'healPack', x: pk.x, z: pk.z, by: this.myId });
+      // 队伍血量以房主为准：本地回的血必须报上去，否则下一次 party 快照会把它抹掉
+      if (!this.isHost && !this.solo) this.net?.send({ t: 'bossHeal', id: this.myId, hp: Math.round(me.hp) });
     }
   }
 
@@ -7706,10 +7738,10 @@ export class BossMode {
       ...(this.portal ? { px: +this.portal.x.toFixed(2), pz: +this.portal.z.toFixed(2) } : {}),
       // 海克斯：房主选定的本局核心随状态下发，客机的伤害倍率与 HUD 才能跟上
       ...(this.variant === 'hex' && this.hexCoreId ? { hexCore: this.hexCoreId } : {}),
-      // 海克斯最后一层：本层三选一是房主点了「继续挑战」之后才补发的，
-      // 光靠 bossState/bossPortal 客机拿不到"该选卡了"这个信号（会少拿一张卡）。
-      // 这里挂一个标记，客机看到就自己发一份（各端自抽，卡只作用于本地玩家）。
-      ...(this.variant === 'hex' && this.hexCardOffer && this.phase === 'endless' ? { hexCards: 1 } : {}),
+      // 海克斯通关卡：组队联机由房主下发具体三张卡，客机只读、等房主选完广播结果。
+      // 单人仍保持各端自抽自选自用（不占这条同步通道）。
+      ...(this.variant === 'hex' && !this.solo && this.hexCardOffer
+        ? { hexCards: this.hexCardOffer.cards, hexCardStage: this.stage, hexCardRev: this.hexCardRev || 0 } : {}),
       // 状态条要全队一致：虚弱/沉默/失控等由主机下发，客机只取较大值
       status: {
         slow: +this.bossStatus.slow.toFixed(2),
@@ -7719,7 +7751,73 @@ export class BossMode {
         reverse: +this.bossStatus.reverse.toFixed(2),
         vulnerable: +this.bossStatus.vulnerable.toFixed(2),
       },
+      // 队伍血量/生死/复活次数：以前一条都不同步，客机只能各自模拟。
+      // 结果就是「房主那边 AI 已经出局，客机血条还是满的」「客机自己死了但界面还活着」。
+      // 这里每 100ms 下发一份权威快照（6 人局 < 300 字节），客机照抄。
+      ...(this.solo ? {} : { party: this.#partySnapshot() }),
     });
+  }
+
+  /** 队伍权威状态（房主视角）：id / 血 / 存活 / 复活次数 / 复活倒计时 */
+  #partySnapshot() {
+    return [...this.players.values()].map((p) => ({
+      i: p.id,
+      h: Math.round(Math.max(0, p.hp)),
+      a: p.alive ? 1 : 0,
+      r: p.revives | 0,
+      t: +Math.max(0, p.respawn || 0).toFixed(1),
+      ai: p.ai ? 1 : 0,
+      // 只在"已沉船"时带死亡明细：万一 bossDown 那条丢了（一次性消息），
+      // 客机还有 10Hz 的快照兜底，阵亡面板不会退回「未知来源」。
+      ...(p.alive ? {} : {
+        k: p.deathHit?.source || p.lastHit?.source || '',
+        dg: Math.round(p.deathHit?.dmg || p.lastHit?.dmg || 0),
+        tk: Math.round(p.taken || 0),
+      }),
+    }));
+  }
+
+  /**
+   * 客机套用房主的队伍快照。
+   *
+   * 三条口径（2026-12-01 用户反馈后统一）：
+   *   ① 生死、复活次数、复活倒计时一律以房主为准 —— 客机只负责演出；
+   *   ② 复活落点仍由「拥有这条船的一端」自己决定（房主不能改客机船的位置）；
+   *   ③ AI 的血条只有房主模拟，客机必须照抄，否则永远是满血。
+   */
+  #applyPartySnapshot(list) {
+    if (!Array.isArray(list)) return;
+    for (const e of list) {
+      const p = this.players.get(e && e.i);
+      if (!p) continue;
+      const alive = !!e.a;
+      const hp = Math.max(0, Number(e.h) || 0);
+      const wasAlive = p.alive;
+      if (alive && !wasAlive) {
+        // 房主判定复活：本机把船摆回安全点（消耗次数由房主扣，这里只演出）
+        this.#respawnPlayer(p, { consumeRevive: false });
+        p.hp = hp || p.maxHp || PLAYER_MAX_HP;
+      } else if (!alive && wasAlive) {
+        p.alive = false;
+        p.hp = 0;
+        // 阵亡面板靠 deathHit 才会显示；漏收致命一击时补一条兜底来源
+        p.deathHit = p.deathHit || p.lastHit
+          || { source: e.k || '👹 BOSS', dmg: Number(e.dg) || 0 };
+        p.boat?.applyFx?.('sink', 2.4);
+      } else if (alive) {
+        // 本机血量允许「本地先掉、快照补回」：客机的血包/免死由自己先结算，
+        // 快照只做下修，避免 10Hz 抖动把刚吃到的治疗倒回去。
+        p.hp = p.id === this.myId ? Math.min(p.hp, hp) : hp;
+        if (p.id === this.myId && p.hp <= 0 && hp > 0) p.hp = hp;
+      }
+      p.revives = Math.max(0, e.r | 0);
+      p.respawn = Math.max(0, Number(e.t) || 0);
+      // 承伤统计也照抄房主：客机的阵亡面板「本关累计承伤 / 来源表」才有数
+      if (!alive) {
+        if (Number.isFinite(e.tk)) p.taken = Math.max(p.taken || 0, Number(e.tk));
+        if (p.deathHit && !p.deathHit.dmg && Number.isFinite(e.dg)) p.deathHit.dmg = Number(e.dg);
+      }
+    }
   }
 
   /**
@@ -7782,14 +7880,14 @@ export class BossMode {
         this.opts.onHexCards?.(null);
       }
       if (!this.isHost) this.#adoptHostState(msg);
-      // 房主在无尽里点了「继续挑战」，本层三选一正在房主那边开着：客机也补一份，
-      // 否则客机在最后一层会凭空少拿一张卡（本层卡不再在 BOSS 倒下时发）。
-      if (msg.hexCards && !this.isHost && this.variant === 'hex'
-        && this.phase === 'endless' && this.stage === (msg.stage || this.stage)
-        && !this.hexCardOffer) {
-        this.endlessPending = false;
-        this.opts.onHexEndless?.(null);
-        this.#offerHexCards();
+      // 组队联机：房主把本层三张卡随 bossState 下发，客机只弹只读面板等房主选。
+      // 无尽最后一层房主点了「继续挑战」后也会走这条（原来的 hexCards:1 自抽逻辑已废弃）。
+      if (!this.isHost && this.variant === 'hex' && !this.solo && msg.hexCards) {
+        this.#adoptHostCardOffer(msg.hexCards, msg.hexCardStage ?? msg.stage ?? this.stage, msg.hexCardRev || 0);
+        if (this.phase === 'endless') {
+          this.endlessPending = false;
+          this.opts.onHexEndless?.(null);
+        }
       }
       if (this.boss) {
         this.boss.setNetState({
@@ -7812,6 +7910,39 @@ export class BossMode {
           this.bossStatus[key] = Math.max(this.bossStatus[key] || 0, msg.status[key] || 0);
         }
       }
+      // 队伍血量/生死/复活次数：客机照抄房主，别自己模拟（以前 AI 血条永远满格、
+      // 客机自己出局了还能开船，都是这条缺失导致的）
+      if (msg.party && !this.isHost) this.#applyPartySnapshot(msg.party);
+      return;
+    }
+    if (msg.t === 'hexCardPick') {
+      // 组队联机：房主选定的卡同步给全队，每人写一份 buff。
+      // 客机必须先收到卡组（hexCardOffer 已存在）才接受结果，避免乱序/迟到消息
+      // 凭空给一张没展示过的卡。
+      if (this.isHost || this.solo || this.variant !== 'hex') return;
+      if (msg.stage != null && msg.stage !== this.stage) return;
+      // 房主弃牌：客机关面板 + 各自回血 15%（不写卡）
+      if (msg.discard) {
+        this.hexCardOffer = null;
+        this.hexCardTimer = 0;
+        this.opts.onHexCards?.(null);
+        const me = this.players.get(this.myId);
+        if (me?.alive) {
+          const maxHp = me.maxHp || PLAYER_MAX_HP;
+          me.hp = Math.min(maxHp, me.hp + Math.round(maxHp * 0.15));
+        }
+        this.opts.onToast?.('🩹 全队弃牌换血：各回复 15% 生命');
+        return;
+      }
+      if (!this.hexCardOffer) {
+        // 结果比卡组先到（10Hz 的 bossState vs 即时的 hexCardPick）：
+        // 暂存，等 #adoptHostCardOffer 收到卡组后立刻结算，避免客机平白丢一张卡
+        this.hexPendingPick = { id: msg.id, stage: this.stage };
+        return;
+      }
+      const def = HEX_CARDS.find((c) => c.id === msg.id);
+      if (!def || !this.hexCardOffer.cards.includes(def.id)) return;
+      this.#pickHexCard(def.id, true);
       return;
     }
     if (msg.t === 'bossHit') {
@@ -7843,6 +7974,8 @@ export class BossMode {
             source: hit.src || '👹 BOSS',
             // 受击姿态由主机定、客机照抄，不然两边一个打转一个不转
             hitKind: hit.kind || null,
+            // 房主已经按海克斯减伤/海草减免算过最终值，客机别再乘一遍
+            exact: true,
           });
           // 落雷/霜雪吐息命中还带限速：主机算出来，本端自己压自己的船
           if (hit.slow) {
@@ -7985,6 +8118,10 @@ export class BossMode {
         p.alive = false;
         p.hp = 0;
         p.boat.applyFx('sink', 2.4);
+        // 阵亡面板要的三块数据随这条消息一起到（含自己沉船的情况）
+        if (msg.src) p.deathHit = { source: msg.src, dmg: Number(msg.dmg) || 0 };
+        if (Number.isFinite(msg.tk)) p.taken = Number(msg.tk);
+        if (Array.isArray(msg.tb)) p.takenBy = new Map(msg.tb);
         if (p.revives > 0) {
           p.respawn = PLAYER_RESCUE_WINDOW;
           p.rescueT = PLAYER_RESCUE_WINDOW;
@@ -8018,6 +8155,27 @@ export class BossMode {
         tick: 0,
       };
       audio.play('boss_vortex_warn', { gap: 120 });
+      return;
+    }
+    if (msg.t === 'bossRespawn') {
+      // 客机按 R 立刻复活：次数与生死都在房主这边结算，结算后随 party 快照回传
+      if (this.isHost) {
+        const p = this.players.get(msg.id);
+        if (p && !p.alive && p.revives > 0) {
+          p.respawn = 0;
+          this.#respawnPlayer(p);
+        }
+      }
+      return;
+    }
+    if (msg.t === 'bossHeal') {
+      // 客机本地回血（医疗包/信标）报给房主，房主的 party 快照才不会被抹回去
+      if (this.isHost) {
+        const p = this.players.get(msg.id);
+        if (p && p.alive) {
+          p.hp = Math.min(p.maxHp || PLAYER_MAX_HP, Math.max(p.hp, Number(msg.hp) || 0));
+        }
+      }
       return;
     }
     if (msg.t === 'healPack') {
@@ -8721,6 +8879,8 @@ export class BossMode {
     this.hexCardOffer = null;
     this.hexCardTimer = 0;
     this.hexOfferStage = 0;
+    this.hexCardRev = 0;
+    this.hexPendingPick = null;
   }
 
   /** 汇总本层所有数值来源（核心 / 词缀 / 天气 / 前缀 / 变体 / 场地 / 遗物） */
@@ -8886,7 +9046,10 @@ export class BossMode {
     this.#sendSync(0.01);
   }
 
-  /** 通关三选一：每台机器按 seed + 关卡确定性抽同样的 3 张，各自选各自的 */
+  /**
+   * 通关三选一抽卡池：单人本地抽；组队由房主抽并通过 bossState 下发给客机
+   * （2026-12-01 用户指定：组队改成房主统一选、全队共享一套 build）
+   */
   /** 按 seed + 本关生成三张；连续 3 关没金卡时第 4 关塞一张（玩家选了"允许叠乘+保底福利"） */
   #rollHexCardIds(rng, salt = 0) {
     const counts = new Map();
@@ -8915,6 +9078,10 @@ export class BossMode {
     // 同一层只发一次：本局最后一层不再在 BOSS 倒下时发，
     // 而是等玩家选了「继续挑战」才发（2026-11-22 用户指定顺序：先问继续/领奖，再选卡）
     if (this.hexOfferStage === this.stage) return false;
+    const teamMode = this.variant === 'hex' && !this.solo;
+    // 组队联机：客机不自己抽卡，等房主通过 bossState.hexCards 下发具体卡组
+    // （以前各端按 seed 自抽虽然结果一样，但“谁选”这件事是各管各的，队伍 build 会分裂）
+    if (teamMode && !this.isHost) return false;
     const rng = makeRng((this.hexPlan.seed ^ Math.imul(this.stage, 0x9e3779b1)) >>> 0);
     const picked = this.#rollHexCardIds(rng);
     if (!picked.length) return false;
@@ -8923,15 +9090,48 @@ export class BossMode {
     this.hexOfferStage = this.stage;
     audio.play('hex_card_offer', { gap: 120 });
     this.opts.onHexCards?.({
-      kind: 'card', cards: picked, timeout: 20, allowPick: true, stage: this.stage,
-      extra: { reroll: !this.hexRerollUsed, discard: true },
+      kind: 'card', cards: picked, timeout: 20, teamShared: teamMode,
+      // 组队时客机只读，按钮置灰显示「等待房主选择」
+      allowPick: !teamMode || this.isHost, stage: this.stage,
+      extra: { reroll: !this.hexRerollUsed, discard: !teamMode || this.isHost },
     });
     return true;
   }
 
-  /** 选卡面板上的附加操作：重掷 / 弃牌换血 */
+  /**
+   * 组队联机：房主把当前卡组下发给客机（随 bossState 走，已在服务端白名单）。
+   * 客机收到后弹一份只读面板；结果靠 hexCardPick 广播同步。
+   */
+  #adoptHostCardOffer(cards, stage, rev = 0) {
+    if (this.variant !== 'hex' || this.isHost || this.solo) return;
+    if (!Array.isArray(cards) || !cards.length) return;
+    // 同一关重掷后 rev 会变大，允许覆盖旧面板；否则拒绝乱序/重复下发
+    // （选完之后 hexCardOffer 已清空，但 hexOfferStage/rev 还留着，靠它们挡住迟到的旧卡组）
+    if ((this.hexCardRev || 0) > rev) return;
+    if (this.hexOfferStage === stage && (this.hexCardRev || 0) >= rev) return;
+    this.hexCardOffer = { cards: cards.slice() };
+    this.hexCardTimer = 20;
+    this.hexOfferStage = stage;
+    this.hexCardRev = rev;
+    // 结果比卡组先到（bossState 是 10Hz 轮询、hexCardPick 是即时消息）：
+    // 直接把卡结算掉，不闪一个只有一帧的只读面板
+    const pend = this.hexPendingPick;
+    this.hexPendingPick = null;
+    if (pend && pend.stage === stage && cards.includes(pend.id)) {
+      this.#pickHexCard(pend.id, true);
+      return;
+    }
+    this.opts.onHexCards?.({
+      kind: 'card', cards: this.hexCardOffer.cards, timeout: 20, teamShared: true,
+      allowPick: false, stage, extra: { reroll: false, discard: false },
+    });
+  }
+
+  /** 选卡面板上的附加操作：重掷 / 弃牌换血（组队时只有房主能操作） */
   hexPickAction(act) {
     if (this.variant !== 'hex' || !this.hexCardOffer) return;
+    const teamMode = !this.solo;
+    if (teamMode && !this.isHost) return;
     if (act === 'reroll') {
       if (this.hexRerollUsed || !this.hexPlan) return;
       this.hexRerollUsed = true;
@@ -8939,10 +9139,12 @@ export class BossMode {
       const picked = this.#rollHexCardIds(rng, 1);
       this.hexCardOffer = { cards: picked };
       this.hexCardTimer = 20;
+      // 卡组版本 +1：客机据此覆盖旧的只读面板（否则 hexOfferStage 锁住会拒收）
+      this.hexCardRev = (this.hexCardRev || 0) + 1;
       this.opts.onToast?.('🔄 已重掷本关三选一');
       this.opts.onHexCards?.({
-        kind: 'card', cards: picked, timeout: 20, allowPick: true, stage: this.stage,
-        extra: { reroll: false, discard: true },
+        kind: 'card', cards: picked, timeout: 20, allowPick: true, stage: this.stage, teamShared: teamMode,
+        extra: { reroll: false, discard: !teamMode },
       });
       return;
     }
@@ -8951,41 +9153,74 @@ export class BossMode {
       this.hexCardOffer = null;
       this.hexCardTimer = 0;
       this.opts.onHexCards?.(null);
+      // 组队：弃牌是全队一起弃，房主广播让客机同步关面板 + 各自回血
+      if (teamMode && this.isHost) {
+        this.net?.send({ t: 'hexCardPick', discard: true, stage: this.stage });
+      }
       if (me?.alive) {
         const maxHp = me.maxHp || PLAYER_MAX_HP;
         me.hp = Math.min(maxHp, me.hp + Math.round(maxHp * 0.15));
         this.fx.play('ring', me.boat.pos.x, 1.4, me.boat.pos.z, 1.0);
-        this.opts.onToast?.('🩹 弃牌换血：回复 15% 生命');
       }
+      this.opts.onToast?.(teamMode ? '🩹 全队弃牌换血：各回复 15% 生命' : '🩹 弃牌换血：回复 15% 生命');
     }
   }
 
-  /** 选卡：只作用于本地玩家，伤害结算时按开火人生效 */
-  #pickHexCard(id) {
-    const offer = this.hexCardOffer;
-    if (!offer) return;
-    this.hexCardOffer = null;
-    this.hexCardTimer = 0;
-    const def = HEX_CARDS.find((c) => c.id === id)
-      || HEX_CARDS.find((c) => c.id === offer.cards[0]);
-    if (!def) return;
-    this.hexCardsPicked.push(def.id);
-    const buff = this.#hexBuff(this.myId);
+  /**
+   * 把一张卡的效果写进某个玩家的 buff（伤害结算时按 owner id 取）。
+   * 单人只写自己；组队联机房主选定后全队每人写一份，实现「一支队伍一个 build」。
+   */
+  #grantHexCardTo(id, def) {
+    const buff = this.#hexBuff(id);
     const m = def.mods || {};
     if (m.dmgMul) buff.dmgMul *= m.dmgMul;
     if (m.takenMul) buff.takenMul *= m.takenMul;
     if (m.starterItems) buff.starterItems += m.starterItems;
     if (m.revive) {
       buff.revive += m.revive;
-      const me = this.players.get(this.myId);
-      if (me) me.revives += m.revive;
+      const p = this.players.get(id);
+      if (p) p.revives += m.revive;
     }
     // 机制卡：登记数值，运行时状态在 #hexDamageMul / #damagePlayer 里消费
     for (const key of ['staggerBonus', 'lowHpBonus', 'pierceFront', 'itemEcho', 'shockFeedback', 'lastStand']) {
       if (m[key]) buff[key] += m[key];
     }
     buff.cards.push(def.id);
-    this.opts.onToast?.(`${def.icon} 获得卡牌：${def.name}（${def.desc}）`);
+  }
+
+  /**
+   * 选卡：
+   * - 单人：本地选、只给自己（保持原样）
+   * - 组队联机：房主选、全队共享（客机面板 allowPick=false，只等广播）
+   */
+  #pickHexCard(id, fromNet = false) {
+    const offer = this.hexCardOffer;
+    if (!offer) return;
+    const teamMode = this.variant === 'hex' && !this.solo;
+    // 组队时落子权在房主：客机只能通过房主广播（fromNet）落子，不能本地选；
+    // 房主不接受网络回投，单人也不接受（单机没有网络来源）
+    if (teamMode ? (!this.isHost && !fromNet) : fromNet) return;
+    this.hexCardOffer = null;
+    this.hexCardTimer = 0;
+    const def = HEX_CARDS.find((c) => c.id === id)
+      || HEX_CARDS.find((c) => c.id === offer.cards[0]);
+    if (!def) return;
+    this.hexCardsPicked.push(def.id);
+    if (teamMode) {
+      // 房主：选完立刻广播，全队（含房主自己）一起拿这张卡
+      this.#grantHexCardTo(this.myId, def);
+      for (const pid of this.players.keys()) {
+        if (pid !== this.myId) this.#grantHexCardTo(pid, def);
+      }
+      if (this.isHost && !fromNet) {
+        this.net?.send({ t: 'hexCardPick', id: def.id, stage: this.stage });
+      }
+      this.opts.onToast?.(`${def.icon} 全队获得卡牌：${def.name}（${def.desc}）`);
+    } else {
+      this.#grantHexCardTo(this.myId, def);
+      this.opts.onToast?.(`${def.icon} 获得卡牌：${def.name}（${def.desc}）`);
+    }
+    this.hexBuildCache = null;
     this.opts.onHexCards?.(null);
   }
 
@@ -9045,7 +9280,11 @@ export class BossMode {
     if (this.variant !== 'hex' || !this.hexPlan) return;
     if (this.hexCardOffer) {
       this.hexCardTimer -= dt;
-      if (this.hexCardTimer <= 0) this.#pickHexCard(this.hexCardOffer.cards[0]);
+      // 组队联机只有房主能落子；客机超时后继续挂着等房主的 hexCardPick 广播，
+      // 否则客机 20 秒一到就自作主张拿第一张，和房主选的不一致。
+      if (this.hexCardTimer <= 0 && (this.solo || this.isHost)) {
+        this.#pickHexCard(this.hexCardOffer.cards[0]);
+      }
     }
     // 无尽面板要等通关卡选完再弹（#openEndless 里遇到卡牌浮层会挂起）；
     // 选了「继续挑战」但还在选卡时，由 endlessPendingPortal 接管：卡一选完就升门。

@@ -312,6 +312,13 @@ export class SkyTowerMode {
     // 升降光柱按层独立，只有当前层比赛结束时才开。
     this.layerIndex = 0;
     this.layerPhase = 'wait';     // wait | cutscene | round | travel | done
+    // 客机专用：上一份「房主权威」的层 / 阶段。
+    // 阶段切换必须只认这条线，不能拿本地 layerPhase 判断 —— 本地过场兜底会提前
+    // 把 layerPhase 改成 round，随后迟到的 cutscene 广播就会被误判成「本局结束」，
+    // 提前清场（足球变 dead / 升降梯提前点亮）。
+    this.hostLayer = null;
+    this.hostLayerPhase = null;
+    this.hostLeftSeen = R.LAYER_ROUND;
     this.layerTimeLeft = R.LAYER_ROUND;
     this.layerWaitLeft = R.LAYER_WAIT;
     this.cutsceneLeft = 0;
@@ -539,6 +546,9 @@ export class SkyTowerMode {
       const r2 = parts[1] || '冲刺';
       const name = String(info.name || '');
       const long = [...name].length >= 5;
+      // 规则两格并排各只有 ~230 单位宽：第 3/5 层这种长句会直接顶出卡片
+      // （"棋盘落雷"就是这样溢出的）。超过 9 个字就改成整行竖排，并允许换行。
+      const ruleStacked = [r1, r2].some((t) => [...String(t)].length > 9);
       const starPos = [
         'left:calc(16 * var(--ru));top:calc(16 * var(--ru))',
         'right:calc(16 * var(--ru));top:calc(16 * var(--ru))',
@@ -556,7 +566,7 @@ export class SkyTowerMode {
         stars,
         `<div class="badge"><i></i><span>第 ${shown + 1} / ${layerCount()} 层</span><i></i></div>`,
         `<h1 class="title${long ? ' long' : ''}">${cardEsc(name)}</h1>`,
-        '<div class="rules">',
+        `<div class="rules${ruleStacked ? ' stacked' : ''}">`,
         `<div class="rcell"><span class="ic">${art ? `<img src="${art}" alt="">` : ''}</span><span class="tx">${cardEsc(r1)}</span></div>`,
         `<div class="rcell"><span class="kbd">K</span><span class="tx">${cardEsc(r2)}</span></div>`,
         '</div>',
@@ -1009,8 +1019,10 @@ export class SkyTowerMode {
     this.layerWaitLeft = R.LAYER_WAIT;
     this.layerTimeLeft = R.LAYER_ROUND;
     this.upliftOpen = false;
-    this.arena.setUpliftOpen(false, layer);
-    this.scenery.setUpliftOpen(false, layer);
+    // 换层时把所有层的升降光柱一起关掉：以前只关「当前层」，上一层打完留下的
+    // 光柱会一直亮着（尤其客机），看起来像"这一层刚开始梯子就开着"。
+    this.arena.setUpliftOpen(false);
+    this.scenery.setUpliftOpen(false);
     this.#applyLayerWeather(layer);
     this.#showLayerCard(layer, false);
     // 规则卡期间镜头在环绕本层，这里不能 snapTo 锁回赛艇；
@@ -1028,6 +1040,9 @@ export class SkyTowerMode {
       mod.timeLeft = R.LAYER_ROUND;
       if ('running' in mod) mod.running = true;
     }
+    // 新一层正式开赛：给本层小游戏一个干净的初始状态。足球必须重置，否则
+    // 上一轮遗留的 dead / resetTimer=1e9 会让客机的本地预判永久失效。
+    try { mod?.startRound?.(); } catch { /* 初始状态失败不阻断开赛 */ }
     this.#hideLayerCard();
     // 镜头从环绕位直接切回船尾，别让玩家在开赛瞬间看着镜头慢慢飞回来
     this.onCinemaEnd?.();
@@ -1151,42 +1166,94 @@ export class SkyTowerMode {
     this.scenery.setUpliftOpen(true, L);
   }
 
-  /** 客机跟随房主的逐层状态 */
+  /** 关掉所有层的升降光柱（换层 / 规则过场时必须清干净上一层的残留） */
+  #closeAllUplifts() {
+    this.upliftOpen = false;
+    this.arena.setUpliftOpen(false);
+    this.scenery.setUpliftOpen(false);
+  }
+
+  /**
+   * 客机跟随房主的逐层状态。
+   *
+   * 关键：阶段切换只认「房主上一次广播的阶段」（hostLayerPhase），不认本地
+   * layerPhase。客机的过场兜底会提前把 layerPhase 改成 round（无头/低帧率下
+   * 本地游戏时间比房主快），如果拿它做判断，随后迟到的 cutscene 广播就会被
+   * 当成「本局结束」——提前清场（足球 dead + resetTimer=1e9 → 客机碰球 1 秒
+   * 才动）并把升降梯提前点亮。改成幂等处理后，同一条 cutscene 广播重复多少次
+   * 都只做同一件事，不会产生假的状态切换。
+   */
   #applyLayerState(e) {
     const layer = Math.max(0, Math.min(layerCount() - 1, e.layer | 0));
-    const prev = this.layerIndex;
-    const prevPhase = this.layerPhase;
+    const hostPrevLayer = this.hostLayer;
+    const hostPrevPhase = this.hostLayerPhase;
+    const prevLayer = this.layerIndex;
+    // 房主广播的状态是否真的变了（层或阶段）
+    const changed = hostPrevPhase !== e.ph || hostPrevLayer !== layer;
+    this.hostLayer = layer;
+    this.hostLayerPhase = e.ph || hostPrevPhase;
     this.layerIndex = layer;
-    if (e.ph) this.layerPhase = e.ph;
-    if (Number.isFinite(e.left)) this.layerTimeLeft = Math.max(0, e.left);
+    if (Number.isFinite(e.left)) {
+      this.layerTimeLeft = Math.max(0, e.left);
+      this.hostLeftSeen = this.layerTimeLeft;
+    }
     if (Number.isFinite(e.wait)) this.layerWaitLeft = Math.max(0, e.wait);
-    // 本层比赛结束：客机跟着清场（房主已清，这里保证画面一致）
-    if (prevPhase === 'round' && this.layerPhase !== 'round') this.#clearLayer(prev);
-    if (layer !== prev) this.#applyLayerWeather(layer);
-    if (this.layerPhase === 'cutscene' && (prev !== layer || prevPhase !== 'cutscene')) {
-      this.cutsceneLeft = Math.max(this.cutsceneLeft, R.LAYER_CUTSCENE);
-      this.#showLayerCard(layer, false);
-      // 客机也等规则卡收起（#startRound）才锁视角，和房主保持一致
-    }
-    if (this.layerPhase === 'round') {
-      // 客机：进入/切换本层时把模块倒计时对齐房主；之后本地平滑跑，等下一次广播纠偏
-      if (prevPhase !== 'round' || prev !== layer) {
-        const mod = this.#moduleForLayer(layer);
-        if (mod && Number.isFinite(mod.timeLeft)) {
-          mod.timeLeft = Math.max(0, Math.min(R.LAYER_ROUND, this.layerTimeLeft));
-          if ('running' in mod) mod.running = true;
+    if (layer !== prevLayer) this.#applyLayerWeather(layer);
+
+    // 本层比赛真正结束：同一层 round → travel/done；或者直接跳到下一层的过场
+    // （说明错过了 travel 广播）。清场与房主同一口径，不会在规则过场里误触发。
+    const roundEnded = hostPrevPhase === 'round' && (
+      (hostPrevLayer === layer && (e.ph === 'travel' || e.ph === 'done'))
+      || hostPrevLayer !== layer
+    );
+    if (roundEnded) this.#clearLayer(hostPrevLayer);
+
+    switch (e.ph) {
+      case 'cutscene':
+        if (changed) {
+          this.layerPhase = 'cutscene';
+          this.cutsceneLeft = Math.max(this.cutsceneLeft, R.LAYER_CUTSCENE);
+          this.#showLayerCard(layer, false);
+          // 客机也等规则卡收起（#startRound）才锁视角，和房主保持一致
         }
-      }
-      this.#hideLayerCard();
+        // 不论重复广播多少次都保持"本层还没开打"：升降梯一律关闭
+        this.#closeAllUplifts();
+        break;
+      case 'round':
+        if (changed) {
+          // 新一层开赛：模块倒计时对齐房主，并给模块一个干净的初始状态
+          const mod = this.#moduleForLayer(layer);
+          if (mod && Number.isFinite(mod.timeLeft)) {
+            mod.timeLeft = Math.max(0, Math.min(R.LAYER_ROUND, this.layerTimeLeft));
+            if ('running' in mod) mod.running = true;
+          }
+          try { mod?.startRound?.(); } catch { /* 初始状态失败不阻断开赛 */ }
+          this.#closeAllUplifts();
+        }
+        this.layerPhase = 'round';
+        this.#hideLayerCard();
+        break;
+      case 'travel':
+        this.layerPhase = 'travel';
+        // 幂等：这一层打完 → 房主已经开梯，客机保持同一状态
+        this.#applyRemoteUplift(layer);
+        break;
+      case 'done':
+        this.layerPhase = 'done';
+        this.#closeAllUplifts();
+        break;
+      default:
+        // wait（以及未知阶段）：保留房主口径，但不点亮任何升降梯
+        if (e.ph) this.layerPhase = e.ph;
+        this.#closeAllUplifts();
+        break;
     }
-    // 客机：房主一离开 round（倒计时归零）就按“刚结束的那层”点亮升降梯。
-    // 以前只等 towerOpen 或本地计时归零；客机计时稍慢时 phase 先变成 wait，
-    // 本地预测不再触发，表现就是“倒计时 0 了，升降梯还要过几十秒才出现”。
-    if (prevPhase === 'round' && this.layerPhase !== 'round' && this.layerPhase !== 'done') {
-      this.#applyRemoteUplift(prev);
+    // 本地预测兜底：倒计时归零的当帧就可以开梯（房主下一次广播会覆盖）。
+    // 只允许在「房主上一次广播的剩余时间也已经快见底」时提前开，
+    // 避免低帧率下客机游戏时间偏快、提前十几秒把梯子点亮。
+    if (this.layerPhase === 'round' && this.layerTimeLeft <= 0 && this.hostLeftSeen <= 1.5) {
+      this.#applyRemoteUplift(this.layerIndex);
     }
-    if (this.layerPhase === 'cutscene' || this.layerPhase === 'done') this.upliftOpen = false;
-    else if (this.layerPhase === 'travel') this.upliftOpen = true;
   }
 
   /** 超时强拉：本地船 / AI 直接挪到目标层，客机收到 towerPull 自己挪 */

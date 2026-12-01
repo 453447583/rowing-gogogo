@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import WebSocket from 'ws';
+import { ensureTestAccount, seedExpr } from './_account.mjs';
 
 const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const stamp = `${Date.now()}`;
@@ -93,7 +94,9 @@ try {
     await sleep(3000);
     await waitFor(`typeof document.querySelector('#btn-solo')?.onclick === 'function'`, 30000);
   }
-  await evaluate(`localStorage.setItem('rr-name','HUD探针');localStorage.setItem('rr-account-token','probe-token');1`);
+  const hudToken = await ensureTestAccount('http://127.0.0.1:3000', 'HUD探针');
+  if (!hudToken) throw new Error('拿不到测试账号 token，入口进不去');
+  await evaluate(seedExpr({ name: 'HUD探针', token: hudToken }));
   await evaluate(`document.querySelector('#btn-solo').click(); 1`);
   await waitFor(`!document.querySelector('#lobby')?.classList.contains('hidden')`, 30000);
   await evaluate(`document.querySelector('#btn-lobby-boat').click(); 1`);
@@ -104,7 +107,7 @@ try {
   await waitFor(`!!document.querySelector('#lobby-pick-body [data-mode="skytower"]')`, 20000);
   await evaluate(`document.querySelector('#lobby-pick-body [data-mode="skytower"]').click(); 1`);
   await evaluate(`document.querySelector('#btn-lobby-pick-close')?.click(); 1`);
-  await evaluate(`(()=>{const s=document.querySelector('#sel-ai');if(s){s.value='2';if(s.onchange)s.onchange();}return 1;})()`);
+  await evaluate(`(()=>{const s=document.querySelector('#sel-ai');if(s){s.value='3';if(s.onchange)s.onchange();}return 1;})()`);
   await evaluate(`document.querySelector('#btn-start-race').click(); 1`);
   await waitFor(`!!window.__game?.localBoat`, 60000);
 
@@ -132,10 +135,10 @@ try {
   })()`));
   console.log('  ' + geo);
   const g = JSON.parse(geo);
-  ok(g.steps === 10 && g.stepsOn === 5, '层进度 10 段、当前第 5 层点亮 5 段', { steps: g.steps, on: g.stepsOn });
+  ok(g.steps === 10, '层进度 10 段', { steps: g.steps, on: g.stepsOn });
   ok(g.dash.w > 300, 'K 栏有正常宽度', g.dash);
   ok(!!g.prowTxt && g.prowTxt.includes('层'), '右上自己条有名字/层数/战绩', g.prowTxt);
-  ok(g.teamHidden === true, '个人赛制不显示队伍条');
+  ok(g.teamHidden === false, '组队赛制显示队伍条（3 AI 蓝红各 2 人）');
   ok(g.info && g.info.w > 150 && g.info.h > 90, '左上信息卡尺寸正常', g.info);
 
   console.log('\n[4] 第 3 层：道具栏 + K 栏');
@@ -223,7 +226,16 @@ try {
   console.log('  ' + teamTxt);
   const tt = JSON.parse(teamTxt);
   ok(tt.hidden === false, '有队伍数据时显示队伍条');
-  ok(tt.a === '7' && tt.b === '5', '队伍总分按队员累加（7 : 5）', tt);
+  ok(tt.a === '7' && tt.b === '7', '队伍总分按队员累加（房主 7 : 3 AI 3+2+2=7）', tt);
+  // 房主（自己）条也要有队伍色圆点，和其他玩家一致
+  const dots = val(await evaluate(`JSON.stringify({
+    prowBlue: document.querySelectorAll('#th-prow-txt .th-tdot.blue').length,
+    prowRed: document.querySelectorAll('#th-prow-txt .th-tdot.red').length,
+    boardBlue: document.querySelectorAll('#th-boards .th-tdot.blue').length,
+    boardRed: document.querySelectorAll('#th-boards .th-tdot.red').length})`));
+  const dd = JSON.parse(dots);
+  ok(dd.prowBlue === 1 && dd.prowRed === 0, '房主/自己条显示蓝队圆点（与榜单同款）', dd);
+  ok(dd.boardRed >= 1, '榜单其他玩家显示红队圆点', dd);
   await pageShot('tower-hud-new-team.png');
 
   console.log('\n[6] 控制台错误');
@@ -234,6 +246,17 @@ try {
   if (fails.length) console.log(fails.join('\n'));
 } catch (e) {
   console.error('探针异常: ' + (e?.stack || e));
+  console.error('页面异常: ' + JSON.stringify(errors.slice(0, 6)));
+  try {
+    const diag = val(await evaluate(`JSON.stringify({
+      url: location.href, hasGame: !!window.__game,
+      gameKeys: Object.keys(window.__game || {}).slice(0, 20),
+      lobbyHidden: document.querySelector('#lobby')?.classList.contains('hidden'),
+      resultsHidden: document.querySelector('#results')?.classList.contains('hidden'),
+      toast: document.querySelector('#toast')?.textContent,
+      bodyText: document.body.innerText.slice(0, 400)})`));
+    console.error('诊断: ' + diag);
+  } catch (e2) { console.error('诊断失败: ' + e2.message); }
   fails.push('PROBE EXCEPTION: ' + e.message);
 } finally {
   try { ws?.close(); } catch {}

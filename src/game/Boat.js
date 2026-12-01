@@ -550,8 +550,8 @@ export class Boat {
     this.bubbleWrapTimer = 0;  // 水泡特效独立寿命，兜底保证到期必收
     // 「方向转换器」：左右操控反转（由施放者之外的所有玩家施加）
     this.reverseControlTimer = 0;
-    this.devilMark = null;
-    this.shameMark = null;
+    this.reverseMark = null;
+    this.slowMark = null;
 
     // 远程艇插值目标
     this.target = null;
@@ -636,7 +636,7 @@ export class Boat {
       // 减速艇：极速 ×0.5（区别于导弹的 ×0.4 slow），头顶挂红色汗颜标记
       case 'halfSpeed':
         this.halfSpeedTimer = Math.max(this.halfSpeedTimer, dur || 4);
-        this.#ensureShameMark();
+        this.#ensureSlowMark();
         break;
       // 追踪章鱼怪：触手缠身 → 转向锁死 + 拖拽偏航 + 速度 -30%
       case 'octoGrab':
@@ -671,7 +671,7 @@ export class Boat {
       // 方向转换器：左右操控反转
       case 'reverse':
         this.reverseControlTimer = Math.max(this.reverseControlTimer, dur || 5);
-        this.#ensureDevilMark();
+        this.#ensureReverseMark();
         break;
       case 'ink': /* 墨汁仅本地 HUD 呈现，远程无需处理 */ break;
       case 'inkStun': // 墨鱼喷墨直接命中：短暂致盲失控
@@ -1708,89 +1708,130 @@ export class Boat {
     this.bubbleWrap.visible = false;
   }
 
-  /** 方向转换器：被反转操控期间头顶飘一个小恶魔 */
-  #ensureDevilMark() {
-    if (this.devilMark) {
-      this.devilMark.visible = true;
-      return;
-    }
+  // ---------- 头顶状态图标：和 BOSS 破绽眩晕同款的"绕头转圈" ----------
+  // 旧版是红色程序化几何（小恶魔/汗滴），颜色脏、辨识度低。现在统一改成
+  // 圆形徽章 Sprite：默认内置 emoji 图标；把 AI 生成的美术图放到
+  // public/textures/marks/<kind>.png（浏览器路径 /textures/marks/<kind>.png）
+  // 就会自动替换，无需改代码。
+  static _markTex = new Map();
+
+  #markTexture(kind, emoji, ring) {
+    const hit = Boat._markTex.get(kind);
+    if (hit) return hit;
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d');
+    // 深色圆底 + 同色发光描边：亮天空/白海面上也能一眼看清
+    ctx.beginPath();
+    ctx.arc(64, 64, 52, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(8, 16, 28, 0.62)';
+    ctx.fill();
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = ring;
+    ctx.stroke();
+    // 内置兜底图标（Q 版 emoji，非红色程序化几何）
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '74px "Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif';
+    ctx.shadowColor = ring;
+    ctx.shadowBlur = 12;
+    ctx.fillText(emoji, 64, 68);
+    ctx.restore();
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    Boat._markTex.set(kind, tex);
+    return tex;
+  }
+
+  /**
+   * 头顶绕圈图标组。
+   * @param {string} kind 外部美术图文件名（不含扩展名）
+   * @param {string} emoji 没有外部图时的内置图标
+   * @param {string} ring 描边/辉光颜色
+   * @param {number} count 绕圈数量
+   */
+  #ensureOrbitMark(kind, emoji, ring, count, cfg = {}) {
     const g = new THREE.Group();
-    const mat = new THREE.MeshBasicMaterial({ color: 0xff4a5a, depthTest: false });
-    // 一对小犄角
-    for (const s of [-1, 1]) {
-      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.62, 6), mat);
-      horn.position.set(s * 0.24, 0.24, 0);
-      horn.rotation.z = s * -0.5;
-      g.add(horn);
+    const tex = this.#markTexture(kind, emoji, ring);
+    for (let i = 0; i < count; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: tex, transparent: true, depthWrite: false, depthTest: false,
+        toneMapped: false, fog: false,
+      });
+      const s = new THREE.Sprite(mat);
+      s.scale.setScalar(cfg.size ?? 1);
+      s.frustumCulled = false;
+      s.renderOrder = 999;
+      g.add(s);
+      // 有外部 AI 美术图就用外部的；没有就继续用内置 emoji 徽章
+      new THREE.TextureLoader().load(`/textures/marks/${kind}.png`, (t2) => {
+        t2.colorSpace = THREE.SRGBColorSpace;
+        mat.map = t2;
+        mat.needsUpdate = true;
+      }, undefined, () => { /* 外部图不存在：静默回退 */ });
     }
-    // 恶魔头
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.34, 12, 10), mat);
-    g.add(head);
-    const eyes = new THREE.MeshBasicMaterial({ color: 0xfff0a0, depthTest: false });
-    for (const s of [-1, 1]) {
-      const e = new THREE.Mesh(new THREE.SphereGeometry(0.07, 6, 5), eyes);
-      e.position.set(s * 0.13, 0.06, 0.3);
-      g.add(e);
-    }
-    g.position.y = 2.6;
+    g.userData = {
+      y: cfg.y ?? 3.0,
+      radius: cfg.radius ?? 1.05,
+      squash: cfg.squash ?? 0.34,
+      bob: cfg.bob ?? 0.14,
+      orbit: cfg.orbit ?? 3.2,
+      spin: cfg.spin ?? 2.2,
+    };
+    g.position.y = g.userData.y;
     g.renderOrder = 999;
     this.group.add(g);
-    this.devilMark = g;
+    return g;
   }
 
-  #updateDevilMark(t) {
-    const g = this.devilMark;
+  /** 每帧：图标绕头转圈 + 自身持续自转（active=false 时整组隐藏） */
+  #updateOrbitMark(g, t, active) {
     if (!g) return;
-    g.visible = this.reverseControlTimer > 0;
-    if (!g.visible) return;
-    // 悬浮 + 轻微摇晃，读作"被附身"而不是模型的一部分
-    g.position.y = 2.6 + Math.sin(t * 3.4) * 0.16;
-    g.rotation.z = Math.sin(t * 2.6) * 0.18;
-    g.rotation.y = t * 1.6;
+    g.visible = active;
+    if (!active) return;
+    const u = g.userData;
+    g.position.y = u.y + Math.sin(t * 4.2) * u.bob;
+    const n = g.children.length;
+    for (let i = 0; i < n; i++) {
+      const a = t * u.orbit + (i * Math.PI * 2) / n;
+      g.children[i].position.set(
+        Math.cos(a) * u.radius,
+        Math.sin(a * 2 + i) * u.bob,
+        Math.sin(a) * u.radius * u.squash,
+      );
+      g.children[i].material.rotation = t * u.spin + i * 0.9;
+    }
   }
 
-  /** 减速艇：被减速期间头顶挂一滴红色汗颜/汗珠，读作“被打到手忙脚乱” */
-  #ensureShameMark() {
-    if (this.shameMark) {
-      this.shameMark.visible = true;
+  /** 方向转换器：两只小恶魔绕头转圈（左右操作反转） */
+  #ensureReverseMark() {
+    if (this.reverseMark) {
+      this.reverseMark.visible = true;
       return;
     }
-    const g = new THREE.Group();
-    const red = new THREE.MeshBasicMaterial({ color: 0xff3b4a, depthTest: false });
-    // 汗滴主体（倒锥 + 球，读作一大滴汗）
-    const drop = new THREE.Mesh(new THREE.SphereGeometry(0.32, 12, 10), red);
-    drop.scale.set(0.78, 1.12, 0.78);
-    g.add(drop);
-    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.5, 8), red);
-    tip.position.y = 0.46;
-    g.add(tip);
-    // 两侧红色汗线（经典“汗颜”三道）
-    for (const s of [-1, 1]) {
-      for (let i = 0; i < 2; i++) {
-        const line = new THREE.Mesh(
-          new THREE.BoxGeometry(0.07, 0.3 + i * 0.12, 0.07),
-          red,
-        );
-        line.position.set(s * (0.46 + i * 0.16), 0.22 - i * 0.16, 0);
-        line.rotation.z = s * (0.5 + i * 0.3);
-        g.add(line);
-      }
-    }
-    g.position.y = 2.55;
-    g.renderOrder = 999;
-    this.group.add(g);
-    this.shameMark = g;
+    this.reverseMark = this.#ensureOrbitMark('reverse-devil', '👿', 'rgba(176,132,255,0.95)', 2, {
+      size: 1.12, radius: 0.95, y: 3.0, orbit: 3.6, spin: 2.6, bob: 0.12,
+    });
   }
 
-  #updateShameMark(t) {
-    const g = this.shameMark;
-    if (!g) return;
-    g.visible = this.halfSpeedTimer > 0;
-    if (!g.visible) return;
-    // 汗滴上下点动 + 左右摆，像在“滴汗”
-    g.position.y = 2.55 + Math.sin(t * 5.2) * 0.12;
-    g.rotation.z = Math.sin(t * 4.4) * 0.22;
-    g.rotation.y = Math.sin(t * 1.8) * 0.3;
+  #updateReverseMark(t) {
+    this.#updateOrbitMark(this.reverseMark, t, this.reverseControlTimer > 0);
+  }
+
+  /** 减速艇：三只小乌龟慢悠悠绕头转圈（速度减半） */
+  #ensureSlowMark() {
+    if (this.slowMark) {
+      this.slowMark.visible = true;
+      return;
+    }
+    this.slowMark = this.#ensureOrbitMark('slow-turtle', '🐢', 'rgba(120,235,180,0.95)', 3, {
+      size: 0.92, radius: 1.08, y: 2.95, orbit: 2.15, spin: 1.5, bob: 0.1,
+    });
+  }
+
+  #updateSlowMark(t) {
+    this.#updateOrbitMark(this.slowMark, t, this.halfSpeedTimer > 0);
   }
 
   /** 四角星贴图：晕眩标志用（静态缓存，全艇共用一张） */
@@ -2089,7 +2130,7 @@ export class Boat {
     this.bubbleWrapTimer = 0;
     this.reverseControlTimer = 0;
     this.#clearBubbleWrap();
-    this.#updateDevilMark(0);
+    this.#updateReverseMark(0);
     this.#updateDizzyMark(0);
     // 重生/重开：清空远端快照历史，避免缓冲里的旧位姿把船拽回重生点
     this.remoteSnaps.length = 0;
@@ -2461,8 +2502,8 @@ export class Boat {
     if (this.bubbleWrapTimer > 0 && (this.bubbleWrapTimer -= dt) <= 0) {
       this.#clearBubbleWrap();
     }
-    this.#updateDevilMark(t);
-    this.#updateShameMark(t);
+    this.#updateReverseMark(t);
+    this.#updateSlowMark(t);
     this.#updateDizzyMark(t);
     const controllable = this.stunTimer <= 0 && this.sinkTimer <= 0 && this.spinTimer <= 0
       && this.bubbleLiftTimer <= 0 && this.geyserLiftTimer <= 0 && this.octoGrabTimer <= 0
@@ -3710,8 +3751,8 @@ export class Boat {
       this.#clearBubbleWrap();
     }
     if (this.reverseControlTimer > 0) this.reverseControlTimer -= dt;
-    this.#updateDevilMark(t);
-    this.#updateShameMark(t);
+    this.#updateReverseMark(t);
+    this.#updateSlowMark(t);
     this.#updateDizzyMark(t);
     if (this.bubbleWrap?.visible) this.#updateBubbleWrap(t);
     // 漩涡打转：远程艇视觉自旋（模型自转，不干扰航向插值）。
