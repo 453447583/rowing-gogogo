@@ -73,160 +73,6 @@ function auroraTexture() {
   return tex;
 }
 
-// ---------- 程序化星球贴图 ----------
-// 远景星球之前是 Icosahedron + flatShading 的纯色球 + 圆环，近看像“程序星球”。
-// 这里改用等距柱状（equirectangular）贴图：纬向云带、涡旋、陨坑都画进 2K 贴图，
-// 再配一张灰度高度图当 bumpMap，侧光扫过去会有真实的明暗起伏。
-// x 方向按噪声格点宽度取模，保证经度首尾无缝，球面看不到接缝。
-
-const lerp3 = (a, b, t) => [
-  a[0] + (b[0] - a[0]) * t,
-  a[1] + (b[1] - a[1]) * t,
-  a[2] + (b[2] - a[2]) * t,
-];
-
-function planetSkin(seed, mode, palette, size = 512) {
-  const w = size;
-  const h = size >> 1;
-  const rnd = mulberry32(seed);
-  const lattice = (gw, gh) => {
-    const a = new Float32Array(gw * gh);
-    for (let i = 0; i < a.length; i++) a[i] = rnd();
-    return { a, gw, gh };
-  };
-  // 多分辨率噪声：每一倍频用一张不同大小的格点，v 始终在 0~1 内采样。
-  // 之前是「小格点 + 把 v 乘以频率」，纬度方向很快被 clamp 成同一行，
-  // 结果球面出现一圈圈竖向条纹（圣阳看起来像条纹橙球）。
-  const grids = [lattice(16, 8), lattice(32, 16), lattice(64, 32), lattice(128, 64)];
-  const sample = (l, u, v) => {
-    const x = u * l.gw;
-    const y = Math.min(Math.max(v, 0), 1) * (l.gh - 1);
-    const x0 = Math.floor(x);
-    const y0 = Math.floor(y);
-    const fx = x - x0;
-    const fy = y - y0;
-    const sx = fx * fx * (3 - 2 * fx);
-    const sy = fy * fy * (3 - 2 * fy);
-    const gx0 = ((x0 % l.gw) + l.gw) % l.gw;
-    const gx1 = (((x0 + 1) % l.gw) + l.gw) % l.gw;
-    const gy0 = Math.min(Math.max(y0, 0), l.gh - 1);
-    const gy1 = Math.min(Math.max(y0 + 1, 0), l.gh - 1);
-    const at = (gx, gy) => l.a[gy * l.gw + gx];
-    const top = at(gx0, gy0) * (1 - sx) + at(gx1, gy0) * sx;
-    const bot = at(gx0, gy1) * (1 - sx) + at(gx1, gy1) * sx;
-    return top * (1 - sy) + bot * sy;
-  };
-  const noise = (i, u, v) => sample(grids[i], u, v);
-  const fbm = (u, v) => noise(0, u, v) * 0.46
-    + noise(1, u + 0.37, v) * 0.28
-    + noise(2, u + 0.71, v) * 0.17
-    + noise(3, u + 0.13, v) * 0.09;
-
-  const colC = document.createElement('canvas');
-  colC.width = w; colC.height = h;
-  const bmpC = document.createElement('canvas');
-  bmpC.width = w; bmpC.height = h;
-  const cctx = colC.getContext('2d');
-  const bctx = bmpC.getContext('2d');
-  const cimg = cctx.createImageData(w, h);
-  const bimg = bctx.createImageData(w, h);
-  const base = palette.base;
-  const light = palette.light;
-  const dark = palette.dark;
-  const accent = palette.accent;
-  const bands = palette.bands || 8;
-
-  for (let y = 0; y < h; y++) {
-    const v = y / (h - 1);
-    for (let x = 0; x < w; x++) {
-      const u = x / w;
-      let col;
-      let height;
-      if (mode === 'gas') {
-        // 纬向云带 + 低频扭曲：越靠近赤道越亮，两极压暗
-        const warp = (fbm(u * 1.4, v) - 0.5) * 1.6
-          + Math.sin(u * Math.PI * 6 + v * 9) * 0.1;
-        const t = 0.5 + 0.5 * Math.sin(v * bands * Math.PI * 2 + warp * 2.6);
-        const fine = noise(3, u * 5.7, v) * 0.65 + noise(2, u * 3.1 + 0.5, v) * 0.35 - 0.5;
-        col = lerp3(base, light, Math.min(1, t * 0.8 + Math.max(0, 0.16 - Math.abs(v - 0.5)) * 0.9));
-        col = lerp3(col, dark, Math.min(1, (1 - t) * 0.4 + Math.max(0, -fine) * 0.42));
-        col = lerp3(col, accent, Math.max(0, fine) * 0.1);
-        height = 96 + t * 84 + fine * 28;
-      } else {
-        // 岩质卫星：fbm 阈值分海陆，再叠细碎高原
-        const n = fbm(u * 1.1, v) * 0.72 + noise(3, u * 2.9 + 0.2, v) * 0.28;
-        if (n > 0.53) {
-          col = lerp3(dark, light, Math.min(1, (n - 0.53) / 0.38));
-          height = 120 + (n - 0.5) * 280;
-        } else {
-          col = lerp3(dark, base, Math.min(1, Math.max(0, (n - 0.26) / 0.27) * 0.55));
-          height = 58 + n * 90;
-        }
-      }
-      const i = (y * w + x) * 4;
-      cimg.data[i] = col[0];
-      cimg.data[i + 1] = col[1];
-      cimg.data[i + 2] = col[2];
-      cimg.data[i + 3] = 255;
-      bimg.data[i] = height;
-      bimg.data[i + 1] = height;
-      bimg.data[i + 2] = height;
-      bimg.data[i + 3] = 255;
-    }
-  }
-  cctx.putImageData(cimg, 0, 0);
-  bctx.putImageData(bimg, 0, 0);
-
-  if (mode === 'gas') {
-    // 大红斑式的涡旋风暴：几团斜椭圆，颜色取亮色/暗色叠在云带上
-    for (let i = 0; i < 5; i++) {
-      const cx = rnd() * w;
-      const cy = h * (0.24 + rnd() * 0.52);
-      const rx = w * (0.022 + rnd() * 0.05);
-      const ry = rx * (0.42 + rnd() * 0.38);
-      const g = cctx.createRadialGradient(0, 0, rx * 0.1, 0, 0, rx);
-      g.addColorStop(0, `rgba(${accent[0]},${accent[1]},${accent[2]},0.6)`);
-      g.addColorStop(0.55, `rgba(${light[0]},${light[1]},${light[2]},0.28)`);
-      g.addColorStop(1, `rgba(${dark[0]},${dark[1]},${dark[2]},0)`);
-      cctx.save();
-      cctx.translate(cx, cy);
-      cctx.rotate((rnd() - 0.5) * 0.5);
-      cctx.scale(1, ry / rx);
-      cctx.fillStyle = g;
-      cctx.beginPath();
-      cctx.arc(0, 0, rx, 0, Math.PI * 2);
-      cctx.fill();
-      cctx.restore();
-    }
-  } else {
-    // 陨坑：亮环 + 暗坑底，同时写进高度图让 bump 也凹下去
-    for (let i = 0; i < 90; i++) {
-      const cx = rnd() * w;
-      const cy = h * (0.08 + rnd() * 0.84);
-      const r = (1.2 + rnd() * 7) * (w / 512);
-      for (const [c2, rad] of [[cctx, r], [bctx, r]]) {
-        const g = c2.createRadialGradient(cx - r * 0.25, cy - r * 0.28, r * 0.08, cx, cy, r);
-        g.addColorStop(0, c2 === cctx ? 'rgba(18,13,9,0.5)' : 'rgba(0,0,0,0.55)');
-        g.addColorStop(0.72, c2 === cctx ? 'rgba(58,42,26,0.32)' : 'rgba(0,0,0,0.25)');
-        g.addColorStop(0.92, c2 === cctx ? 'rgba(255,232,190,0.34)' : 'rgba(255,255,255,0.5)');
-        g.addColorStop(1, 'rgba(0,0,0,0)');
-        c2.fillStyle = g;
-        c2.beginPath();
-        c2.arc(cx, cy, r, 0, Math.PI * 2);
-        c2.fill();
-      }
-    }
-  }
-
-  const map = new THREE.CanvasTexture(colC);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.anisotropy = 4;
-  const bump = new THREE.CanvasTexture(bmpC);
-  bump.wrapS = THREE.RepeatWrapping;
-  return { map, bump };
-}
-
 /** 太阳表面：米粒组织 + 稀疏黑子，给巨大圣阳一颗有细节的核心。 */
 function sunSkin(seed) {
   const w = 512;
@@ -1137,97 +983,18 @@ export class BossThemes {
       s.position.set(Math.cos(a) * dist, 1.4 + rng() * 2.2, Math.sin(a) * dist);
     }
 
-    // ===== 宇宙星球海洋：环星 / 金冠 / 金树林 / 金火山 / 流星雨 =====
-    // 环星：高面数球体 + 程序化等距柱状贴图（云带/风暴/陨坑）+ bump 高度图，
-    // 再叠一圈大气辉光和带缝隙、带行星影的环。远景不再是低模纯色球。
-    const planet = (x, y, z, radius, opts) => {
-      const g = new THREE.Group();
-      g.position.set(x, y, z);
-      g.rotation.z = (rng() - 0.5) * 0.35;
-      const skin = planetSkin((rng() * 1e9) | 0, opts.mode, opts.palette, radius > 34 ? 768 : 512);
-      const bodyMat = new THREE.MeshStandardMaterial({
-        map: skin.map,
-        bumpMap: skin.bump,
-        bumpScale: 1.6,
-        roughness: opts.mode === 'gas' ? 0.9 : 0.98,
-        metalness: 0,
-        // 背光面不能全黑：用同一张表面贴图做暗发光，保留“夜面仍可辨认”的星球感
-        emissive: new THREE.Color(opts.palette.night),
-        emissiveMap: skin.map,
-        emissiveIntensity: 0.4,
-        fog: false,
-      });
-      // 自转只转球体，别把光环一起甩起来
-      const spin = new THREE.Group();
-      spin.add(new THREE.Mesh(new THREE.SphereGeometry(radius, 96, 64), bodyMat));
-      g.add(spin);
-      // 大气散射：光晕中心会被球体挡掉，只留边缘一圈暖光
-      const halo = this.#sprite(tex, opts.palette.glow, 0.14, radius * 5.4);
-      halo.position.set(x, y, z);
-      if (opts.ring) {
-        const inF = opts.ring.inner;
-        const outF = opts.ring.outer;
-        const pivot = new THREE.Group();
-        pivot.rotation.x = Math.PI / 2 - opts.ring.tilt;
-        pivot.rotation.z = (rng() - 0.5) * 0.18;
-        // 环带用实色同心圆环拼出来：远景缩小时比带透明通道的贴图稳，
-        // 不会因为 mipmap 把细环带平均成透明。
-        const bands = [
-          [0.00, 0.10, 0x6f4a18, 0.55],
-          [0.10, 0.30, 0xc08a3a, 0.8],
-          [0.30, 0.38, 0x8a5a1f, 0.52],
-          [0.38, 0.55, 0xe8c884, 0.76],
-          [0.55, 0.62, 0x9a6a28, 0.4],   // 卡西尼缝，故意压暗压薄
-          [0.62, 0.82, 0xd9a24a, 0.78],
-          [0.82, 0.93, 0xffe6b0, 0.66],
-          [0.93, 1.00, 0xb07a30, 0.52],
-        ];
-        for (const [t0, t1, color, opacity] of bands) {
-          const r0 = radius * (inF + (outF - inF) * t0);
-          const r1 = radius * (inF + (outF - inF) * t1);
-          pivot.add(new THREE.Mesh(
-            new THREE.RingGeometry(r0, r1, 128, 1),
-            new THREE.MeshBasicMaterial({
-              color, transparent: true, opacity, side: THREE.DoubleSide,
-              depthWrite: false, fog: false,
-            }),
-          ));
-        }
-        // 行星落在环上的影子：一段额外的暗弧，压在外圈上
-        pivot.add(new THREE.Mesh(
-          new THREE.RingGeometry(radius * inF, radius * outF, 96, 1, Math.PI * 1.08, Math.PI * 0.5),
-          new THREE.MeshBasicMaterial({
-            color: 0x120c06, transparent: true, opacity: 0.32,
-            side: THREE.DoubleSide, depthWrite: false, fog: false,
-          }),
-        ));
-        // 亮边：低视角下环面会被压成一条细线，这条暖色轮廓线保证它仍然清晰
-        pivot.add(new THREE.Mesh(
-          new THREE.TorusGeometry(radius * outF, Math.max(0.22, radius * 0.012), 6, 160),
-          new THREE.MeshBasicMaterial({
-            color: opts.palette.glow,
-            transparent: true,
-            opacity: 0.55,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          }),
-        ));
-        g.add(pivot);
-      }
-      this.group.add(g);
-      this.spinners.push({ mesh: spin, speed: 0.018 + rng() * 0.022 });
-    };
-    // 三颗写实行星：左（大） / 中上（中） / 右（小），沿默认镜头前方的天空
-    // 均匀铺开，避免全挤在画面一侧。中间那颗抬高到圣阳上方，避免和日盘重叠。
+    // ===== 宇宙星球海洋：写实行星 / 金冠 / 金树林 / 金火山 / 流星雨 =====
+    // 三颗写实行星：默认镜头朝 -Z，按屏幕横向 -35° / 0° / +35° 均匀铺在天空
+    // 中线两侧，大中小三档尺寸形成层次；左右两颗压到圣阳高度（画面中部），
+    // 中间那颗抬高到圣阳上方，避开日盘。
     this.#addPlanet('/models/planets/planet_afroditi.glb', {
-      x: -165, y: 145, z: -225, size: 90, rx: 0.05, ry: -0.35, spin: 0.018,
+      x: -205, y: 88, z: -240, size: 74, rx: 0.05, ry: -0.35, spin: 0.018,
     });
     this.#addPlanet('/models/planets/planet_earth.glb', {
-      x: 4, y: 200, z: -320, size: 68, rx: 0.03, ry: 0.5, spin: 0.014,
+      x: 0, y: 168, z: -335, size: 54, rx: 0.03, ry: 0.5, spin: 0.014,
     });
     this.#addPlanet('/models/planets/purple_planet.glb', {
-      x: 168, y: 150, z: -225, size: 44, rx: 0.08, ry: 0.2, spin: 0.026,
+      x: 208, y: 92, z: -240, size: 42, rx: 0.08, ry: 0.2, spin: 0.026,
     });
 
     // 黄金巨冠：远景浮空的金冠遗迹，作为「圣阳王座」的意象
@@ -1408,6 +1175,59 @@ export class BossThemes {
         mesh: whale, mixer, angle: Math.PI * 1.35, radius: 112, speed: 0.045, y: -1.6,
       });
     }).catch(() => { /* 背景鲸加载失败不影响关卡 */ });
+  }
+
+  /**
+   * 远景写实行星：GLB 走模块级缓存，克隆后按包围盒归一化到 size 米并居中原点。
+   * Earth 这类资产的原生节点带着数万米位移与数万倍负缩放，不重置会飞到场景外，
+   * 所以这里统一量包围盒再反推缩放/偏移，不依赖资产原生尺寸。
+   * 外层 holder 负责摆放与俯仰，内层 spinGroup 只绕自身 Y 轴缓慢自转。
+   */
+  #addPlanet(url, { x, y, z, size, rx = 0, ry = 0, spin = 0.02 }) {
+    const group = this.group;
+    loadDecorScene(url).then((src) => {
+      if (!src || !group || !group.parent) return;
+      const root = src.clone(true);
+      const drop = [];
+      root.traverse((o) => {
+        if (o.isLight || o.isCamera) { drop.push(o); return; }
+        if (!o.isMesh) return;
+        o.castShadow = false;
+        o.receiveShadow = false;
+        // 原始坐标极大时包围球会离谱，视锥剔除会把整颗星球剔掉
+        o.frustumCulled = false;
+        o.userData.sharedAsset = true;
+        const paint = (m) => {
+          // 远景不吃雾，否则会被海面雾整颗糊成金白色
+          m.fog = false;
+          // 透射（KHR_materials_transmission）每帧要额外渲染一遍场景，
+          // 远景星球不值得这个开销；关掉后仍是透明材质，观感接近、开销低得多。
+          if (m.transmission > 0) {
+            m.transmission = 0;
+            m.depthWrite = false;
+          }
+          m.needsUpdate = true;
+          return m;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(paint) : paint(o.material);
+      });
+      for (const o of drop) o.parent?.remove(o);
+      const raw = new THREE.Box3().setFromObject(root);
+      const dim = raw.getSize(new THREE.Vector3());
+      const maxDim = Math.max(dim.x, dim.y, dim.z) || 1;
+      const s = size / maxDim;
+      const center = raw.getCenter(new THREE.Vector3());
+      root.scale.multiplyScalar(s);
+      root.position.set(-center.x * s, -center.y * s, -center.z * s);
+      const holder = new THREE.Group();
+      holder.position.set(x, y, z);
+      holder.rotation.set(rx, ry, 0);
+      const spinGroup = new THREE.Group();
+      spinGroup.add(root);
+      holder.add(spinGroup);
+      group.add(holder);
+      if (spin) this.spinners.push({ mesh: spinGroup, speed: spin });
+    });
   }
 
   /**
