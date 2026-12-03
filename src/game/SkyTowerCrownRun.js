@@ -170,7 +170,8 @@ export class SkyTowerCrownRun {
       this.group.add(disc);
       this.zones.push({ side, x, ring });
 
-      const gx = x + (side === 0 ? -3.4 : 3.4);
+      // 宫门摆在加冕区**外侧**：门扇连碰撞圆都不能压进 ZONE_R，否则皇冠放置位被挡。
+      const gx = x + (side === 0 ? -D.GATE_OUTSET : D.GATE_OUTSET);
       // 门洞（z 方向）可通行，只给两侧门柱和半开的门扇写实碰撞。
       addGateColliders(this.colliders, gx, 0, this.deckY, 8.5, { r: 0.9, h: 8.5 });
       addPoleCollider(this.colliders, gx + (side === 0 ? 0.2 : -0.2), 2.1, this.deckY, { r: 1.5, h: 6.4 });

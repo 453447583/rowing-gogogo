@@ -709,12 +709,50 @@ const SFX_SAMPLES = {
   item_tide: '/audio/sfx/item_tide.mp3',
   item_bubblefly: '/audio/sfx/item_bubblefly.mp3',
   item_torpedo: '/audio/sfx/item_torpedo.mp3',
+  // 2026-12-02 道具赛预警 / 受击 / 防御反馈（可爱 Q 弹版音效包 v1）。
+  // warn/hit 与上面的施放音 item_<id> 是两套独立素材：预警短、高、轻，受击钝、带回弹。
+  // 瞬发命中（ink/slowboat/tide/fish/rvortex/waterfall）按用户口径不登记 warn，
+  // 只有"有释放过程、来得及按护盾"的 10 件才播预警。
+  item_warn_bomb: '/audio/sfx/item_warn_bomb.mp3',
+  item_warn_missile: '/audio/sfx/item_warn_missile.mp3',
+  item_warn_octopus: '/audio/sfx/item_warn_octopus.mp3',
+  item_warn_bubblefly: '/audio/sfx/item_warn_bubblefly.mp3',
+  item_warn_torpedo: '/audio/sfx/item_warn_torpedo.mp3',
+  item_warn_bloodlance: '/audio/sfx/item_warn_bloodlance.mp3',
+  item_warn_vortex: '/audio/sfx/item_warn_vortex.mp3',
+  item_warn_holystorm: '/audio/sfx/item_warn_holystorm.mp3',
+  item_warn_sanctuary: '/audio/sfx/item_warn_sanctuary.mp3',
+  item_warn_bladestorm: '/audio/sfx/item_warn_bladestorm.mp3',
+  item_hit_bomb: '/audio/sfx/item_hit_bomb.mp3',
+  item_hit_missile: '/audio/sfx/item_hit_missile.mp3',
+  item_hit_octopus: '/audio/sfx/item_hit_octopus.mp3',
+  item_hit_bubblefly: '/audio/sfx/item_hit_bubblefly.mp3',
+  item_hit_torpedo: '/audio/sfx/item_hit_torpedo.mp3',
+  item_hit_bloodlance: '/audio/sfx/item_hit_bloodlance.mp3',
+  item_hit_vortex: '/audio/sfx/item_hit_vortex.mp3',
+  item_hit_ink: '/audio/sfx/item_hit_ink.mp3',
+  item_hit_slowboat: '/audio/sfx/item_hit_slowboat.mp3',
+  item_hit_tide: '/audio/sfx/item_hit_tide.mp3',
+  item_hit_fish: '/audio/sfx/item_hit_fish.mp3',
+  item_hit_rvortex: '/audio/sfx/item_hit_rvortex.mp3',
+  item_hit_waterfall: '/audio/sfx/item_hit_waterfall.mp3',
+  item_hit_holystorm: '/audio/sfx/item_hit_holystorm.mp3',
+  item_hit_sanctuary: '/audio/sfx/item_hit_sanctuary.mp3',
+  item_hit_bladestorm: '/audio/sfx/item_hit_bladestorm.mp3',
+  item_block_shield: '/audio/sfx/item_block_shield.mp3',
+  item_block_barrier: '/audio/sfx/item_block_barrier.mp3',
+  item_angel_save: '/audio/sfx/item_angel_save.mp3',
   // 2026-11-22 三件新道具：没有单独录素材，直接指向"听感同族"的现成音频，
   // 这样 itemSfxName('icecage') 能拿到真实文件，而不是退回 item_default
   // （三件道具听起来一模一样，玩家分不清自己按的是哪件）。
   item_icecage: '/audio/sfx/boss_ice.mp3',
   item_beacon: '/audio/sfx/item_angel.mp3',
   item_synergy: '/audio/sfx/synergy.mp3',
+  // 第六关「黄金圣阳·环星海」专属四件 BOSS 道具（2026-12-03 素材包 v1）
+  item_sunstele: '/audio/sfx/item_sunstele.mp3',
+  item_corona: '/audio/sfx/item_corona.mp3',
+  item_compass: '/audio/sfx/item_compass.mp3',
+  item_anchor: '/audio/sfx/item_anchor.mp3',
   // BOSS 道具变体
   boss_nitro: '/audio/sfx/boss_nitro.mp3',
   boss_bomb: '/audio/sfx/boss_bomb.mp3',
@@ -802,6 +840,21 @@ const SFX_SAMPLES = {
   boss_vortex_warn: '/audio/sfx/boss_vortex_warn.mp3',
   boss_vortex_hit: '/audio/sfx/boss_vortex_hit.mp3',
   hex_card_offer: '/audio/sfx/hex_card_offer.mp3',
+  // 2026-12-03 第 6 关「圣翼裁决者」专属 17 条（16 必做 + 半血可选）。
+  // 采样没解码完时由下方 SFX 表同名兜底顶上，不再静音、也不再借第 5 关音。
+  boss_seraph_warn: '/audio/sfx/boss_seraph_warn.mp3',
+  boss_seraph_ambush: '/audio/sfx/boss_seraph_ambush.mp3',
+  boss_seraph_grab: '/audio/sfx/boss_seraph_grab.mp3',
+  boss_seraph_seal: '/audio/sfx/boss_seraph_seal.mp3',
+  boss_seraph_orbs: '/audio/sfx/boss_seraph_orbs.mp3',
+  boss_seraph_clones: '/audio/sfx/boss_seraph_clones.mp3',
+  boss_seraph_rings: '/audio/sfx/boss_seraph_rings.mp3',
+  boss_seraph_brand: '/audio/sfx/boss_seraph_brand.mp3',
+  boss_seraph_pressure: '/audio/sfx/boss_seraph_pressure.mp3',
+  boss_seraph_phase: '/audio/sfx/boss_seraph_phase.mp3',
+  boss_seraph_roar: '/audio/sfx/boss_seraph_roar.mp3',
+  boss_seraph_death: '/audio/sfx/boss_seraph_death.mp3',
+  boss_seraph_halfphase: '/audio/sfx/boss_seraph_halfphase.mp3',
   // 2026-11-28 云端天梯专属 18 条（交付包 mp3 落库版；wav 母版同目录备用）。
   // key 与文件名一一对应；采样没解码完时由下面 SFX 表的同名合成兜底顶上。
   tower_uplift_open: '/audio/sfx/tower_uplift_open.mp3',
@@ -1332,6 +1385,24 @@ Object.assign(SFX, {
     [880, 1100, 1320].forEach((f, i) => a.tone({ f0: f, f1: f, dur: 0.28, type: 'sine', vol: 0.07, at: i * 0.16 }));
     a.tone({ f0: 1760, f1: 1760, dur: 0.4, type: 'sine', vol: 0.05, at: 0.5 });
   },
+  // 2026-12-03 第 6 关采样兜底：方向对、不静音即可，不复刻采样细节。
+  boss_seraph_warn: SFX.bossWarn,
+  boss_seraph_ambush: SFX.boss_herald_blink,
+  boss_seraph_grab: SFX.boss_herald_slam,
+  boss_seraph_seal: SFX.boss_herald_spike,
+  boss_seraph_orbs: SFX.bossMagic,
+  boss_seraph_clones: SFX.boss_herald_blink,
+  boss_seraph_rings: SFX.boss_herald_sweep,
+  boss_seraph_brand: SFX.boss_herald_sword,
+  boss_seraph_pressure: SFX.boss_thunder_strike,
+  boss_seraph_phase: SFX.boss_herald_gate,
+  boss_seraph_roar: SFX.boss_herald_roar,
+  boss_seraph_death: SFX.boss_herald_death,
+  boss_seraph_halfphase: SFX.uiOpen,
+  item_sunstele: SFX.boss_herald_slam,
+  item_corona: SFX.item_shield,
+  item_compass: SFX.bossMagic,
+  item_anchor: SFX.boss_thunder_strike,
 });
 
 /** 道具 id → 音效名（注释说会兜底，旧版却直接拼字符串，没配的道具就彻底静音） */

@@ -4,6 +4,7 @@ import { MAPS, WEATHERS } from '../data/maps.js';
 import { getBoatWeapon } from '../data/boatWeapons.js';
 import { avatarMarkup, framedAvatarHtml } from './avatars.js';
 import { badgeChips } from './badges.js';
+import { BoatTexts } from './boatText.js';
 import {
   ICONS, ITEM_ART, iconImg, setIcon, iconSrc,
   MODE_ICON, MAP_ICON, WEATHER_ICON, BOSS_ICON, DIFF_ICON, STATUS_ICON, MOB_ICON, WEAPON_ICON,
@@ -12,6 +13,9 @@ import {
 
 // 图标总开关：改 false 一键回到原版 emoji（道具 27 件 + 其余 67 枚一起生效）
 const ART_ON = true;
+
+// 头顶飘字层（单例）：DOM 平时不建，第一次收到 floaters 才挂到 body 上
+const boatTexts = new BoatTexts();
 
 // UI 工具：菜单渲染 + HUD 更新
 
@@ -2512,6 +2516,10 @@ export function updateHud(d) {
 
   // 幽灵差值 / 每圈评价 / 失败归因（BOSS、竞技场没有圈速与赛道，整块收掉）
   renderAssist(d, isBoss || isArena);
+
+  // 头顶飘字（道具反馈）：只有这一条独立通道，BOSS/竞技场没有道具对抗，整块关掉。
+  // 【键鼠冲突提醒】它不接 pointer-events，停在字上照样能按道具键。
+  boatTexts.render(isBoss || isArena ? null : d.floaters);
 }
 
 /**

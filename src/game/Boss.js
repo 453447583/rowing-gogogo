@@ -252,6 +252,11 @@ export class Boss {
     // 追击节奏：血量 > 1/3 时踱步与奔跑随机交替，血量 ≤ 1/3 后全程奔跑。
     this.paceTimer = 0;
     this.paceRun = true;
+    // 追击/停步的滞回开关：玩家绕圈时 dist 会在停距上下高频抖动，
+    // 之前每帧在 move / idle 之间反复切动作，看起来就是“鬼畜反复横跳”。
+    this.chaseMoveLatched = false;
+    // 贴脸后撤也做滞回，避免玩家在 6~7m 绕圈时每帧前进/后撤交替。
+    this.chaseBackLatched = false;
     // 开局安全期：先让玩家看清场地/捡道具，再开始放技能
     for (const name of this.skillDeck || def.skills) {
       this.cooldowns[name] = BOSS_GRACE_TIME + Math.random() * 1.5;
@@ -1014,8 +1019,9 @@ export class Boss {
     if (this.netTarget) {
       this.#followNet(dt);
       // 客机没有主机的跃起位移，按预警进度本地补一条同样形状的抛物线，
-      // 否则多人模式里 BOSS 会“贴地滑”到落点而不是跳过去
-      this.hopY = 0;
+      // 否则多人模式里 BOSS 会“贴地滑”到落点而不是跳过去。
+      // flightY 是 BossMode 为「升天圣裁」写入的飞行高度（客机也复现）。
+      this.hopY = this.flightY || 0;
       const ws = this.telegraph?.skill;
       if (ws?.kind === 'slam' && this.telegraph.total > 0) {
         const p = 1 - Math.max(0, this.telegraph.timer) / this.telegraph.total;
@@ -1047,6 +1053,17 @@ export class Boss {
       const warn = this.telegraph;
       warn.timer -= dt;
       const progress = warn.total > 0 ? 1 - Math.max(0, warn.timer) / warn.total : 1;
+      // 腾空施法（第六关「天使分身」的 aircast）：按读条进度给 hopY 写一条
+      // 「起跳 → 高空悬停 → 释放后落地」的抛物线。动画本身只做收腿/抱手，
+      // 真正的离地高度由这里抬 group.position.y，落地帧与读条结束对齐。
+      if (warn.skill.airLift && warn.total > 0) {
+        const lift = warn.skill.airLift;
+        const ease = (u) => u * u * (3 - 2 * u);
+        if (progress < 0.04) this.hopY = 0;
+        else if (progress < 0.10) this.hopY = lift * ease((progress - 0.04) / 0.06);
+        else if (progress < 0.90) this.hopY = lift;
+        else this.hopY = lift * (1 - ease(Math.min(1, (progress - 0.90) / 0.10)));
+      }
       // 冲锋追踪（charge.track）：预警前半段持续把朝向修正到目标船上。
       // 玩家只靠横向移动躲不掉，必须急转方向或开氮气甩开。
       if (warn.skill.kind === 'path' && warn.skill.track
@@ -1070,6 +1087,38 @@ export class Boss {
           this.pos.x += Math.sin(warn.heading) * lunge;
           this.pos.z += Math.cos(warn.heading) * lunge;
           this.#clampArena();
+        }
+      }
+      // 圣步·残影：预警前半段真的朝目标船奔跑，跑到一半突然消失，
+      // 直接出现在船头前方的预警圈里（落点在 #beginTelegraph 已经算好）。
+      if (warn.skill.kind === 'ambush' && this.status.root <= 0 && warn.total > 0) {
+        if (progress < 0.45) {
+          this.#play('moveFast');
+          const tgt = (this.opts.getPlayers?.() || [])
+            .find((p) => p.id === warn.info.targetId && p.boat);
+          if (tgt?.boat) {
+            const want = Math.atan2(tgt.boat.pos.x - this.pos.x, tgt.boat.pos.z - this.pos.z);
+            this.#face(want, dt, 6);
+          }
+          const dash = this.def.speed * (this.rageMult || 1) * 1.9 * moveScale * dt;
+          this.pos.x += Math.sin(this.heading) * dash;
+          this.pos.z += Math.cos(this.heading) * dash;
+          this.#clampArena();
+        } else if (!warn.blinked) {
+          warn.blinked = true;
+          // 起跑点留一团金色残影，再瞬移到预警圈中心
+          this.skillFx?.residue('holy', {
+            x: this.pos.x, z: this.pos.z, height: (this.def.height || 8) * 0.9,
+          });
+          this.skillFx?.ringBurst('holy', { x: this.pos.x, z: this.pos.z, radius: 7, count: 34 });
+          this.pos.x = warn.info.x;
+          this.pos.z = warn.info.z;
+          this.#clampArena();
+          this.skillFx?.ringBurst('holy', {
+            x: this.pos.x, z: this.pos.z, radius: 8, count: 42, up: 9,
+          });
+          this.#play('blinkCast', true, true);
+          this.animHold = 0.7;
         }
       }
       // 跳劈（slam）：预警后半程 BOSS 沿抛物线跃到落点。
@@ -1212,8 +1261,14 @@ export class Boss {
     // 第三关保留 0.55 的从容感，第二关给 0.9（不然一半时间都在 0.55 倍速，玩家还是嫌慢）。
     const stride = canPace && !this.paceRun ? (this.pace?.walkStride ?? 0.55) : 1;
     let moving = false;
+    // 追击/停步做 2.2m 滞回：进入追击要明显超出停距，退回待机要明显靠近，
+    // 避免玩家绕圈时 dist 在 keep 附近抖动 → move/idle 每帧互切。
+    if (!this.chaseMoveLatched && dist > keep + 2.2) this.chaseMoveLatched = true;
+    else if (this.chaseMoveLatched && dist < keep + 0.3) this.chaseMoveLatched = false;
+    if (!this.chaseBackLatched && dist < this.def.radius + 1.5) this.chaseBackLatched = true;
+    else if (this.chaseBackLatched && dist > this.def.radius + 3.0) this.chaseBackLatched = false;
     // 腾空期间原地悬停：飞在十几米高的空中还贴着玩家平移，读起来像贴地滑行
-    if (this.status.root <= 0 && !this.airborne && dist > keep) {
+    if (this.status.root <= 0 && !this.airborne && this.chaseMoveLatched && dist > keep) {
       const step = this.def.speed * this.speedScale * (this.rageMult || 1) * moveScale * stride * dt;
       // 方向转换器失控：仍然面向玩家，但往前一步变成往后退一步
       const flow = this.status.reverse > 0 ? -1 : 1;
@@ -1224,12 +1279,15 @@ export class Boss {
       this.#clampArena();
       // 被场地边界挡住时实际位移≈0：不能再假装“在跑”，否则就是原地跑步机
       moving = Math.hypot(this.pos.x - px, this.pos.z - pz) > step * 0.3;
-    } else if (this.status.root <= 0 && !this.airborne && dist < this.def.radius + 2) {
+    } else if (this.status.root <= 0 && !this.airborne && this.chaseBackLatched) {
       // 太近就横移拉开，避免和玩家模型重叠
       this.pos.x -= Math.sin(this.heading) * dt * 2.5;
       this.pos.z -= Math.cos(this.heading) * dt * 2.5;
       this.#clampArena();
     }
+    // 攻击结算后 animScale 可能停在 1.35（瞬移落斩/残影会把它调快），
+    // 若不在这里收回，接下来的走路/奔跑会一直快 35%，看起来像小碎步抽搐。
+    this.animScale = 1;
     // 远距离用冲刺（龙骑士的 dk_run）、踱步用 walk；只有真的在位移时才播移动动画，
     // 走到停距后站定待机，站在赛艇面前等技能冷却，出手时再切攻击/喷吐动作。
     // animHold 期间保持当前出手动作，不切回待机。
@@ -1298,6 +1356,11 @@ export class Boss {
       case 'zone': return this.def.radius + 40;
       // 第四关的吸取/全屏/瞬移/水柱都是“场地级”技能，不看距离
       case 'pull': case 'screen': case 'blink': case 'geyser': return 999;
+      // 第六关：圣步·残影整场都能起手（先跑再瞬移），其余机制类技能也是场地级
+      case 'ambush': case 'seal': case 'orbs': case 'clones': case 'rings': case 'brand':
+        return 999;
+      // 升天圣裁只抓 8m 内，射程按 BOSS 半径 + 一小段追击距离算
+      case 'grab': return this.def.radius + 14;
       default: return 999;
     }
   }
@@ -1318,6 +1381,10 @@ export class Boss {
     if (skill.kind === 'wave' && dist < 20) return false;
     // 贴脸时吸取/瞬移没有意义，留给喷火与落雷
     if ((skill.kind === 'pull' || skill.kind === 'blink') && dist < 14) return false;
+    // 升天圣裁只在近身放（抓不住远处的人，避免红圈画在 BOSS 脚下却没人中）
+    if (skill.kind === 'grab' && dist > 14) return false;
+    // 圣步·残影是"从远处跑来再瞬移"，贴脸放会变成原地闪现
+    if (skill.kind === 'ambush' && dist < 16) return false;
     return dist <= this.#skillReach(skill);
   }
 
@@ -1402,8 +1469,9 @@ export class Boss {
         info.x = (info.x / dd) * maxR;
         info.z = (info.z / dd) * maxR;
       }
-    } else if (skill.kind === 'blink') {
-      // 瞬移落点 = 目标船头前方（“瞬移到玩家面前”），预警圈就画在那里
+    } else if (skill.kind === 'blink' || skill.kind === 'ambush') {
+      // 瞬移落点 = 目标船头前方（“瞬移到玩家面前”），预警圈就画在那里。
+      // 圣步·残影也复用这套落点：先朝目标奔跑，半途消失后出现在这个圈里。
       const bh = Number.isFinite(target.boat.heading) ? target.boat.heading : heading;
       const off = (this.def.radius || 5) + 7;
       info.x = target.boat.pos.x + Math.sin(bh) * off + scatter * 0.5;
@@ -1436,14 +1504,20 @@ export class Boss {
     // 不能跟着第四关的 0.55 倍压成 1.6 秒（否则根本来不及横跨场地）。
     const dur = skill.kind === 'screen'
       ? Math.max(3.0, skill.telegraph || 0)
-      : Math.max(0.35, (skill.telegraph || 1.5) * this.telegraphScale);
+      // 结印 / 腾空施法这类整段演出动作按真实时长读条（fixedTelegraph），
+      // 不跟关卡 telegraphScale 压缩 —— 否则 3 秒悬停会被压成 2.5 秒。
+      : skill.fixedTelegraph
+        ? Math.max(0.35, skill.telegraph || 1.5)
+        : Math.max(0.35, (skill.telegraph || 1.5) * this.telegraphScale);
     // 必须先清掉上一轮预警：旧预警网格还在时 #clearWarning 会把
     // 刚写入的 this.telegraph 一起置空，下一帧读 warn.timer 就会炸
     this.#clearWarning();
     this.telegraph = { skill, info, timer: dur, total: dur, heading };
     this.state = 'telegraph';
     this.cooldowns[skill.id] = skill.cooldown * this.cooldownScale;
-    this.animScale = 1.35;
+    // 结印 / 腾空施法这两段是按真实时长设计的演出动作，不能套 1.35 倍速，
+    // 否则 3 秒的悬停会被压成 2.2 秒、手势也会快到看不清。
+    this.animScale = (skill.anim === 'aircast' || skill.anim === 'handseal') ? 1 : 1.35;
     if (skill.anim === 'fly' && this.def.anims?.fly) {
       // 龙鳞骤雨：先腾空到高空（悬停片段只播一遍并停在最后一帧的 14 单位高度）
       this.airborne = true;
@@ -1637,6 +1711,8 @@ export class Boss {
     return {
       id: p.id || 'phasePulse',
       name: p.name || '二阶段·领域',
+      icon: p.icon,
+      sfx: p.sfx,
       kind: p.kind || 'ground',
       radius: p.radius ?? 10,
       angle: p.angle,
@@ -1681,7 +1757,9 @@ export class Boss {
     // 冲锋在预警后半程已经真的往前冲了一段，结算必须以 BOSS 当前站位为起点，
     // 否则伤害通道还留在起跑点，和画面里的冲锋位置对不上。
     // 跳劈同理：跃起后落点就在 info.x/info.z，用当前站位才能和落地重合。
-    const origin = (skill.kind === 'path' || skill.kind === 'slam')
+    // 圣步·残影 / 升天圣裁同样按 BOSS 结算时的真实站位算（残影已经瞬移过去了）。
+    const origin = (skill.kind === 'path' || skill.kind === 'slam'
+      || skill.kind === 'ambush' || skill.kind === 'grab')
       ? { ...info, x: this.pos.x, z: this.pos.z }
       : info;
     const heading = skill.kind === 'path' && info.heading != null
@@ -1706,11 +1784,14 @@ export class Boss {
     // 喷吐动作（仰头张口）命中后把姿势多留一个伤害窗口，
     // 让“张嘴 → 雪花持续喷出”在同一段动画里完成；
     // 瞬移则是在落点补一刀近战横扫（用户明确要求：不要接喷血/喷吐）。
-    if (skill.kind === 'blink') {
+    if (skill.kind === 'blink' || skill.kind === 'ambush') {
       // 落点接一刀：优先技能自带的落斩 clip（第五关的 ab_blink_slash），
       // 没有再退回语义映射（第三关走 dk_smash 重劈，第四关走本体普攻）。
       const slash = (skill.anim && this.def.anims?.[skill.anim]) ? skill.anim : this.#skillAnim(skill);
-      this.#play(slash, true, true);
+      // 圣步·残影要强制播 blinkSlash（否则会拿 moveFast 当落斩）
+      const slashKey = skill.kind === 'ambush' && this.def.anims?.blinkSlash
+        ? 'blinkSlash' : slash;
+      this.#play(slashKey, true, true);
       this.animHold = 0.8;
       this.animScale = 1.35;
     } else if (skill.kind === 'slam') {
@@ -1743,6 +1824,22 @@ export class Boss {
     } else if (skill.kind === 'gate') {
       // 深渊召唤门：门开的同时龙首还压在海面上，让“推门”这段动作播完
       this.animHold = 0.8;
+    } else if (skill.kind === 'grab') {
+      // 升天圣裁：抓船升空 + 俯冲砸下，出手姿势保持到落地
+      this.animHold = (skill.liftTime || 2.2) + 0.4;
+    } else if (skill.kind === 'seal') {
+      // 圣印·天锁：结印动作留到法阵全部引爆
+      this.animHold = 1.0;
+    } else if (skill.kind === 'orbs') {
+      this.animHold = 0.8;
+    } else if (skill.kind === 'clones') {
+      // 分身：分裂动作要播完（约 1.2 秒）
+      this.animHold = 1.4;
+    } else if (skill.kind === 'rings') {
+      // 圣光回廊：两个环扫完之前保持展翼引光
+      this.animHold = (skill.duration || 4.2) + 0.3;
+    } else if (skill.kind === 'brand') {
+      this.animHold = 1.0;
     } else this.#play('idle');
   }
 
@@ -2466,6 +2563,10 @@ export class Boss {
     // 这几种技能自带贴地演出（召唤门 / 棋盘 / 旋转光束），
     // 再叠一圈红圆盘只会误导玩家“站圈外就安全”。
     if (skill.kind === 'gate' || skill.kind === 'grid' || skill.kind === 'laser') return null;
+    // 第六关的机制类技能：脚下法阵 / 光球 / 分身 / 双环 / 圣痕各自带预警表现，
+    // 不再画一块统领全场的红圆盘（会盖住真正的安全区）。
+    if (skill.kind === 'seal' || skill.kind === 'orbs' || skill.kind === 'clones'
+      || skill.kind === 'rings' || skill.kind === 'brand') return null;
     let geo;
     if (skill.kind === 'cone' || skill.kind === 'flamesweep') {
       const r = skill.range;

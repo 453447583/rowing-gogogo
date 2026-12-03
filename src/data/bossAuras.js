@@ -167,6 +167,32 @@ export const BOSS_AURAS = {
     phase2: { intensity: 1.6, tint: 0xb066ff, accent: 0xd0a0ff, glow: 0xf0e0ff },
     death: { color: 0xe8d8ff, glow: 0xa06cff },
   },
+
+  // 第六关：圣翼裁决者 —— 金色圣阳阵（比第五关更密、更亮、更金）
+  seraph_ascendant: {
+    ...FALLBACK,
+    style: 'holy',
+    tint: 0xffc23a,
+    accent: 0xffe08a,
+    glow: 0xfff6d0,
+    eye: 0xfff2b0,
+    weak: { ring: 0xffe08a, core: 0xffffff },
+    ground: {
+      outer: { scale: 5.0, spin: 0.16, opacity: 0.86, color: 0xffc23a },
+      inner: { scale: 3.1, spin: -0.3, opacity: 0.72, color: 0xffe08a },
+      ring: { radius: 1.48, width: 0.12, opacity: 0.9, color: 0xfff0bc },
+      pulse: { every: 7.5, from: 1.48, to: 3.6, life: 1.2, opacity: 0.8, color: 0xffe08a },
+    },
+    orbit: {
+      kind: 'holy',
+      embers: { count: 120, radius: 1.2, speed: 1.05, size: 0.82, rise: 1.35, color: 0xffd76a },
+      satellites: { count: 4, radius: 1.05, y: 0.58, yVar: 0.24, speed: 0.85, size: 0.4, color: 0xfff0bc },
+    },
+    column: { size: 2.05, y: 0.66, back: 1.18, spin: 0.05, opacity: 0.95, color: 0xffd76a },
+    signature: { kind: 'shockwave', every: 8, count: 28, color: 0xffe08a },
+    phase2: { intensity: 1.75, tint: 0xffd76a, accent: 0xfff6d0, glow: 0xffffff },
+    death: { color: 0xfff6d0, glow: 0xffb020 },
+  },
 };
 
 export function getBossAura(bossId) {

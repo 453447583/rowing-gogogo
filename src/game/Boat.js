@@ -423,6 +423,11 @@ export class Boat {
     this.blinkTimer = 0;
     // 冲出悬崖边缘的标记（Track.constrain 每帧写，Game 消费）
     this.overEdge = 0;
+    // QQ 飞车 / 跑跑卡丁车式复位锚点：最后一帧「还在赛道走廊内」的位置。
+    // 弹射起飞后 constrain() 早退，这个点就停在起跳前；掉落时回到这里，
+    // 不会被落点的 2D 最近点带到「还没经过的赛道段」。
+    // { x, z, heading, gate, lap }，由 Game 在 constrain() 之后每帧刷新。
+    this.trackAnchor = null;
     // 断层火山带（熔岩图）：坠落计时（>0 = 正在掉进裂谷）
     this.faultFall = 0;
     // 跨过断层后的宽限（避免第一次起跳/重生后立刻二次判定）
@@ -542,6 +547,11 @@ export class Boat {
     this.capsizeDir = 1;
     this.bubbleTimer = 0;  // 泡泡陷阱：限制转向，不直接减速
     this.shieldTimer = 0;  // 护盾免疫
+    // 这条免疫是谁给的：'shield'（护盾，只保自己）/ 'angel'（天使庇佑，保全队）。
+    // 两者共用 shieldTimer，以前分不出来，被挡时只能写「护盾抵挡了攻击」；
+    // 有了来源，头顶文字才能分别写「护盾挡下」和「天使庇佑挡下」。
+    this.shieldSource = '';
+    this.shieldBy = '';
     this.sinkY = 0;        // 沉没下沉量（视觉平滑）
     // 「漩涡」巨型水泡：吸空悬浮 → 计时结束后下坠回水面，落水速度归零重新加速
     this.bubbleLiftTimer = 0;
@@ -601,14 +611,17 @@ export class Boat {
    * @param {string} fx nitro|shield|sink|spin|slow|ink
    * @param {number} dur 持续时间（秒）
    */
-  applyFx(fx, dur = 0) {
+  applyFx(fx, dur = 0, height = 0) {
     switch (fx) {
       case 'nitro':
         this.boostTimer = Math.max(this.boostTimer, 2.2);
         this.nitroLoopTimer = Math.max(this.nitroLoopTimer, 2.2);
         this.#playNitroSound();
         break;
-      case 'shield': this.shieldTimer = dur || 3; break;
+      case 'shield':
+        this.shieldTimer = dur || 3;
+        this.shieldSource = 'shield';
+        break;
       case 'sink':
         this.sinkTimer = Math.max(this.sinkTimer, dur || 2);
         this.stunTimer = Math.max(this.stunTimer, dur || 2);
@@ -644,7 +657,9 @@ export class Boat {
         this.stunTimer = Math.max(this.stunTimer, 0.15); // 一记顿挫，读作“被缠住”
         break;
       // 深海瀑布：水柱把艇冲上天空（复用漩涡的升空/下坠状态机，但不套水泡）
+      // height > 0 时覆盖默认升空高度（终焉 Boss 的「升天圣裁」要抬到 20m）
       case 'geyserLift':
+        this.geyserLiftHeight = height > 0 ? height : GEYSER_LIFT_HEIGHT;
         this.geyserLiftTimer = Math.max(this.geyserLiftTimer, dur || 3);
         this.bubbleFalling = false;
         this.airborne = true;
@@ -699,6 +714,7 @@ export class Boat {
         break;
       case 'angel': // 天使庇佑：3秒无敌 + 清除全部负面 + 小加速
         this.shieldTimer = Math.max(this.shieldTimer, dur || 3);
+        this.shieldSource = 'angel';
         this.sinkTimer = 0;
         this.spinTimer = 0;
         this.slowTimer = 0;
@@ -2609,7 +2625,9 @@ export class Boat {
           this.bubbleFalling = true;
         } else {
           // 被吸上去：指数逼近悬浮高度，起手不瞬移。水柱冲得比水泡更高
-          const liftHeight = this.geyserLiftTimer > 0 ? GEYSER_LIFT_HEIGHT : BUBBLE_LIFT_HEIGHT;
+          const liftHeight = this.geyserLiftTimer > 0
+            ? (this.geyserLiftHeight || GEYSER_LIFT_HEIGHT)
+            : BUBBLE_LIFT_HEIGHT;
           this.pos.y += (waterY + liftHeight - this.pos.y) * (1 - Math.exp(-6 * dt));
           this.vy = 0;
           if (this.bubbleLiftTimer > 0) this.#updateBubbleWrap(t);

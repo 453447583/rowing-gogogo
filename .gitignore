@@ -5,6 +5,7 @@ dist/
 .tmp_*
 .screenshots/
 shots/
+preview/
 *.log
 
 # 备份与本地工作数据

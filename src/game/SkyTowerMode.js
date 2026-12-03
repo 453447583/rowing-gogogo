@@ -131,11 +131,12 @@ export class SkyTowerMode {
     // 第 2 层往上则实打实挡船 —— 否则玩家会直接开进一根 7.6m 粗的水晶柱。
     // 注意要在 football/deliver 构造之后再 push：football 构造时会把
     // arena.shoreColliders 当成"球场平面碰撞"读一遍（它只认 2D 圆）。
-    this.arena.shoreColliders.push({
+    this.spireCollider = {
       x: 0, z: 0, r: R.SPIRE_R,
       bottomY: R.SPIRE_BASE_Y,
       topY: R.SPIRE_BASE_Y + R.SPIRE_H,
-    });
+    };
+    this.arena.shoreColliders.push(this.spireCollider);
 
     // 玩家状态
     this.players = new Map();
@@ -397,6 +398,21 @@ export class SkyTowerMode {
   }
 
   /**
+   * 第 10 层收起中央塔身：视觉 + 碰撞一起撤，别只藏模型留个空气墙。
+   *
+   * 触发时机要早于规则过场：只要有船开始爬向第 10 层就收。以前塔身只在
+   * #applyLayerWeather(9)（进过场那一刻）才藏，玩家刚落地那几秒塔柱还杵在
+   * 辉夜神像正前方；而碰撞体更是整局都留着，第 10 层穿过塔心会被弹开。
+   */
+  #hideTopLayerSpire() {
+    this.scenery?.setSpireHidden?.(true);
+    if (!this.spireCollider) return;
+    // Boat 的 inHeightBand 按 bottomY/topY 过滤：截断在第 10 层甲板下方，
+    // 低层照旧挡船，第 10 层塔心可以自由穿过。天梯单向往上，本局不再恢复。
+    this.spireCollider.topY = layerY(R.CROWN.LAYER) - 1;
+  }
+
+  /**
    * 切到第 layer 层的天气：天空/灯光由 scenery 自己换，雨雪与水色交给 Game
    * （通过 onLayerWeather 回调调用 env.setWeather / water.setWeather）。
    * @returns {object} 这一层用的 WEATHERS 预设
@@ -406,6 +422,7 @@ export class SkyTowerMode {
     this.scenery.setWeather(w, layer);
     this.opts.onLayerWeather?.(w, layer);
     this.lastLayerShown = layer;
+    if (layer === R.CROWN.LAYER) this.#hideTopLayerSpire();
     return w;
   }
 
@@ -1487,6 +1504,8 @@ export class SkyTowerMode {
   }
 
   #onClimb(boat, nextLayer) {
+    // 有人上第 10 层就立刻让塔身让位（视觉 + 碰撞），不等规则过场/开赛。
+    if (nextLayer === R.CROWN.LAYER) this.#hideTopLayerSpire();
     const id = [...this.boats.entries()].find(([, b]) => b === boat)?.[0];
     const p = this.players.get(id);
     if (p && id === this.myId) {
@@ -1496,6 +1515,8 @@ export class SkyTowerMode {
   }
 
   #onLanded(boat, layer) {
+    // 兜底：客机可能没收到别的船的 climb 广播，自己落地时再收一次（幂等）。
+    if (layer === R.CROWN.LAYER) this.#hideTopLayerSpire();
     const id = [...this.boats.entries()].find(([, b]) => b === boat)?.[0];
     const p = this.players.get(id);
     if (!p) return;
@@ -2539,6 +2560,7 @@ export class SkyTowerMode {
       // 别人落地：只同步逻辑层，位置由各端自己的物理/状态同步负责
       const p = this.players.get(e.id);
       const layer = Math.max(0, Math.min(layerCount() - 1, e.layer | 0));
+      if (layer === R.CROWN.LAYER) this.#hideTopLayerSpire();
       if (p) p.layer = layer;
       const b = this.boats.get(e.id);
       if (b && e.id !== this.myId) b.skyLayer = layer;

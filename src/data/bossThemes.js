@@ -14,6 +14,24 @@ export const BOSS_COVER = [
   { x: 41.9, z: -5.4, r: 5.1, h: 0.75, y: 0 },
 ];
 
+// 第六关「黄金圣阳·环星海」专用掩体：四象限对称布置，中心留出半径 ~22m 的
+// 空旷决斗区，外圈再补四块低矮金色陨岩。和熔岩关的 6 块掩体走位完全不同，
+// 但仍然是左右包夹、前后错位，既能绕背也能贴掩体躲圣光。
+export const GOLD_COVER = [
+  // 前左 / 前右：高耸曜金石柱
+  { x: -27.0, z: 25.0, r: 7.0, h: 1.15, y: -0.1 },
+  { x: 27.0, z: 25.0, r: 7.0, h: 1.15, y: -0.1 },
+  // 侧翼：中低金岩
+  { x: -46.0, z: 4.0, r: 6.2, h: 0.82, y: -0.3 },
+  { x: 46.0, z: 4.0, r: 6.2, h: 0.82, y: -0.3 },
+  // 后场：两块断裂的黄金陨碑
+  { x: -31.0, z: -32.0, r: 6.8, h: 0.95, y: -0.2 },
+  { x: 31.0, z: -32.0, r: 6.8, h: 0.95, y: -0.2 },
+  // 最外圈：低矮碎金岩，给贴边绕行的人一点遮挡
+  { x: -54.0, z: -18.0, r: 4.8, h: 0.66, y: -0.5 },
+  { x: 54.0, z: -18.0, r: 4.8, h: 0.66, y: -0.5 },
+];
+
 export const BOSS_THEMES = {
   // 第一关：火山熔岩海
   1: {
@@ -204,6 +222,45 @@ export const BOSS_THEMES = {
         cap: 0xe6dcff, capEmissive: 0x8f74e0, capOpacity: 0.8,
       },
       layout: BOSS_COVER,
+    },
+  },
+  // 第六关：终焉·金色圣阳海。远景由 BossThemes 的 seraph 布景单独搭建
+  // （巨大圣阳 + 环星 + 黄金巨冠 + 金色树林/火山 + 金色流星雨），这里只负责天空/水色/光照与岩石。
+  6: {
+    id: 'boss-seraph',
+    name: '黄金圣阳·环星海',
+    props: 'seraph',
+    weather: {
+      id: 'boss-seraph',
+      name: '黄金圣阳·环星海',
+      icon: '✦',
+      // 宇宙底色压在深靛蓝，靠近地平线烧成金色 —— 抬头是星空，低头是熔金海。
+      skyTop: 0x140b2e,
+      skyBottom: 0xffd98a,
+      fogColor: 0xffd9a0,
+      fogDensity: 0.0042,
+      sunColor: 0xfff1c0,
+      sunIntensity: 2.05,
+      sunPos: [40, 150, -250],
+      sunDir: [0.12, 0.62, -0.78],
+      hemiIntensity: 1.0,
+      cloudColor: 0xffe0a0,
+      waterColor: 0x5b3a0e,
+      waterDeep: 0x1a0a22,
+      waterCrest: 0xfff2c0,
+      waveScale: 0.75,
+      rain: 0,
+      // 星空层：金色圣阳压在星海上，背景里能看到环星与星尘
+      stars: 1,
+      skyPreset: 'dusk',
+    },
+    rocks: {
+      style: {
+        color: 0x9a6f28, roughness: 0.48, metalness: 0.38,
+        emissive: 0xffb020, emissiveIntensity: 0.26,
+        cap: 0xffe6a8, capEmissive: 0xffd76a, capOpacity: 0.85,
+      },
+      layout: GOLD_COVER,
     },
   },
 };

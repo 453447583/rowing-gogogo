@@ -917,6 +917,33 @@ const PINE_URL = '/models/pine_trees.glb';
 let pineVariants = null;    // [{ geo, material, height, radius }] | null = 加载失败
 let pinePromise = null;
 
+/**
+ * 把 KHR_mesh_quantization 的压缩属性展开成普通 Float32。
+ * pine_trees.glb 走 meshopt 导出：位置是 Int16(normalized)、针叶 UV 是
+ * Uint16(normalized)，而树干 UV 是 Float32。这带来两个问题：
+ *   1. mergeGeometries 要求各几何体的属性类型 / normalized 完全一致，
+ *      树干 + 针叶一混就直接返回 null —— 整批松树退回程序化锥体树，
+ *      这就是竞技场外围那圈"几何体树"的真正来源；
+ *   2. 归一化整数属性上直接 applyMatrix4，会把浮点坐标截断成整数格点。
+ * 所以先展开成 Float32 非归一化（getX/getY 会自动反归一化），再烘焙变换。
+ */
+function flattenQuantized(geo) {
+  for (const name of Object.keys(geo.attributes)) {
+    const a = geo.attributes[name];
+    if (a.array instanceof Float32Array && !a.normalized) continue;
+    const { itemSize, count } = a;
+    const flat = new Float32Array(count * itemSize);
+    for (let i = 0; i < count; i++) {
+      flat[i * itemSize] = a.getX(i);
+      if (itemSize > 1) flat[i * itemSize + 1] = a.getY(i);
+      if (itemSize > 2) flat[i * itemSize + 2] = a.getZ(i);
+      if (itemSize > 3) flat[i * itemSize + 3] = a.getW(i);
+    }
+    geo.setAttribute(name, new THREE.BufferAttribute(flat, itemSize));
+  }
+  return geo;
+}
+
 function loadPineVariants() {
   if (pinePromise) return pinePromise;
   pinePromise = new Promise((resolve) => {
@@ -930,7 +957,7 @@ function loadPineVariants() {
         gltf.scene.updateMatrixWorld(true);
         gltf.scene.traverse((o) => {
           if (!o.isMesh || !o.geometry) return;
-          const geo = o.geometry.clone();
+          const geo = flattenQuantized(o.geometry.clone());
           geo.applyMatrix4(o.matrixWorld);
           // mergeGeometries 要求属性集合完全一致：法线贴图会带 tangent，
           // 树干和针叶不一定都有，先把多余属性删掉只留 position/normal/uv

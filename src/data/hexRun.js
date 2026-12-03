@@ -14,6 +14,7 @@ import { BOSSES, BOSS_SKILLS } from './bosses.js';
 // 新 BOSS 只能追加在末尾（index 4 → 危险评级 5 星）。
 export const HEX_BOSS_ORDER = [
   'dragon_deep', 'dragon_inferno', 'knight_thunder', 'blood_nightmare', 'abyss_herald',
+  'seraph_ascendant',
 ];
 
 // 开局轮转只占前 4 层（一局常规层数）：5 头里取 4 头，第 5 层起改为逐层完全随机。
@@ -27,8 +28,8 @@ export const HEX_ENDLESS_BOSSES = [...HEX_BOSS_ORDER];
 // 成长会整体后移一层（第 5 层本该 ×1.35，会变成 ×1.0）。
 export const HEX_ENDLESS_SCALE_FROM = 5;
 
-// 危险评级上限（星星数）：最后追加进池的那头 BOSS 按第 5 关算
-const BOSS_DANGER_MAX = 5;
+// 危险评级上限（星星数）：最后追加进池的那头 BOSS 按第 6 关算
+const BOSS_DANGER_MAX = 6;
 
 // 每关从该 BOSS 自己的技能池里抽几个（抽不满就全上）
 export const HEX_SKILL_COUNT = 5;
@@ -148,6 +149,12 @@ export const HEX_VARIANTS = {
     fx: 'fxHerald', desc: '血量 +20% · 伤害 +12% · 借来「狂怒」',
     mods: { bossHpMul: 1.2, bossDmgMul: 1.12 }, borrowedSkill: 'rage',
   },
+  // 第六关终焉 Boss：深渊形态改成「堕金」配色，借来裂地雷锤作为近战补充
+  seraph_ascendant: {
+    id: 'abyss_seraph_x', name: '深渊·堕金裁决者', title: '圣阳熄灭后仍高举审判之翼的残影', icon: 'hex/bless.png',
+    fx: 'fxHolySandstorm', desc: '血量 +18% · 移速 +10% · 借来「裂地雷锤」',
+    mods: { bossHpMul: 1.18, bossSpeedMul: 1.1 }, borrowedSkill: 'slam',
+  },
 };
 
 /** 按 BOSS 取它的深渊变体（plan 里只存变体 id，两端查表一致） */
@@ -159,6 +166,7 @@ export const HEX_BOSS_PORTRAIT = {
   knight_thunder: 'hex/abyssKnight.png',
   blood_nightmare: 'hex/abyssNightmare.png',
   abyss_herald: 'hex/abyssHerald_512.png',
+  seraph_ascendant: 'hex/bless.png',
 };
 
 export function getHexVariant(bossId, variantId) {
@@ -1043,8 +1051,10 @@ export function buildRunPlan(seedInput, stageCount = 4) {
         }
       }
     }
-    // L3：场景主题（1~4 关的美术布景）与天气各自独立随机
-    const themeStage = 1 + Math.floor(rng() * 4);
+    // L3：场景主题与天气各自独立随机。主题池加入第 6 关金色圣阳海（6），
+    // 让海克斯也能随机到金色布景；道具/阵型池没有 6 时回落到第 2 套（浅海）。
+    const THEME_STAGES = [1, 2, 3, 4, 6];
+    const themeStage = THEME_STAGES[Math.floor(rng() * THEME_STAGES.length)];
     // 场景道具用独立随机流，避免影响主序列（续层重算时前几层保持一致）
     const props = rollHexProps(
       makeRng((seed ^ Math.imul(stage, 0x27d4eb2d)) >>> 0), themeStage, stage,

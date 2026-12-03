@@ -61,6 +61,21 @@ export const ICONS = {
   bossBlood: '/icons/boss/57_boss_blood_demon.webp',
   // 第五关「深渊传令官」：六翼张开的徽记，30px 下只靠轮廓认（细节在缩略尺寸会糊成一团）
   bossHerald: '/icons/boss/104_boss_herald.webp',
+  // 第六关「圣翼裁决者」（2026-12-03 素材包 v1）：BOSS 头像 + 7 招 + 压力技 + 4 件专属道具 + 来源徽记
+  bossSeraph: '/icons/boss6/131_boss_seraph_ascendant.webp',
+  skSeraphAmbush: '/icons/boss6/132_sk_seraph_ambush.webp',
+  skSeraphGrab: '/icons/boss6/133_sk_seraph_grab.webp',
+  skSeraphSeal: '/icons/boss6/134_sk_seraph_seal.webp',
+  skSeraphOrbs: '/icons/boss6/135_sk_seraph_orbs.webp',
+  skSeraphClones: '/icons/boss6/136_sk_seraph_clones.webp',
+  skSeraphRings: '/icons/boss6/137_sk_seraph_rings.webp',
+  skSeraphBrand: '/icons/boss6/138_sk_seraph_brand.webp',
+  skSeraphSunfall: '/icons/boss6/139_sk_seraph_sunfall.webp',
+  itemSunstele: '/icons/boss6/140_item_sunstele.webp',
+  itemCorona: '/icons/boss6/141_item_corona.webp',
+  itemCompass: '/icons/boss6/142_item_compass.webp',
+  itemAnchor: '/icons/boss6/143_item_anchor.webp',
+  skSrcSeraph: '/icons/boss6/144_sk_src_seraph.webp',
   diffNormal: '/icons/boss/58_diff_normal.webp',
   diffElite: '/icons/boss/59_diff_elite.webp',
   diffNightmare: '/icons/boss/60_diff_nightmare.webp',
@@ -157,6 +172,11 @@ export const ITEM_ART = {
   '三连深水弹': '/icons/mob_items/25_triple_charge.webp',
   '引雷针': '/icons/mob_items/26_lightning_rod.webp',
   '冲角护符': '/icons/mob_items/27_ram_charm.webp',
+  // 第六关「黄金圣阳·环星海」专属四件（2026-12-03 素材包 v1）
+  '曜金方碑': '/icons/boss6/140_item_sunstele.webp',
+  '日冕护符': '/icons/boss6/141_item_corona.webp',
+  '星辉罗盘': '/icons/boss6/142_item_compass.webp',
+  '陨金锚': '/icons/boss6/143_item_anchor.webp',
 };
 
 // ---------- 游戏内 id → 图标 key 的对照（统一放这里，各处直接用） ----------
@@ -203,6 +223,8 @@ export const BOSS_ICON = {
   knight_thunder: 'bossThunder', blood_nightmare: 'bossBlood',
   // 第五关：以前缺这一条，HUD 徽记和经典模式过场卡一直回退成 emoji 😈
   abyss_herald: 'bossHerald',
+  // 第六关：2026-12-03 起不再回退成 ✦ 文本
+  seraph_ascendant: 'bossSeraph',
 };
 export const DIFF_ICON = {
   normal: 'diffNormal', elite: 'diffElite', nightmare: 'diffNightmare',
@@ -285,6 +307,16 @@ export const SKILL_SRC = {
   blood: '/icons/skills/95_sk_blood.webp',
   // 第五关「深渊传令官」的 7 招是圣光系，不该再借用血滴图标
   holy: '/icons/skills/105_sk_holy.webp',
+  // 第六关「圣翼裁决者」7 招 + 压力技 + 来源徽记（2026-12-03 素材包 v1）
+  skSeraphAmbush: '/icons/boss6/132_sk_seraph_ambush.webp',
+  skSeraphGrab: '/icons/boss6/133_sk_seraph_grab.webp',
+  skSeraphSeal: '/icons/boss6/134_sk_seraph_seal.webp',
+  skSeraphOrbs: '/icons/boss6/135_sk_seraph_orbs.webp',
+  skSeraphClones: '/icons/boss6/136_sk_seraph_clones.webp',
+  skSeraphRings: '/icons/boss6/137_sk_seraph_rings.webp',
+  skSeraphBrand: '/icons/boss6/138_sk_seraph_brand.webp',
+  skSeraphSunfall: '/icons/boss6/139_sk_seraph_sunfall.webp',
+  skSrcSeraph: '/icons/boss6/144_sk_src_seraph.webp',
 };
 
 /** 战斗事件（战斗提示 toast 的前缀图标） */
@@ -333,4 +365,19 @@ export const TOAST_ICON = {
   '🎲': '/icons/ui/81_ui_random.webp',
   '📶': '/icons/ui/80_ui_signal.webp',
   '✅': '/icons/ui/79_ui_confirm.webp',
+  // 第六关专用前缀：①~⑦ 是 7 招，⑧ 是圣阳坠落，⑨ 是圣翼徽记（toast 正文前缀仍是单字符 token）
+  '①': SKILL_SRC.skSeraphAmbush,
+  '②': SKILL_SRC.skSeraphGrab,
+  '③': SKILL_SRC.skSeraphSeal,
+  '④': SKILL_SRC.skSeraphOrbs,
+  '⑤': SKILL_SRC.skSeraphClones,
+  '⑥': SKILL_SRC.skSeraphRings,
+  '⑦': SKILL_SRC.skSeraphBrand,
+  '⑧': SKILL_SRC.skSeraphSunfall,
+  '⑨': SKILL_SRC.skSrcSeraph,
+  // 第六关专属道具：emoji 兜底也换成专用图标
+  '🗿': ICONS.itemSunstele,
+  '☀': ICONS.itemCorona,
+  '🧭': ICONS.itemCompass,
+  '⚓': ICONS.itemAnchor,
 };

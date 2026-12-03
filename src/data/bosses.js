@@ -520,6 +520,91 @@ export const BOSS_SKILLS = {
     fx: ['fxHerald', 'fxGateOfCalve'], fxScale: 1.8,
     hitFx: null,
   },
+  // ---------- 第 6 关 · 终焉圣翼裁决者 ----------
+  // 7 招全部是前 5 关没有的新机制（新的 kind，不复用旧技能名）：
+  //   ambush  奔跑→半途消失→瞬移到赛艇前方
+  //   grab    8m 内抓船升空 20m 再俯冲砸下（护盾 / 氮气可挣脱）
+  //   seal    原地结印，全场脚下法阵引爆并锁操作
+  //   orbs    随机金色光球缓慢追踪、可互撞合并、到时自爆
+  //   clones  一分为三，只有带金色核心的真身可被击中
+  //   rings   两个反向旋转的金色巨环扫场（各留缺口）
+  //   brand   二阶段点名 2 人，3 秒后 10m 爆炸，靠近队友会提前引爆
+  seraphAmbush: {
+    id: 'seraphAmbush', name: '圣步·残影', kind: 'ambush',
+    damage: 24, radius: 11, cooldown: 16, telegraph: 2.0, visual: 'holy',
+    anim: 'moveFast', blinkCast: 'blinkCast', blinkSlash: 'blinkSlash',
+    icon: 'skSeraphAmbush', sfx: 'boss_seraph_ambush', hitKind: 'spin',
+    fx: ['fxHoly1'], fxScale: 1.6,
+    hitFx: 'fxSwordSacred', hitFxScale: 1.3,
+    toast: '⑨ 圣步·残影！它冲到一半会突然出现在你船头前',
+  },
+  seraphGrab: {
+    id: 'seraphGrab', name: '升天圣裁', kind: 'grab',
+    damage: 38, radius: 9, liftHeight: 20, liftTime: 2.2,
+    cooldown: 18, telegraph: 1.5, visual: 'holy',
+    anim: 'grab', icon: 'skSeraphGrab', sfx: 'boss_seraph_grab',
+    hitKind: 'launched',
+    fx: ['fxHoly1'], fxScale: 1.9,
+    hitFx: 'fxHolySandstorm', hitFxScale: 1.5,
+    toast: '⑨ 升天圣裁！8m 内会被抓上天空，护盾 / 氮气可以挣脱',
+  },
+  seraphSeal: {
+    id: 'seraphSeal', name: '圣印·天锁', kind: 'seal',
+    damage: 16, chainBonus: 8, chainRadius: 12, lockTime: 1.1,
+    // 读条拉长到 3 秒：结印动作要完整播完 9 组手势，法阵再引爆；不受关卡节奏压缩
+    cooldown: 20, telegraph: 3.0, fixedTelegraph: true, visual: 'holy',
+    anim: 'handseal', icon: 'skSeraphSeal', sfx: 'boss_seraph_seal',
+    hitKind: 'shock',
+    fx: ['fxMagic2Holy'], fxScale: 1.2,
+    hitFx: 'fxHoly1', hitFxScale: 1.7,
+    toast: '⑨ 圣印·天锁！脚下法阵会引爆并锁住操作 1.1 秒，别和队友站太近',
+  },
+  seraphOrbs: {
+    id: 'seraphOrbs', name: '裁决光球·漫游', kind: 'orbs',
+    damage: 9, orbCount: 12, orbSpeed: 4.4, orbLife: 6,
+    orbRadius: 2.2, mergeRadius: 2.8, explodeRadius: 3.4,
+    cooldown: 26, telegraph: 1.4, visual: 'holy',
+    anim: 'cast', icon: 'skSeraphOrbs', sfx: 'boss_seraph_orbs',
+    hitKind: 'burn',
+    fx: ['fxBenediction'], fxScale: 1.7,
+    hitFx: 'fxHoly1', hitFxScale: 1.1,
+    toast: '⑨ 裁决光球！12 颗金色光球会缓慢追踪，被贴住就会自爆',
+  },
+  seraphClones: {
+    id: 'seraphClones', name: '天使分身·真假圣裁', kind: 'clones',
+    damage: 18, radius: 10, cloneCount: 2, cloneLife: 4.2, attackDelay: 2.2,
+    // 腾空施法：起飞后双手抱在胸前停滞 3 秒再释放（airLift 由 Boss.js 转成 hopY 抛物线），
+    // 读条要覆盖「起跳 → 悬停 3 秒 → 推出 → 落地」整段动作，同样不受节奏压缩
+    cooldown: 28, telegraph: 4.4, fixedTelegraph: true, visual: 'holy', airLift: 6.0,
+    anim: 'aircast', icon: 'skSeraphClones', sfx: 'boss_seraph_clones',
+    hitKind: 'spin',
+    fx: ['fxHerald'], fxScale: 1.5,
+    hitFx: 'fxSwordSacred', hitFxScale: 1.7,
+    toast: '⑨ 天使分身！只有带金色核心的真身能被击中，打中真身会破幻',
+  },
+  seraphRings: {
+    id: 'seraphRings', name: '圣光回廊', kind: 'rings',
+    damage: 7, tickInterval: 0.45, duration: 4.2,
+    ringRadii: [26, 38], band: 3.4, gapDeg: 80, spins: [0.55, -0.45],
+    cooldown: 24, telegraph: 1.8, visual: 'holy',
+    anim: 'aoe', icon: 'skSeraphRings', sfx: 'boss_seraph_rings',
+    hitKind: 'spin',
+    fx: ['fxHolySandstorm'], fxScale: 1.6,
+    hitFx: 'fxHoly1', hitFxScale: 1.0,
+    toast: '⑨ 圣光回廊！两个金色巨环反向旋转，找缺口穿过去',
+  },
+  seraphBrand: {
+    id: 'seraphBrand', name: '圣痕·分摊', kind: 'brand',
+    minHpRatio: 0.5,
+    damage: 34, radius: 10, markCount: 2, delay: 3,
+    chainRadius: 5, splitDamage: 16,
+    cooldown: 30, telegraph: 1.2, visual: 'holy',
+    anim: 'seal', icon: 'skSeraphBrand', sfx: 'boss_seraph_brand',
+    hitKind: 'burn',
+    fx: ['fxHoly1'], fxScale: 1.6,
+    hitFx: 'fxHolySandstorm', hitFxScale: 1.8,
+    toast: '⑨ 圣痕·分摊！被标记者 3 秒后爆炸，靠近队友会提前引爆',
+  },
 };
 
 // 第一阶段（前 2/3 血）：固定正面战场，船只能左右横移 + 前后推进，
@@ -558,6 +643,9 @@ export const BOSS_PACE = {
   // 第五关：深渊传令官本体有 7 个技能，冷却保持正常节奏；
   // 预警比第四关放宽一档（0.8），否则冲锋 + 砸地叠起来没有反应窗口。
   5: { move: true, cooldownScale: 1.05, telegraphScale: 0.8, speedScale: 1.05 },
+  // 第六关：终焉 Boss。技能多、机制新，追击速度略快，但预警保留 0.85 的可见窗口，
+  // 否则「升天圣裁 / 分身 / 回廊」三招叠在一起会没有喘息。
+  6: { move: true, cooldownScale: 1.0, telegraphScale: 0.85, speedScale: 1.12, walkStride: 0.9 },
 };
 
 // 第一阶段 BOSS 不追人；进入第二阶段后才追击
@@ -1106,6 +1194,79 @@ export const BOSSES = {
     },
     intro: '圣光自深海裂口垂落，六翼残破的传令官展开双臂——它来宣判。',
   },
+  // 第六关最终 BOSS：圣翼裁决者（seraph_ascendant.glb，约 10.1 万三角面）。
+  // 模型原始正面朝 +X，游戏里统一面向 +Z，所以要再转 -90°。
+  // 动作来自 seraph_anims_v3.glb（同一副骨架），全部走真正的骨骼 clip，不再程序化摆姿势。
+  // v3：解剖轴按 armature.matrix_world 反算（v2 直接拿骨骼尾巴当世界轴，摆臂/迈步平面是歪的），
+  //     脚掌改成瞄向水平前方（v2 全程踮脚尖），并新增 sr_jump 双脚起跳。
+  // 文件名带版本号：旧包导出时采样开关写错，所有四元数都是 0，游戏里看起来像 T-pose；
+  // 换新文件名同时绕开浏览器对旧 GLB 的强缓存。
+  seraph_ascendant: {
+    id: 'seraph_ascendant', name: '圣翼裁决者', icon: '✦', title: '终焉·金色圣阳',
+    model: '/monsters/seraph_ascendant.glb',
+    modelRotationY: -Math.PI / 2,
+    clipModels: ['/monsters/seraph_anims_v3.glb'],
+    hp: 8200, radius: 4.8, height: 8.6, speed: 7.0, turnRate: 1.35, waterSink: 0.25,
+    fxTheme: 'holy',
+    anims: {
+      idle: 'sr_idle',
+      move: 'sr_move',
+      moveFast: 'sr_run',
+      attack: 'sr_slash',
+      slash: 'sr_slash',
+      fly: 'sr_fly',
+      flyDive: 'sr_dive',
+      jumpSlam: 'sr_jump',
+      slam: 'sr_slam',
+      dive: 'sr_dive',
+      cast: 'sr_cast',
+      aoe: 'sr_cast',
+      aim: 'sr_aim',
+      grab: 'sr_grab',
+      seal: 'sr_seal',
+      split: 'sr_split',
+      enrage: 'sr_enrage',
+      hurt: 'sr_hurt',
+      death: 'sr_death',
+      stagger: 'sr_stagger',
+      blinkCast: 'sr_blink_cast',
+      blinkSlash: 'sr_charge_slash',
+      // 第六关追加的三段手部动作（2026-12-02）：
+      // handseal 连续结印、aircast 空中悬停蓄力、chargeSlash 近身冲砍
+      handseal: 'sr_handseal',
+      aircast: 'sr_aircast',
+      chargeSlash: 'sr_charge_slash',
+    },
+    staggerMax: 320,
+    staggerHold: 0.9,
+    skills: ['seraphAmbush', 'seraphGrab', 'seraphSeal', 'seraphOrbs',
+      'seraphClones', 'seraphRings', 'seraphBrand'],
+    summon: [],
+    // 二阶段「圣阳降临」：六翼展开、金色圣阳光柱落下，进入高压阶段
+    phaseShift: {
+      anim: 'enrage',
+      theme: 'holy',
+      banner: '⑨ 圣翼裁决者展开【圣阳降临】！金色圣阳压向海面',
+      fx: [
+        { t: 0.0, key: 'fxHerald', at: 'self', y: 0.6, scale: 2.6 },
+        { t: 0.3, key: 'fxHoly1', at: 'self', y: 0.5, scale: 3.0 },
+        { t: 0.9, key: 'fxBenediction', at: 'self', y: 0.7, scale: 2.2 },
+        { t: 1.4, key: 'fxSwordSacred', at: 'ring', radius: 12, count: 4, scale: 1.5 },
+        { t: 2.0, key: 'fxHolySandstorm', at: 'ring', radius: 16, count: 4, scale: 1.4 },
+      ],
+      buff: { speed: 1.18, cooldown: 0.88, damage: 1.15 },
+      // 二阶段压力：圣阳坠落（金色圣剑逐柄砸向整片区域），和 7 招不重名
+      pressure: {
+        name: '圣阳坠落', kind: 'rain', radius: 20, damage: 15, telegraph: 1.5,
+        spotCount: 5, spotRadius: 3.6, spotDelay: 0.12, startDelay: 0.1,
+        icon: 'skSeraphSunfall', sfx: 'boss_seraph_pressure',
+        visual: 'holy', fx: ['fxSwordSacred'], fxScale: 1.5,
+        hitFx: 'fxHoly1', hitFxScale: 2.2,
+        every: 10, first: 4,
+      },
+    },
+    intro: '金色的海面裂开一道天光，六翼裁决者自圣阳中降临——这是最后一战。',
+  },
 };
 
 // ---------- 小怪 ----------
@@ -1249,6 +1410,7 @@ export const BOSS_LEVELS = [
   { stage: 3, weather: 'blizzard', boss: 'knight_thunder', name: '第三关 · 雷霆龙骑士' },
   { stage: 4, weather: 'storm', boss: 'blood_nightmare', name: '第四关 · 暗夜血魔·终焉' },
   { stage: 5, weather: 'blizzard', boss: 'abyss_herald', name: '第五关 · 深渊传令官' },
+  { stage: 6, weather: 'dusk', boss: 'seraph_ascendant', name: '第六关 · 圣翼裁决者' },
 ];
 
 export function getBossLevel(stage) {
@@ -1373,6 +1535,25 @@ export const BOSS_ITEM_BEHAVIOR = {
   synergy: {
     duration: 6,
     desc: '协同伙伴：队伍协同值瞬间拉满，6 秒内不衰减',
+  },
+  // ---------- 2026-12-02 第六关「黄金圣阳·环星海」专属四件 ----------
+  // 掉落门控写在 Items.js 的 BOSS_ITEM_DEFS.bossOnly 上（海克斯按本层 BOSS 判断）；
+  // 这里只放数值行为。
+  sunstele: {
+    duration: 8,
+    desc: '在船前立起曜金方碑，8 秒内挡下 BOSS 的直线技能与弹道',
+  },
+  corona: {
+    duration: 4,
+    desc: '4 秒内免疫 BOSS 的抓取与击飞',
+  },
+  compass: {
+    duration: 6,
+    desc: '6 秒内标记 BOSS 真身，金色分身变淡',
+  },
+  anchor: {
+    damage: 250, duration: 10,
+    desc: '召来陨金砸中 BOSS：250 伤害，落点留下 10 秒金色掩体',
   },
 };
 

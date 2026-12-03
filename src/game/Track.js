@@ -9152,8 +9152,11 @@ export class Track {
       const j = (gi - 1 + N) % N;                         // 通向 gateIndex 的那一段
       const win = [(j - 1 + N) % N, j, (j + 1) % N];
       loc = nearestOnPolyline(loop, pos.x, pos.z, win);
-      // 限窗内离得离谱（掉出赛道很远 / 门号不可信）：退回全段搜
-      if (!Number.isFinite(loc.d) || loc.d > 150) loc = nearestOnPolyline(loop, pos.x, pos.z);
+      // 2026-12-02：删掉「离得远就全段搜」的回退。
+      // 弹射飞出几百米时，落点的 2D 最近点常落在还没跑过的赛道段上，
+      // 全段搜会把人复位到前方（用户实测）。这里即使 d 很大也只认本船的门窗口：
+      // 最近点会钳在窗口两端，点AtArc 用它的绝对弧长退 back 米，仍是出界那一段。
+      // 正常复位现在优先走 Game 的 trackAnchor；这里只是锚点缺失时的兜底。
     } else {
       loc = nearestOnPolyline(loop, pos.x, pos.z);
     }

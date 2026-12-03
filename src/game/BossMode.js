@@ -19,6 +19,8 @@ import {
   BOSS_CHARGE, BOSS_BLOOD_ALTAR, BOSS_PRESSURE, BOSS_CLOSE_PUNISH } from '../data/bosses.js';
 import { getBossTheme } from '../data/bossThemes.js';
 import { getBossAura } from '../data/bossAuras.js';
+import { getGlowTexture } from './BossAura.js';
+import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { DeathBurst } from './DeathBurst.js';
 import { awardHexPoints } from './HexPoints.js';
 import { getWeather } from '../data/maps.js';
@@ -42,7 +44,7 @@ const RESULT_PANEL_TIME = 5;
 const RESULT_GAP_TIME = 1.5;
 const RESULT_CARD_DELAY = DEATH_FX_TIME + RESULT_PANEL_TIME + RESULT_GAP_TIME;
 // 阵型 GLB 按海域调色：1 火山（暖）/ 2 珊瑚（原色）/ 3 港口（锈）/ 4 冰海（冷）
-const FORMATION_TINTS = { 1: 0xffb08a, 2: 0xffffff, 3: 0xc9b49a, 4: 0xbfe0ff };
+const FORMATION_TINTS = { 1: 0xffb08a, 2: 0xffffff, 3: 0xc9b49a, 4: 0xbfe0ff, 6: 0xffd77a };
 // 腾空时能免疫的技能类型（只限"贴地"的震击/水墙/棋盘/裂谷，激光与追踪弹照常命中）
 const AIR_DODGE_KINDS = new Set(['slam', 'ground', 'geyser', 'wave', 'grid', 'rift']);
 
@@ -118,6 +120,7 @@ const BOSS_BODY_KEEP = 6;
 // 技能命中船身时的爆点颜色（按元素区分，喷火是橙、冰是浅蓝、雷是冷白、水是青）
 const SKILL_HIT_COLOR = {
   fire: 0xff8a3a, ice: 0x9fe8ff, thunder: 0xbfd4ff, water: 0x74d7ff, blood: 0xff3a5c,
+  holy: 0xffe08a,
 };
 // 伤害来源标签：阵亡界面 / 结算的承伤排名靠它回答“我到底是被什么打死的”
 // icon 是可选覆盖：第 5 关 7 招的 visual 仍是 blood（红圈预警要看得出危险），
@@ -126,7 +129,22 @@ const SKILL_SRC_ICON = {
   fire: '🔥', ice: '❄', thunder: '⚡', water: '🌊', blood: '🩸',
   // 圣光没有对应 emoji，用 ✦（TOAST_ICON 里映射到 105_sk_holy.png）
   holy: '✦',
+  // 第六关 7 招各有专用图标：单字符 token 交给 TOAST_ICON 换 PNG
+  skSeraphAmbush: '①', skSeraphGrab: '②', skSeraphSeal: '③',
+  skSeraphOrbs: '④', skSeraphClones: '⑤', skSeraphRings: '⑥', skSeraphBrand: '⑦',
+  skSeraphSunfall: '⑧',
 };
+// 第六关专属事件音分流；未配置的 BOSS / 事件继续走原通用音
+const BOSS_EVENT_SFX = {
+  abyss_herald: { roar: 'boss_herald_roar', death: 'boss_herald_death' },
+  seraph_ascendant: {
+    roar: 'boss_seraph_roar', death: 'boss_seraph_death',
+    warn: 'boss_seraph_warn', phase: 'boss_seraph_phase', half: 'boss_seraph_halfphase',
+  },
+};
+function bossEventSfx(bossId, event, fallback) {
+  return BOSS_EVENT_SFX[bossId]?.[event] || fallback;
+}
 function skillSource(skill) {
   if (!skill) return '未知来源';
   const key = SKILL_SRC_ICON[skill.icon] ? skill.icon : skill.visual;
@@ -431,6 +449,15 @@ export class BossMode {
     this.shadowZone = null;    // 暗影缠触：{skill,x,z,t,duration,nextTick,nextVisual}
     this.geyserFx = null;      // 扩散浪的视觉对象（和判定半径同源）
     this.geyserWarnRings = []; // 裂海泉涌：一圈圈向外亮起的红色地面预警
+    // 第六关「圣翼裁决者」的机制实体（全部挂在世界坐标，换关注销）
+    this.seraphOrbs = [];      // 裁决光球：{skill,x,z,y,targetId,t,life,mesh,...}
+    this.seraphClones = null;  // 天使分身：{echoes:[{root,x,z,life,maxLife}],t,attacked,skill,authoritative}
+    this.seraphRings = [];     // 圣光回廊：{skill,r,band,gap,spin,rot,mesh,t,duration,hitCd}
+    this.seraphBrands = [];    // 圣痕：{id,t,delay,skill,detonated,mesh}
+    this.seraphSealT = 0;      // 圣印读条剩余（只用于表现计时）
+    this.seraphFxT = 0;        // 金色光球/光羽的补粒子节奏
+    this.seraphRingHitCd = new Map(); // 回廊每次命中的共享冷却
+    this.seraphFlight = null;  // 升天圣裁：Boss 抓着船一起升空的飞行曲线
     this.safePillar = null;    // 全屏大招的「安全柱」
     // 持续伤害窗口（喷吐/横扫/冲锋）
     this.hazards = [];
@@ -485,6 +512,12 @@ export class BossMode {
     this.ramCooldown = new Map();
     // 冲角护符（ramcrest）的限时撞船增益；null = 没生效
     this.ramBuff = null;
+    // 第六关四件金色道具：日冕护符免抓计时 / 曜金方碑与陨金掩体 / 星辉罗盘标记
+    this.coronaT = 0;
+    this.arenaItemProps = [];
+    this.compassT = 0;
+    this.compassMarker = null;
+    this.goldMeteors = [];
     // 主炮 / 仇恨 / 双人协同 / 救援
     this.weapons = this.#makeWeapons(this.myId);
     // AI 陪练各自的主炮（只在本机权威模拟时更新）
@@ -697,6 +730,8 @@ export class BossMode {
     this.closeCd.clear();
     this.halfDone = false;
     this.ramBuff = null;
+    this.#clearArenaItems();
+    this.coronaT = 0;
     this.thunderT = this.#thunderInterval();
     this.vortexT = BOSS_VORTEX_CHASE.firstDelay;
     // 联动计时器（每关重置）
@@ -917,8 +952,8 @@ export class BossMode {
     if (this.boss) this.boss.anchor = !this.boss.pace?.move;
     this.weapons.setBoat(boat.def);
     this.constrainBoat(boat);
-    // 登场咆哮：第 5 关有专属的"圣咏吼"，其余关沿用通用 boss_roar
-    audio.play(this.bossDef?.id === 'abyss_herald' ? 'boss_herald_roar' : 'boss_roar');
+    // 登场咆哮：第 5/6 关有专属圣咏吼，其余关沿用通用 boss_roar
+    audio.play(bossEventSfx(this.bossDef?.id, 'roar', 'boss_roar'));
     this.opts.onToast?.('💥 J 开火 · F 协同合击（队友靠近攒协同）· 绕背打弱点');
   }
 
@@ -939,8 +974,12 @@ export class BossMode {
     // 全部由 Boss.#beginPhaseShift 读数据表执行，这里不能再叠一套通用狂怒，
     // 否则同一帧会播两套变身、数值也会翻倍。
     if (this.bossDef?.phaseShift) {
-      audio.play('transition');
-      audio.play('boss_rage', { gap: 200 });
+      const phaseSfx = bossEventSfx(this.bossDef?.id, 'phase', null);
+      if (phaseSfx) audio.play(phaseSfx, { gap: 200 });
+      else {
+        audio.play('transition');
+        audio.play('boss_rage', { gap: 200 });
+      }
       this.#shakeCamera(0.6);
       this.hitStop = Math.max(this.hitStop, 0.05);
       return;
@@ -978,7 +1017,7 @@ export class BossMode {
     if (!b) return;
     const cfg = b.phaseShiftCfg || null;
     const theme = cfg?.theme || (b.fxTheme === 'ice' ? 'ice' : (this.ruleStage === 4 ? 'blood' : 'fire'));
-    audio.play('transition', { gap: 260 });
+    audio.play(bossEventSfx(b?.id, 'half', 'transition'), { gap: 260 });
     // 半血变招的骨骼重音：三套骨架各自的 enrage（fd/dk/bd_skills.glb）
     b.playOnce?.('enrage', 1.3);
     // 配了 phaseShift 的 BOSS：直接预演它变身配置里的前两步特效，
@@ -1194,6 +1233,8 @@ export class BossMode {
   }
 
   #clearBoss() {
+    // 第六关的机制实体挂在世界坐标里，换关 / 重开前必须一起清
+    this.#clearSeraphSkills();
     this.boss?.dispose();
     this.boss = null;
   }
@@ -1269,8 +1310,11 @@ export class BossMode {
       this.#updateProjectiles(dt);
       this.#updateBursts(dt);
       this.#updateTraps(dt);
+      this.#updateArenaItems(dt);
       this.#updateHazards(dt);
       this.#updateDelayedHits(dt);
+      // 第六关：金色光球 / 分身 / 双环 / 圣痕的推进
+      this.#updateSeraphSkills(dt);
       this.#updateThunder(dt);
       this.#updateVortexChase(dt);
       this.#updateHealPacks(dt);
@@ -2215,12 +2259,16 @@ export class BossMode {
     }
     // 客机同步：吸取漩涡 / 水柱扩散浪 / 瞬移残影 / 全屏血幕 这些演出
     // 没有“预警红圈”以外的表现，必须让客机在本地也放一遍。
+    // 圣痕需要带上被点名的玩家 id，否则客机只能随机猜一组人。
+    if (skill.kind === 'brand' && this.isHost) {
+      info.brandIds = this.#pickBrandTargets(skill);
+    }
     if (this.isHost) {
       // 所有技能都广播命中演出：以前只发 pull/screen/blink/geyser，
       // 客机看喷火/冲锋时只有一圈红预警、没有火焰和冲锋粒子，完全不知道技能已经放了
       this.net?.send({
         t: 'bossSkill', skill: skill.id, x: info.x, z: info.z,
-        h: info.heading, ox: info.ox, oz: info.oz,
+        h: info.heading, ox: info.ox, oz: info.oz, ids: info.brandIds,
       });
     }
     if (skill.kind === 'pull') {
@@ -2261,6 +2309,22 @@ export class BossMode {
       // 暗影缠触：落点圈持续 3.4 秒，每 0.6 秒缠一次（掉血 + 减速）
       this.#beginShadowZone(skill, info);
       this.#playSkillVisual(skill, info, 'hit');
+    } else if (skill.kind === 'ambush') {
+      // 圣步·残影：BOSS 已经在 Boss.js 里瞬移到船头前，这里按当前站位接一刀
+      this.#resolveAmbushSkill(skill, info);
+    } else if (skill.kind === 'grab') {
+      // 升天圣裁：抓船升空 → 2.2 秒后俯冲砸下
+      this.#beginGrab(skill, info, this.isHost);
+    } else if (skill.kind === 'seal') {
+      this.#resolveSeal(skill, info, this.isHost);
+    } else if (skill.kind === 'orbs') {
+      this.#beginOrbs(skill, info);
+    } else if (skill.kind === 'clones') {
+      this.#beginClones(skill, info, this.isHost);
+    } else if (skill.kind === 'rings') {
+      this.#beginSeraphRings(skill, info);
+    } else if (skill.kind === 'brand') {
+      this.#beginBrands(skill, info, this.isHost);
     } else if (skill.kind === 'cone' || skill.kind === 'path') {
       // 命中后 0.95 秒的持续判定窗口：判定和粒子流同步持续
       if (this.isHost) this.hazards.push({ skill, info, t: 0, next: 0, hitCd: new Map() });
@@ -3447,13 +3511,694 @@ export class BossMode {
     }
   }
 
+  // ==================== 第六关 · 圣翼裁决者的 7 个新机制 ====================
+
+  /** 圣痕点名：主机随机挑 markCount 个存活玩家（不够就全点） */
+  #pickBrandTargets(skill) {
+    const alive = [...this.players.values()].filter((p) => p.alive);
+    const pool = alive.slice();
+    const ids = [];
+    const n = Math.min(skill.markCount || 2, pool.length);
+    while (ids.length < n && pool.length) {
+      ids.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0].id);
+    }
+    return ids;
+  }
+
+  /** 圣步·残影：BOSS 已在 Boss.js 里瞬移到船头前，这里接一记金色横斩 */
+  #resolveAmbushSkill(skill, info) {
+    const b = this.boss;
+    if (!b) return;
+    const h = Math.max(3, b.def.height || 8);
+    const heading = b.heading ?? info.heading ?? 0;
+    const dx = Math.sin(heading);
+    const dz = Math.cos(heading);
+    const mouth = (b.def.radius || 5) * 0.78;
+    const mx = b.pos.x + dx * mouth;
+    const mz = b.pos.z + dz * mouth;
+    this.skillFx.cone('holy', {
+      x: mx, y: h * 0.62, z: mz, dx, dz, angle: 130, range: (skill.radius || 11) * 0.95, duration: 0.55,
+    });
+    this.skillFx.ringBurst('holy', {
+      x: b.pos.x + dx * 4, z: b.pos.z + dz * 4, radius: 5.5, count: 30, up: 9,
+    });
+    this.fx?.play('fxSwordSacred', b.pos.x, h * 0.55, b.pos.z, 1.5);
+    this.#shakeCamera(0.55);
+    if (!this.isHost) return;
+    const hits = this.#applySkillTick(skill, { x: b.pos.x, z: b.pos.z, heading }, 1, null);
+    if (hits.length) this.opts.onToast?.(skill.toast || '✦ 圣步·残影贴上来了！');
+  }
+
+  /** 升天圣裁：8m 内抓船升空 20m，2.2 秒后俯冲砸下 */
+  #beginGrab(skill, info, authoritative) {
+    const b = this.boss;
+    if (!b) return;
+    const rad = skill.radius || 9;
+    const h = Math.max(3, b.def.height || 8);
+    const hullOf = (p) => Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+    this.fx?.play('fxHoly1', b.pos.x, h * 0.6, b.pos.z, 1.8);
+    this.skillFx.ringBurst('holy', {
+      x: b.pos.x, z: b.pos.z, radius: rad + 2, count: 54, up: 7,
+    });
+    let grabbed = 0;
+    for (const p of this.players.values()) {
+      if (!p.alive || p.invuln > 0) continue;
+      if (Math.hypot(p.boat.pos.x - b.pos.x, p.boat.pos.z - b.pos.z) > rad + hullOf(p)) continue;
+      // 护盾 / 氮气 / 日冕护符：直接挣脱，只给一圈金色碎光，不抬船
+      const corona = p.id === this.myId && this.coronaT > 0;
+      if (corona || (p.boat.shieldTimer || 0) > 0 || (p.boat.boostTimer || 0) > 0) {
+        this.fx?.play('fxHoly1', p.boat.pos.x, 1.8, p.boat.pos.z, 0.8);
+        this.skillFx.sparks({
+          x: p.boat.pos.x, y: 2.2, z: p.boat.pos.z, color: 0xfff0bc, count: 22, up: 9, spread: 7,
+        });
+        if (this.isHost && p.id === this.myId) {
+          this.opts.onToast?.(corona
+            ? '☀️ 日冕护符挡下了升天圣裁'
+            : '🛡 护盾 / 氮气挣脱了升天圣裁');
+        }
+        continue;
+      }
+      p.boat.vel.set(0, 0);
+      p.boat.speed = 0;
+      p.boat.applyFx('geyserLift', skill.liftTime || 2.2, skill.liftHeight || 20);
+      this.skillFx.pillar('holy', {
+        x: p.boat.pos.x, z: p.boat.pos.z, radius: 3.2, height: 22, duration: 1.0,
+      });
+      this.fx?.play('fxHolySandstorm', p.boat.pos.x, 1.2, p.boat.pos.z, 0.9);
+      this.delayedHits.push({
+        kind: 'grabSlam', skill, playerId: p.id,
+        x: p.boat.pos.x, z: p.boat.pos.z, t: 0,
+        delay: skill.liftTime || 2.2, authoritative,
+      });
+      grabbed += 1;
+    }
+    if (authoritative && grabbed > 0) {
+      this.opts.onToast?.(skill.toast || '✦ 升天圣裁！被抓住的船正在被抬上天空');
+      this.#shakeCamera(0.45);
+    }
+    // 真的让 BOSS 飞起来：无论有没有抓到人，先拔高 20m，悬停到砸落前再俯冲回水面。
+    // 抓空时也在原地点砸一下，玩家才能看到完整的“升天→俯冲”演出。
+    if (grabbed === 0) {
+      this.delayedHits.push({
+        kind: 'grabSlam', skill, playerId: null,
+        x: b.pos.x, z: b.pos.z, t: 0,
+        delay: skill.liftTime || 2.2, authoritative,
+      });
+    }
+    this.seraphFlight = {
+      t: 0,
+      rise: 0.7,
+      lift: skill.liftTime || 2.2,
+      height: skill.liftHeight || 20,
+    };
+  }
+
+  /** 升天圣裁落点：金柱砸海 + 范围伤害（被抓的那艘船吃满） */
+  #resolveGrabSlam(d) {
+    const skill = d.skill;
+    const x = Number.isFinite(d.x) ? d.x : 0;
+    const z = Number.isFinite(d.z) ? d.z : 0;
+    this.fx?.play('fxHolySandstorm', x, 2.6, z, 1.7);
+    this.fx?.play('fxWaterImpact', x, 1.8, z, 1.7);
+    this.skillFx.pillar('holy', { x, z, radius: 5.5, height: 18, duration: 0.9 });
+    this.skillFx.ringBurst('holy', { x, z, radius: 9, count: 64, up: 8 });
+    this.#shakeCamera(1.15);
+    this.hitStop = Math.max(this.hitStop, 0.06);
+    if (!d.authoritative) return;
+    const hits = [];
+    for (const p of this.players.values()) {
+      if (!p.alive || p.invuln > 0) continue;
+      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      if (Math.hypot(p.boat.pos.x - x, p.boat.pos.z - z) > 9 + hull) continue;
+      const full = d.playerId == null || p.id === d.playerId;
+      const dealt = this.#damagePlayer(
+        p.id,
+        (full ? skill.damage : skill.damage * 0.5) * (this.boss?.damageScale || 1),
+        { awayFrom: { x, z }, source: skillSource(skill), hitKind: 'launched' },
+      );
+      if (dealt > 0) hits.push({ id: p.id, dmg: dealt, src: skillSource(skill) });
+    }
+    if (hits.length) {
+      this.net?.send({ t: 'bossHit', hits });
+      this.opts.onToast?.('✦ 升天圣裁砸下！被抓的人吃满伤害');
+    }
+  }
+
+  /** 圣印·天锁：全场脚下法阵同时引爆，锁操作 1.1 秒，靠近队友额外受伤 */
+  #resolveSeal(skill, info, authoritative) {
+    const alive = [...this.players.values()].filter((p) => p.alive);
+    for (const p of alive) {
+      this.fx?.stopAttached?.(`seraphSeal:${p.id}`);
+      this.fx?.play('fxMagicArea', p.boat.pos.x, 0.5, p.boat.pos.z, 1.2);
+      this.skillFx.ringBurst('holy', {
+        x: p.boat.pos.x, z: p.boat.pos.z, radius: 4.2, count: 26, up: 8,
+      });
+      this.skillFx.pillar('holy', {
+        x: p.boat.pos.x, z: p.boat.pos.z, radius: 2.6, height: 12, duration: 0.7,
+      });
+    }
+    this.#shakeCamera(0.6);
+    if (!authoritative) return;
+    const hits = [];
+    for (const p of alive) {
+      if (p.invuln > 0) continue;
+      const near = alive.some((o) => o !== p
+        && Math.hypot(o.boat.pos.x - p.boat.pos.x, o.boat.pos.z - p.boat.pos.z)
+          <= (skill.chainRadius || 12));
+      const dmg = (skill.damage + (near ? (skill.chainBonus || 0) : 0)) * (this.boss?.damageScale || 1);
+      const dealt = this.#damagePlayer(p.id, dmg, {
+        awayFrom: { x: p.boat.pos.x, z: p.boat.pos.z },
+        source: skillSource(skill), hitKind: 'shock', knockback: false,
+      });
+      if (dealt <= 0) continue;
+      p.boat.applyFx('shock', skill.lockTime || 1.1);
+      hits.push({ id: p.id, dmg: dealt, src: skillSource(skill) });
+    }
+    if (hits.length) {
+      this.net?.send({ t: 'bossHit', hits });
+      this.opts.onToast?.(skill.toast || '✦ 圣印·天锁！操作被锁住了');
+    }
+  }
+
+  /** 裁决光球：12 颗金色光球在场地随机位置出现，缓慢追踪最近的船 */
+  #beginOrbs(skill, info) {
+    const b = this.boss;
+    if (!b) return;
+    this.#clearSeraphOrbs();
+    const count = skill.orbCount || 12;
+    const glow = getGlowTexture();
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const dist = 22 + Math.random() * 38;
+      const x = Math.max(-80, Math.min(80, b.pos.x + Math.cos(a) * dist));
+      const z = Math.max(-80, Math.min(80, b.pos.z + Math.sin(a) * dist));
+      const group = new THREE.Group();
+      const haloMat = new THREE.SpriteMaterial({
+        map: glow, color: 0xffcf5a, transparent: true, opacity: 0.85,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      const halo = new THREE.Sprite(haloMat);
+      halo.scale.setScalar(6.4);
+      const coreMat = new THREE.SpriteMaterial({
+        map: glow, color: 0xfff6d0, transparent: true, opacity: 0.95,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      const core = new THREE.Sprite(coreMat);
+      core.scale.setScalar(2.4);
+      group.add(halo, core);
+      group.position.set(x, 2.8, z);
+      this.scene.add(group);
+      this.seraphOrbs.push({
+        skill, x, z, y: 2.8, t: 0, targetId: null, retarget: 0,
+        life: skill.orbLife || 6, speed: skill.orbSpeed || 4.4,
+        damage: skill.damage || 9, group, halo, core, mats: [haloMat, coreMat],
+        trail: 0, phase: Math.random() * Math.PI * 2,
+      });
+    }
+    this.opts.onToast?.(skill.toast || '✦ 裁决光球！金色光球开始漫游');
+  }
+
+  #removeSeraphOrb(i, burst = true) {
+    const orb = this.seraphOrbs[i];
+    if (!orb) return;
+    if (burst) {
+      this.skillFx.ringBurst('holy', {
+        x: orb.x, z: orb.z, radius: (orb.skill?.explodeRadius || 3.4) + 1, count: 24, up: 6,
+      });
+    }
+    this.scene.remove(orb.group);
+    for (const m of orb.mats) m.dispose?.();
+    this.seraphOrbs.splice(i, 1);
+  }
+
+  #updateSeraphOrbs(dt) {
+    const alive = [...this.players.values()].filter((p) => p.alive);
+    for (let i = this.seraphOrbs.length - 1; i >= 0; i--) {
+      const o = this.seraphOrbs[i];
+      o.t += dt;
+      o.trail -= dt;
+      if (o.trail <= 0) {
+        o.trail = 0.12;
+        this.skillFx.sparks({
+          x: o.x, y: o.y, z: o.z, color: 0xffd76a, count: 2, up: 1.2, spread: 2.2,
+        });
+      }
+      // 到寿命：原地自爆（半径内全员掉血）
+      if (o.t >= o.life) {
+        const r = o.skill?.explodeRadius || 3.4;
+        this.fx?.play('fxHoly1', o.x, 1.4, o.z, 0.8);
+        if (this.isHost) {
+          const hits = [];
+          for (const p of alive) {
+            if (p.invuln > 0) continue;
+            const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+            if (Math.hypot(p.boat.pos.x - o.x, p.boat.pos.z - o.z) > r + hull) continue;
+            const dealt = this.#damagePlayer(p.id, o.damage * (this.boss?.damageScale || 1), {
+              awayFrom: { x: o.x, z: o.z }, source: skillSource(o.skill), hitKind: 'burn',
+            });
+            if (dealt > 0) hits.push({ id: p.id, dmg: dealt, src: skillSource(o.skill) });
+          }
+          if (hits.length) this.net?.send({ t: 'bossHit', hits });
+        }
+        this.#removeSeraphOrb(i, true);
+        continue;
+      }
+      // 每 0.9 秒重新锁定最近的船（避免一直追一个已经跑远的目标）
+      o.retarget -= dt;
+      if (o.retarget <= 0 || !alive.some((p) => p.id === o.targetId)) {
+        o.retarget = 0.9;
+        let best = null;
+        let bd = Infinity;
+        for (const p of alive) {
+          const d = Math.hypot(p.boat.pos.x - o.x, p.boat.pos.z - o.z);
+          if (d < bd) { bd = d; best = p; }
+        }
+        o.targetId = best?.id ?? null;
+      }
+      const target = alive.find((p) => p.id === o.targetId);
+      if (target) {
+        const dx = target.boat.pos.x - o.x;
+        const dz = target.boat.pos.z - o.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 0.001) {
+          const step = Math.min(d, o.speed * dt);
+          o.x += (dx / d) * step;
+          o.z += (dz / d) * step;
+        }
+        // 贴到船身：光球自爆（会消失，所以不会无限叠伤害）
+        const hull = Math.max(2.5, target.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+        if (d <= (o.skill?.orbRadius || 2.2) + hull) {
+          this.fx?.play('fxHoly1', o.x, 1.6, o.z, 0.7);
+          if (this.isHost && target.invuln <= 0) {
+            const dealt = this.#damagePlayer(target.id, o.damage * (this.boss?.damageScale || 1), {
+              awayFrom: { x: o.x, z: o.z }, source: skillSource(o.skill), hitKind: 'burn',
+            });
+            if (dealt > 0) this.net?.send({
+              t: 'bossHit', hits: [{ id: target.id, dmg: dealt, src: skillSource(o.skill) }],
+            });
+          }
+          this.#removeSeraphOrb(i, true);
+          continue;
+        }
+      }
+      // 两颗光球相撞就合并：体积更大、伤害更高，但数量减少
+      for (let j = this.seraphOrbs.length - 1; j > i; j--) {
+        const o2 = this.seraphOrbs[j];
+        const md = o.skill?.mergeRadius || 2.8;
+        if (Math.hypot(o.x - o2.x, o.z - o2.z) > md) continue;
+        o.damage += o2.damage * 0.6;
+        o.life = Math.max(o.life, o2.life);
+        o.group.scale.multiplyScalar(1.18);
+        this.skillFx.ringBurst('holy', { x: o.x, z: o.z, radius: 3, count: 16, up: 6 });
+        this.#removeSeraphOrb(j, false);
+      }
+      o.y = 2.6 + Math.sin(o.t * 2 + o.phase) * 0.45;
+      o.group.position.set(o.x, o.y, o.z);
+      const pulse = 1 + Math.sin(o.t * 5 + o.phase) * 0.08;
+      o.halo.scale.setScalar(6.4 * pulse);
+    }
+  }
+
+  #clearSeraphOrbs() {
+    for (const o of this.seraphOrbs) {
+      this.scene.remove(o.group);
+      for (const m of o.mats) m.dispose?.();
+    }
+    this.seraphOrbs.length = 0;
+  }
+
+  /** 天使分身：一分为三，只有带金色核心的真身能被武器打中 */
+  #beginClones(skill, info, authoritative) {
+    const b = this.boss;
+    this.#clearSeraphClones();
+    if (!b || !b.model) return;
+    const n = Math.max(1, skill.cloneCount || 2);
+    const radius = 13;
+    const baseA = Math.random() * Math.PI * 2;
+    const echoes = [];
+    for (let i = 0; i < n; i++) {
+      const a = baseA + (i / n) * Math.PI * 2;
+      const x = b.pos.x + Math.cos(a) * radius;
+      const z = b.pos.z + Math.sin(a) * radius;
+      const wrap = new THREE.Group();
+      const rep = cloneSkinned(b.model);
+      const mats = [];
+      rep.traverse((o) => {
+        if (!o.isMesh) return;
+        o.castShadow = false;
+        o.frustumCulled = false;
+        const tint = (m) => {
+          const c = m.clone();
+          c.transparent = true;
+          c.opacity = 0.52;
+          c.depthWrite = false;
+          if (c.emissive) {
+            c.emissive.setHex(0xffb020);
+            c.emissiveIntensity = 1.1;
+          }
+          mats.push(c);
+          return c;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(tint) : tint(o.material);
+      });
+      wrap.position.set(x, b.group.position.y, z);
+      wrap.rotation.y = b.heading;
+      wrap.add(rep);
+      this.scene.add(wrap);
+      echoes.push({
+        wrap, mats, x, z, life: 0,
+        maxLife: skill.cloneLife || 4.2,
+      });
+      this.skillFx.ringBurst('holy', { x, z, radius: 6, count: 26, up: 8 });
+      this.fx?.play('fxHerald', x, 2.2, z, 1.1);
+    }
+    this.seraphClones = {
+      echoes, t: 0, maxLife: skill.cloneLife || 4.2,
+      attackDelay: skill.attackDelay || 2.2, attacked: false,
+      skill, authoritative,
+    };
+    this.opts.onToast?.(skill.toast || '✦ 天使分身！只有带金色核心的真身能被击中');
+  }
+
+  #updateSeraphClones(dt) {
+    const c = this.seraphClones;
+    if (!c) return;
+    c.t += dt;
+    const k = Math.min(1, c.t / Math.max(0.001, c.maxLife));
+    // 星辉罗盘生效时把金色分身压得更淡，真身头顶有光柱，一眼认出
+    const dim = this.compassT > 0 ? 0.32 : 1;
+    for (const e of c.echoes) {
+      for (const m of e.mats) m.opacity = 0.52 * (1 - k * 0.55) * dim;
+      if (e.wrap) e.wrap.position.y = (this.boss?.group.position.y || 0)
+        + Math.sin(c.t * 2.2 + e.x) * 0.18;
+    }
+    // 到点：三个天使同时横扫（真身 + 分身）
+    if (!c.attacked && c.t >= c.attackDelay) {
+      c.attacked = true;
+      const centers = [{ x: this.boss?.pos.x || 0, z: this.boss?.pos.z || 0 }]
+        .concat(c.echoes.map((e) => ({ x: e.x, z: e.z })));
+      const h = Math.max(3, (this.boss?.def.height || 8) * 0.62);
+      for (const p of centers) {
+        this.skillFx.cone('holy', {
+          x: p.x, y: h, z: p.z, dx: 0, dz: 1, angle: 360, range: 11, duration: 0.5,
+        });
+        this.skillFx.ringBurst('holy', { x: p.x, z: p.z, radius: 11, count: 34, up: 8 });
+        this.fx?.play('fxSwordSacred', p.x, h, p.z, 1.25);
+      }
+      this.#shakeCamera(0.75);
+      if (c.authoritative) {
+        const r = c.skill.radius || 10;
+        const hits = [];
+        for (const p of this.players.values()) {
+          if (!p.alive || p.invuln > 0) continue;
+          const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+          const hit = centers.some((p2) => Math.hypot(p.boat.pos.x - p2.x, p.boat.pos.z - p2.z) <= r + hull);
+          if (!hit) continue;
+          const dealt = this.#damagePlayer(p.id, (c.skill.damage || 18) * (this.boss?.damageScale || 1), {
+            awayFrom: { x: p.boat.pos.x, z: p.boat.pos.z },
+            source: skillSource(c.skill), hitKind: 'spin', knockback: false,
+          });
+          if (dealt > 0) hits.push({ id: p.id, dmg: dealt, src: skillSource(c.skill) });
+        }
+        if (hits.length) this.net?.send({ t: 'bossHit', hits });
+      }
+    }
+    if (c.t >= c.maxLife) this.#clearSeraphClones();
+  }
+
+  #clearSeraphClones() {
+    const c = this.seraphClones;
+    if (!c) return;
+    for (const e of c.echoes) {
+      this.scene.remove(e.wrap);
+      for (const m of e.mats) m.dispose?.();
+    }
+    this.seraphClones = null;
+  }
+
+  /** 破幻：玩家打中真身时，分身立刻消散并让 BOSS 破韧 1.5 秒 */
+  #breakSeraphClones() {
+    if (!this.seraphClones) return;
+    const b = this.boss;
+    this.#clearSeraphClones();
+    if (b) {
+      b.staggerTimer = Math.max(b.staggerTimer || 0, 1.5);
+      b.stagger = b.staggerMax || b.stagger;
+    }
+    this.skillFx.ringBurst('holy', {
+      x: b?.pos.x || 0, z: b?.pos.z || 0, radius: 14, count: 70, up: 12,
+    });
+    this.fx?.play('fxHoly1', b?.pos.x || 0, 3.2, b?.pos.z || 0, 1.8);
+    this.#shakeCamera(0.8);
+    this.opts.onToast?.('✦ 破幻！打中真身，分身消散并破韧 1.5 秒');
+  }
+
+  /** 圣光回廊：两个反向旋转的金色巨环，各留一个缺口 */
+  #beginSeraphRings(skill, info) {
+    this.#clearSeraphRings();
+    const b = this.boss;
+    if (!b) return;
+    const radii = skill.ringRadii || [26, 38];
+    const band = skill.band || 3.4;
+    const gap = THREE.MathUtils.degToRad(skill.gapDeg || 80);
+    const duration = skill.duration || 4.2;
+    const spins = skill.spins || [0.55, -0.45];
+    radii.forEach((r, i) => {
+      const geo = new THREE.RingGeometry(Math.max(0.5, r - band), r + band, 128, 1, 0, Math.PI * 2 - gap);
+      geo.rotateX(-Math.PI / 2);
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0xffd76a : 0xfff0bc,
+        transparent: true, opacity: 0.5, side: THREE.DoubleSide,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(b.pos.x, 1.15, b.pos.z);
+      mesh.rotation.y = Math.random() * Math.PI * 2;
+      mesh.renderOrder = 3;
+      this.scene.add(mesh);
+      this.seraphRings.push({
+        skill, r, band, gap, duration, t: 0,
+        spin: spins[i] ?? 0.5, rot: mesh.rotation.y, mesh, mat,
+      });
+    });
+    this.opts.onToast?.(skill.toast || '✦ 圣光回廊！找缺口穿过双环');
+  }
+
+  #updateSeraphRings(dt) {
+    if (!this.seraphRings.length) return;
+    const b = this.boss;
+    const TAU = Math.PI * 2;
+    // 每次命中的共享冷却（同一艘船 0.45 秒内只吃一次环）
+    if (this.seraphRingHitCd.size) {
+      for (const [k, t] of this.seraphRingHitCd) {
+        if (t - dt <= 0) this.seraphRingHitCd.delete(k);
+        else this.seraphRingHitCd.set(k, t - dt);
+      }
+    }
+    for (let i = this.seraphRings.length - 1; i >= 0; i--) {
+      const ring = this.seraphRings[i];
+      ring.t += dt;
+      if (b) ring.mesh.position.set(b.pos.x, waveHeight(b.pos.x, b.pos.z, b.bobT) + 1.15, b.pos.z);
+      ring.rot += ring.spin * dt;
+      ring.mesh.rotation.y = ring.rot;
+      ring.mat.opacity = 0.4 + Math.sin(ring.t * 4) * 0.08;
+      // 沿环撒金色火星
+      if (Math.random() < 0.55) {
+        const a = Math.random() * TAU;
+        this.skillFx.sparks({
+          x: ring.mesh.position.x + Math.cos(a) * ring.r,
+          y: ring.mesh.position.y + 0.4,
+          z: ring.mesh.position.z + Math.sin(a) * ring.r,
+          color: 0xffe08a, count: 2, up: 2.5, spread: 2.5,
+        });
+      }
+      if (b && this.isHost) {
+        for (const p of this.players.values()) {
+          if (!p.alive || p.invuln > 0) continue;
+          const key = `${i}:${p.id}`;
+          if ((this.seraphRingHitCd.get(key) || 0) > 0) continue;
+          const dx = p.boat.pos.x - b.pos.x;
+          const dz = p.boat.pos.z - b.pos.z;
+          const dist = Math.hypot(dx, dz);
+          const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+          if (Math.abs(dist - ring.r) > ring.band + hull * 0.3) continue;
+          // RingGeometry 的 theta 从 +X 起、rotateX 后落到 -Z；网格绕 Y 转 rot 后：
+          // 世界角 φ = -θ - rot，反解 θ 判断是否落在缺口里。
+          const phi = Math.atan2(dz, dx);
+          let theta = ((-phi - ring.rot) % TAU + TAU) % TAU;
+          if (theta > TAU - ring.gap) continue;   // 在缺口里 = 安全
+          const dealt = this.#damagePlayer(p.id, (ring.skill.damage || 7) * (this.boss?.damageScale || 1), {
+            awayFrom: { x: b.pos.x, z: b.pos.z },
+            source: skillSource(ring.skill), hitKind: 'spin', knockback: false,
+          });
+          if (dealt <= 0) continue;
+          this.seraphRingHitCd.set(key, ring.skill.tickInterval || 0.45);
+          this.net?.send({
+            t: 'bossHit', hits: [{ id: p.id, dmg: dealt, src: skillSource(ring.skill) }],
+          });
+        }
+      }
+      if (ring.t >= ring.duration) {
+        this.scene.remove(ring.mesh);
+        ring.mesh.geometry.dispose?.();
+        ring.mat.dispose?.();
+        this.seraphRings.splice(i, 1);
+      }
+    }
+  }
+
+  #clearSeraphRings() {
+    for (const ring of this.seraphRings) {
+      this.scene.remove(ring.mesh);
+      ring.mesh.geometry.dispose?.();
+      ring.mat.dispose?.();
+    }
+    this.seraphRings.length = 0;
+    this.seraphRingHitCd.clear();
+  }
+
+  /** 圣痕·分摊：点名 2 人，3 秒后 10m 爆炸，靠近队友会提前引爆 */
+  #beginBrands(skill, info, authoritative) {
+    this.#clearSeraphBrands();
+    const ids = (info.brandIds && info.brandIds.length)
+      ? info.brandIds
+      : (authoritative ? this.#pickBrandTargets(skill) : []);
+    if (!ids.length) return;
+    for (const id of ids) {
+      const p = this.players.get(id);
+      if (!p?.alive) continue;
+      this.fx?.playAttached(`seraphBrand:${id}`, 'fxMagic2Holy', () => ({
+        x: p.boat.pos.x, y: 0.5, z: p.boat.pos.z,
+      }), { life: skill.delay || 3, scale: 0.5, loop: true });
+      this.seraphBrands.push({
+        id, t: 0, delay: skill.delay || 3, skill, detonated: false,
+      });
+    }
+    this.opts.onToast?.(skill.toast || '✦ 圣痕·分摊！被标记者 3 秒后爆炸');
+  }
+
+  #detonateBrand(brand, damageScale = 1) {
+    if (brand.detonated) return;
+    brand.detonated = true;
+    const p = this.players.get(brand.id);
+    const x = p?.boat.pos.x ?? 0;
+    const z = p?.boat.pos.z ?? 0;
+    const skill = brand.skill;
+    this.fx?.stopAttached?.(`seraphBrand:${brand.id}`);
+    this.fx?.play('fxLightningStrike', x, 4, z, 1.5);
+    this.fx?.play('fxHolySandstorm', x, 1.6, z, 1.4);
+    this.skillFx.pillar('holy', { x, z, radius: 5, height: 16, duration: 0.8 });
+    this.skillFx.ringBurst('holy', {
+      x, z, radius: skill.radius || 10, count: 56, up: 7,
+    });
+    this.#shakeCamera(0.85);
+    if (!this.isHost) return;
+    const hits = [];
+    for (const q of this.players.values()) {
+      if (!q.alive || q.invuln > 0) continue;
+      const hull = Math.max(2.5, q.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      if (Math.hypot(q.boat.pos.x - x, q.boat.pos.z - z) > (skill.radius || 10) + hull) continue;
+      const base = q.id === brand.id ? (skill.damage || 34) : (skill.splitDamage || 16);
+      const dealt = this.#damagePlayer(q.id, base * damageScale * (this.boss?.damageScale || 1), {
+        awayFrom: { x, z }, source: skillSource(skill), hitKind: 'burn',
+      });
+      if (dealt > 0) hits.push({ id: q.id, dmg: dealt, src: skillSource(skill) });
+    }
+    if (hits.length) this.net?.send({ t: 'bossHit', hits });
+  }
+
+  #updateBrands(dt) {
+    if (!this.seraphBrands.length) return;
+    for (const brand of this.seraphBrands) {
+      if (brand.detonated) continue;
+      brand.t += dt;
+    }
+    // 两个人靠太近：提前引爆（分摊伤害），避免站一起硬吃两发满伤
+    for (let i = 0; i < this.seraphBrands.length; i++) {
+      const a = this.seraphBrands[i];
+      const pa = this.players.get(a.id);
+      if (!pa?.alive || a.detonated) continue;
+      for (let j = i + 1; j < this.seraphBrands.length; j++) {
+        const b2 = this.seraphBrands[j];
+        const pb = this.players.get(b2.id);
+        if (!pb?.alive || b2.detonated) continue;
+        const chain = a.skill.chainRadius || 5;
+        if (Math.hypot(pa.boat.pos.x - pb.boat.pos.x, pa.boat.pos.z - pb.boat.pos.z) > chain) continue;
+        this.#detonateBrand(a, 0.6);
+        this.#detonateBrand(b2, 0.6);
+        this.opts.onToast?.('✦ 圣痕提前引爆！两个人靠太近了');
+      }
+    }
+    for (const brand of this.seraphBrands) {
+      if (!brand.detonated && brand.t >= brand.delay) this.#detonateBrand(brand, 1);
+    }
+    this.seraphBrands = this.seraphBrands.filter((b) => !b.detonated);
+  }
+
+  #clearSeraphBrands() {
+    for (const brand of this.seraphBrands) {
+      this.fx?.stopAttached?.(`seraphBrand:${brand.id}`);
+    }
+    this.seraphBrands.length = 0;
+  }
+
+  #updateSeraphSkills(dt) {
+    this.#updateSeraphOrbs(dt);
+    this.#updateSeraphClones(dt);
+    this.#updateSeraphRings(dt);
+    this.#updateBrands(dt);
+    this.#updateSeraphFlight(dt);
+    if (this.seraphSealT > 0) this.seraphSealT = Math.max(0, this.seraphSealT - dt);
+  }
+
+  /** 升天圣裁的飞行曲线：0→20m 快速拔高 → 悬停 → 砸落归零 */
+  #updateSeraphFlight(dt) {
+    const f = this.seraphFlight;
+    if (!f) return;
+    const b = this.boss;
+    if (!b) { this.seraphFlight = null; return; }
+    f.t += dt;
+    const up = Math.max(0.25, f.rise);
+    const fallStart = Math.max(up + 0.2, f.lift - 0.32);
+    const fallDur = Math.max(0.22, f.lift - fallStart);
+    let y;
+    if (f.t < up) {
+      const u = f.t / up;
+      y = f.height * (1 - (1 - u) * (1 - u));          // easeOut
+    } else if (f.t < fallStart) {
+      y = f.height;
+    } else if (f.t < f.lift) {
+      const u = (f.t - fallStart) / fallDur;
+      y = f.height * (1 - u * u);                       // easeIn 俯冲砸下
+    } else {
+      b.hopY = 0;
+      b.flightY = 0;
+      this.seraphFlight = null;
+      return;
+    }
+    b.hopY = y;
+    // 客机：Boss.update 每帧会重置 hopY，用 flightY 单独保存一份飞行高度
+    b.flightY = y;
+  }
+
+  /** 关掉第六关的所有机制实体（BOSS 死亡 / 换关 / 重开都要调用） */
+  #clearSeraphSkills() {
+    this.#clearSeraphOrbs();
+    this.#clearSeraphClones();
+    this.#clearSeraphRings();
+    this.#clearSeraphBrands();
+    this.seraphFlight = null;
+    if (this.boss) { this.boss.hopY = 0; this.boss.flightY = 0; }
+    for (const p of this.players.values()) this.fx?.stopAttached?.(`seraphSeal:${p.id}`);
+    this.seraphSealT = 0;
+  }
+
   /**
    * 裂地雷锤：BOSS 已经跳到 info 落点，落地瞬间结算两段主伤害，
    * 再排一次 0.5 秒后的余波（逼玩家跑出红圈后继续往外冲）。
    * authoritative = false 时（客机）只放演出，绝不碰 #damagePlayer。
    */
-  #resolveSlamSkill(skill, info, authoritative) {
-    const b = this.boss;
+  #resolveSlamSkill(skill, info, authoritative) {    const b = this.boss;
     if (!b) return;
     const inner = skill.radius || 9;
     const outer = skill.outerRadius || 22;
@@ -3583,6 +4328,7 @@ export class BossMode {
       else if (d.kind === 'lavaWave') this.#startLavaWave(d.skill, d.x, d.z, d.heading);
       else if (d.kind === 'scaleHit') this.#resolveScaleHit(d);
       else if (d.kind === 'diveHit') this.#resolveDiveHit(d);
+      else if (d.kind === 'grabSlam') this.#resolveGrabSlam(d);
       else if (d.kind === 'whaleBubble' && d.minion?.alive) this.#spawnBubbles(d.minion, d.targetId);
     }
   }
@@ -5035,7 +5781,7 @@ export class BossMode {
     // 技能音效放在最前面：下面每个 kind 分支都有 early return，
     // 写在能通到的地方必然漏掉几种技能（表现为"有的技能没声音"）。
     // cast = 预警的短促高音（让玩家耳朵先知道该闪了），hit = 按元素落地。
-    if (when === 'cast') audio.play('bossWarn', { gap: 300 });
+    if (when === 'cast') audio.play(bossEventSfx(this.bossDef?.id, 'warn', 'bossWarn'), { gap: 300 });
     else audio.play(skill.sfx || bossSkillSfx(skill.visual), { gap: 120 });
     const b = this.boss;
     const radius = b.def?.radius || 5;
@@ -5060,6 +5806,64 @@ export class BossMode {
 
     if (when === 'cast') {
       const castDur = Math.max(0.5, tele * 0.7);
+      // ---------- 第六关：新机制技能的起手演出 ----------
+      if (skill.kind === 'seal') {
+        // 圣印·天锁：每个玩家脚下先亮一圈法阵（真正的预警），读条结束统一引爆
+        for (const p of this.players.values()) {
+          if (!p.alive) continue;
+          this.fx?.playAttached(`seraphSeal:${p.id}`, 'fxMagicArea', () => ({
+            x: p.boat.pos.x, y: 0.45, z: p.boat.pos.z,
+          }), { life: tele, scale: 0.7, loop: true });
+          this.skillFx.charge('holy', {
+            x: p.boat.pos.x, y: 0.9, z: p.boat.pos.z,
+            duration: Math.max(0.5, tele * 0.85), radius: 3.4,
+          });
+        }
+        this.seraphSealT = tele;
+        return;
+      }
+      if (skill.kind === 'grab') {
+        // 升天圣裁：BOSS 脚下先铺金色抓取环
+        this.skillFx.ringBurst('holy', {
+          x: b.pos.x, z: b.pos.z, radius: radius + 4, count: 40, up: 6,
+        });
+        this.skillFx.charge('holy', {
+          x: b.pos.x, y: h, z: b.pos.z,
+          duration: Math.max(0.5, tele * 0.85), radius: radius * 1.6,
+        });
+        return;
+      }
+      if (skill.kind === 'orbs') {
+        this.skillFx.charge('holy', {
+          x: b.pos.x, y: h * 1.1, z: b.pos.z,
+          duration: Math.max(0.5, tele * 0.85), radius: radius * 2.2,
+        });
+        this.skillFx.ringBurst('holy', { x: b.pos.x, z: b.pos.z, radius: 10, count: 36, up: 10 });
+        return;
+      }
+      if (skill.kind === 'clones') {
+        this.skillFx.charge('holy', {
+          x: b.pos.x, y: h, z: b.pos.z,
+          duration: Math.max(0.6, tele * 0.85), radius: radius * 2,
+        });
+        this.skillFx.ringBurst('holy', { x: b.pos.x, z: b.pos.z, radius: 12, count: 48, up: 12 });
+        return;
+      }
+      if (skill.kind === 'rings') {
+        this.fx?.play('fxMagicWater', b.pos.x, 1.2, b.pos.z, 1.1);
+        this.skillFx.ringBurst('holy', { x: b.pos.x, z: b.pos.z, radius: 12, count: 40, up: 8 });
+        return;
+      }
+      if (skill.kind === 'brand') {
+        // 圣痕：被点名的人脚下先亮一枚金色圣印
+        for (const p of this.players.values()) {
+          if (!p.alive) continue;
+          this.skillFx.ringBurst('holy', {
+            x: p.boat.pos.x, z: p.boat.pos.z, radius: 3.2, count: 16, up: 5,
+          });
+        }
+        return;
+      }
       if (skill.kind === 'screen') {
         // 血幕蓄力：BOSS 头顶聚起血云，单人模式把安全柱立起来
         this.skillFx.charge('blood', {
@@ -5192,6 +5996,10 @@ export class BossMode {
     // 裂隙 / 召唤门的落地演出在各自的结算里已经把水柱、门和怪摆好了，
     // 这里只保留音效，不再补一圈多余的环爆。
     if (skill.kind === 'rift' || skill.kind === 'gate') return;
+    // 第六关的新机制：命中演出都在各自的 begin/resolve 里完成
+    if (skill.kind === 'ambush' || skill.kind === 'grab' || skill.kind === 'seal'
+      || skill.kind === 'orbs' || skill.kind === 'clones' || skill.kind === 'rings'
+      || skill.kind === 'brand') return;
 
     if (skill.kind === 'cone' || skill.kind === 'path') {
       // 喷吐 / 冲锋：从嘴部沿朝向喷到射程末端（判定窗口 0.95 秒，特效同样持续）
@@ -5300,6 +6108,8 @@ export class BossMode {
 
   #onBossDeath() {
     if (this.phase !== 'fight') return;
+    // 死亡瞬间先收掉光球 / 分身 / 回廊，避免结算演出和残留机制叠在一起
+    this.#clearSeraphSkills();
     // 每关悬赏：达成奖励一个时间锚（福利感，不额外加数值倍率）
     if (this.variant === 'hex' && this.hexBounty) {
       const meB = this.players.get(this.myId);
@@ -5323,7 +6133,7 @@ export class BossMode {
     });
     this.phase = 'clear';
     // 第 5 关是"圣咏崩塌 + 沉海"，单独一条；其余关继续用通用 boss_death
-    audio.play(this.bossDef?.id === 'abyss_herald' ? 'boss_herald_death' : 'boss_death');
+    audio.play(bossEventSfx(this.bossDef?.id, 'death', 'boss_death'));
     // 死亡演出播完再结算（用户 2026-11-24 指定）：
     // 5s 死亡特效 → 5s 评分 → 1.5s 空档 → 海克斯三选一 / 普通模式升传送门。
     // clearT 和面板/选卡计时共用同一条时间轴，避免门比面板先出来。
@@ -6360,7 +7170,7 @@ export class BossMode {
         box.active = false;
         // 海克斯：道具补给（boxes）减半，贪婪规则通过 boxRate 再乘一档
         box.timer = 8 * (this.hexMods.boxRate || 1) * (this.#hexHas('boxes') ? 0.5 : 1);
-        const type = ITEM_IDS[Math.floor(Math.random() * ITEM_IDS.length)];
+        const type = this.#pickItemId();
         this.myItems[slot] = type;
         this.fx.play('ring', box.x, 1.2, box.z);
         // 联动「寒霜补给」：开箱附赠短护盾
@@ -6374,6 +7184,27 @@ export class BossMode {
       }
     }
     this.boxField?.update(this.stageElapsed, this.itemBoxes);
+  }
+
+  /**
+   * 本关可掉落的道具池。
+   * 带 bossOnly 标签的专属道具只在对应 BOSS 登场时进池：
+   *   - 经典模式：打第六关圣翼裁决者时才有那四件；
+   *   - 海克斯：按本层实际抽到的 BOSS 判断（圣翼可能出现在任意一层），
+   *     不是按当前层号判断，所以别的 BOSS 层不会掉出用不上的圣翼道具。
+   */
+  #itemPool() {
+    const bossId = this.bossDef?.id;
+    const pool = ITEM_IDS.filter((id) => {
+      const only = BOSS_ITEM_DEFS[id].bossOnly;
+      return !only || only === bossId;
+    });
+    return pool.length ? pool : ITEM_IDS;
+  }
+
+  #pickItemId() {
+    const pool = this.#itemPool();
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
   #bindInput() {
@@ -6429,6 +7260,8 @@ export class BossMode {
       { crit: crit || dmg >= 40 },
     );
     this.boss.applyDamage(dmg);
+    // 天使分身：打到真身就破幻并破韧 1.5 秒（分身本身不参与伤害判定）
+    if (this.seraphClones) this.#breakSeraphClones();
     // 自己的伤害才有金属闷响（队友/AI 的命中不播，否则就是一路嘟嘟嘟）
     // 弱点窗口内换成更"脆"的暴击音
     if (byId === this.myId) {
@@ -6848,6 +7681,35 @@ export class BossMode {
         this.#boatBarrier('ramcrest:' + this.myId, 'ramCrest', life);
         return;
       }
+      case 'sunstele': {
+        // 曜金方碑：在船前 9m 立起实体掩体，参与 arena 的挡线与推船
+        const life = behavior.duration || 8;
+        this.#spawnArenaProp('stele', life);
+        this.opts.onToast?.(`🗿 曜金方碑升起：${life} 秒内挡下直线圣光`);
+        return;
+      }
+      case 'corona': {
+        // 日冕护符：只免疫抓取/击飞，不挡普通伤害，和护盾区分开
+        const life = behavior.duration || 4;
+        this.coronaT = Math.max(this.coronaT, life);
+        // 只挂金色护罩和免抓计时，不写 boat.shieldTimer —— 否则会变成第二个全伤害护盾
+        this.#boatBarrier('corona:' + this.myId, 'shield', life, { color: 0xffd76a });
+        this.fx.play('ring', boat.pos.x, 1.3, boat.pos.z, 1.6);
+        this.opts.onToast?.(`☀️ 日冕护符：${life} 秒内免疫抓取与击飞`);
+        return;
+      }
+      case 'compass': {
+        const life = behavior.duration || 6;
+        this.compassT = Math.max(this.compassT, life);
+        this.#showCompassMarker();
+        this.opts.onToast?.('🧭 星辉罗盘：BOSS 真身已被标记，分身变淡');
+        return;
+      }
+      case 'anchor': {
+        // 陨金锚：天降陨金，落点砸出金色掩体
+        this.#castGoldAnchor(behavior);
+        return;
+      }
       default:
         break;
     }
@@ -7044,6 +7906,282 @@ export class BossMode {
       trap.halo.material.dispose();
     }
     this.traps = [];
+  }
+
+  // ---------- 第六关金色道具（曜金方碑 / 日冕护符 / 星辉罗盘 / 陨金锚）----------
+  /** 立一块实体掩体：方碑（stele）或陨金坑（crater），统一走 arena.solidProps 挡线挡船 */
+  #spawnArenaProp(kind, life, at = null) {
+    const boat = this.localBoat;
+    if (!boat) return null;
+    let x = at?.x;
+    let z = at?.z;
+    if (x == null || z == null) {
+      const fx = Math.sin(boat.heading);
+      const fz = Math.cos(boat.heading);
+      x = boat.pos.x + fx * 9;
+      z = boat.pos.z + fz * 9;
+    }
+    // 限制在竞技场围栏内，别让掩体卡在栅栏上
+    const limit = 72;
+    const d = Math.hypot(x, z);
+    if (d > limit) { x = (x / d) * limit; z = (z / d) * limit; }
+
+    const holder = new THREE.Group();
+    holder.position.set(x, 0, z);
+    const spinner = [];
+    if (kind === 'stele') {
+      const stone = new THREE.MeshStandardMaterial({
+        color: 0xffcf5a, metalness: 0.85, roughness: 0.24,
+        emissive: 0x6b4300, emissiveIntensity: 0.7, flatShading: true,
+      });
+      const obelisk = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 2.8, 13, 4), stone);
+      obelisk.position.y = 6.5;
+      obelisk.rotation.y = Math.PI / 4;
+      holder.add(obelisk);
+      const gem = new THREE.Mesh(
+        new THREE.OctahedronGeometry(1.5, 0),
+        new THREE.MeshBasicMaterial({ color: 0xfff2c0 }),
+      );
+      gem.position.y = 14;
+      holder.add(gem);
+      for (let i = 0; i < 2; i++) {
+        const rune = new THREE.Mesh(
+          new THREE.TorusGeometry(2.6 - i * 0.7, 0.12, 6, 36),
+          new THREE.MeshBasicMaterial({
+            color: 0xffe6a0, transparent: true, opacity: 0.8,
+            blending: THREE.AdditiveBlending, depthWrite: false,
+          }),
+        );
+        rune.rotation.x = Math.PI / 2;
+        rune.position.y = 9 + i * 2.4;
+        holder.add(rune);
+        spinner.push({ mesh: rune, speed: (i % 2 ? -1 : 1) * (0.8 + i * 0.5) });
+      }
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.0, 2.6, 18, 12, 1, true),
+        new THREE.MeshBasicMaterial({
+          color: 0xffd76a, transparent: true, opacity: 0.12,
+          blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+        }),
+      );
+      beam.position.y = 9;
+      holder.add(beam);
+      spinner.push({ mesh: gem, speed: 1.6 });
+    } else {
+      // 陨金坑：一圈金色碎岩 + 中心余烬，低矮但能挡船挡线
+      const gold = new THREE.MeshStandardMaterial({
+        color: 0xffc45c, metalness: 0.7, roughness: 0.3,
+        emissive: 0x7a4a00, emissiveIntensity: 0.6, flatShading: true,
+      });
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2 + (i % 2) * 0.3;
+        const rr = 2.4 + (i % 3) * 0.55;
+        const rock = new THREE.Mesh(
+          new THREE.IcosahedronGeometry(1.1 + (i % 3) * 0.4, 0), gold,
+        );
+        rock.position.set(Math.cos(a) * rr, 0.6 + (i % 2) * 0.5, Math.sin(a) * rr);
+        rock.rotation.set(i * 0.7, a, i * 0.4);
+        holder.add(rock);
+      }
+      const ember = new THREE.Mesh(
+        new THREE.CircleGeometry(2.2, 24),
+        new THREE.MeshBasicMaterial({
+          color: 0xffd04a, transparent: true, opacity: 0.65,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }),
+      );
+      ember.rotation.x = -Math.PI / 2;
+      ember.position.y = 0.26;
+      holder.add(ember);
+      spinner.push({ mesh: ember, speed: 0.4, pulse: true });
+    }
+    const baseRing = new THREE.Mesh(
+      new THREE.RingGeometry(3.1, 4.3, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xffe6a0, transparent: true, opacity: 0.55,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }),
+    );
+    baseRing.rotation.x = -Math.PI / 2;
+    baseRing.position.y = 0.32;
+    holder.add(baseRing);
+    spinner.push({ mesh: baseRing, speed: 0.5 });
+
+    this.scene.add(holder);
+    const prop = { x, z, r: kind === 'stele' ? 3.4 : 4.6 };
+    this.arena?.solidProps?.push(prop);
+    this.arenaItemProps.push({ holder, prop, life, maxLife: life, kind, spinner });
+    this.fx.play('ring', x, 0.5, z, 1.5);
+    return prop;
+  }
+
+  #castGoldAnchor(behavior) {
+    const b = this.boss;
+    if (!b) return;
+    const x = b.pos.x;
+    const z = b.pos.z;
+    const mesh = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(2.0, 0),
+      new THREE.MeshStandardMaterial({
+        color: 0xffb020, metalness: 0.8, roughness: 0.22,
+        emissive: 0x8a4a00, emissiveIntensity: 0.9, flatShading: true,
+      }),
+    );
+    mesh.position.set(x, 78, z);
+    this.scene.add(mesh);
+    // 落点警戒圈：和陨金同步收缩，给 0.55 秒读条
+    const warn = new THREE.Mesh(
+      new THREE.RingGeometry(3.4, 4.6, 40),
+      new THREE.MeshBasicMaterial({
+        color: 0xffe08a, transparent: true, opacity: 0.75,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }),
+    );
+    warn.rotation.x = -Math.PI / 2;
+    warn.position.set(x, 0.4, z);
+    this.scene.add(warn);
+    this.goldMeteors.push({
+      mesh, warn, x, z, t: 0, dur: 0.55,
+      damage: behavior.damage || 250, life: behavior.duration || 10,
+    });
+    this.opts.onToast?.('⚓ 陨金锚锁定 BOSS 头顶，落点将砸出掩体');
+  }
+
+  /** 星辉罗盘：BOSS 真身头顶竖金色光柱 + 旋转光环 */
+  #showCompassMarker() {
+    this.#clearCompassMarker();
+    const g = new THREE.Group();
+    g.name = 'compass-marker';
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(7, 0.3, 8, 48),
+      new THREE.MeshBasicMaterial({
+        color: 0xffe6a0, transparent: true, opacity: 0.8,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 1.2;
+    const beam = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.6, 4.2, 90, 16, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffd76a, transparent: true, opacity: 0.12,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }),
+    );
+    beam.position.y = 45;
+    const top = new THREE.Mesh(
+      new THREE.OctahedronGeometry(2.2, 0),
+      new THREE.MeshBasicMaterial({ color: 0xfff2c0 }),
+    );
+    top.position.y = 16;
+    g.add(ring, beam, top);
+    this.scene.add(g);
+    this.compassMarker = { group: g, ring, top };
+  }
+
+  #clearCompassMarker() {
+    const m = this.compassMarker;
+    if (!m) return;
+    this.scene.remove(m.group);
+    m.group.traverse((o) => {
+      if (!o.isMesh) return;
+      o.geometry?.dispose();
+      o.material?.dispose();
+    });
+    this.compassMarker = null;
+  }
+
+  #removeArenaProp(entry, index) {
+    if (index >= 0) this.arenaItemProps.splice(index, 1);
+    this.scene.remove(entry.holder);
+    entry.holder.traverse((o) => {
+      if (!o.isMesh) return;
+      o.geometry?.dispose();
+      o.material?.dispose();
+    });
+    const list = this.arena?.solidProps;
+    const i = list ? list.indexOf(entry.prop) : -1;
+    if (i >= 0) list.splice(i, 1);
+  }
+
+  /** 每帧推进金色道具：掩体倒计时、罗盘跟随、陨金坠落与落地结算 */
+  #updateArenaItems(dt) {
+    this.coronaT = Math.max(0, this.coronaT - dt);
+    if (this.compassT > 0) {
+      this.compassT = Math.max(0, this.compassT - dt);
+      const m = this.compassMarker;
+      if (m && this.boss) {
+        m.group.position.set(this.boss.pos.x, 0, this.boss.pos.z);
+        m.group.rotation.y += dt * 0.8;
+        m.top.rotation.y += dt * 2.2;
+        m.top.position.y = 16 + Math.sin(this.stageElapsed * 2) * 1.4;
+      }
+      if (this.compassT <= 0) this.#clearCompassMarker();
+    }
+    for (let i = this.arenaItemProps.length - 1; i >= 0; i--) {
+      const p = this.arenaItemProps[i];
+      p.life -= dt;
+      for (const s of p.spinner) {
+        if (s.pulse) s.mesh.material.opacity = 0.4 + Math.sin(this.stageElapsed * 4) * 0.2;
+        else s.mesh.rotation.y += s.speed * dt;
+      }
+      // 最后 1.2 秒闪烁预警，提醒掩体即将消失
+      if (p.life < 1.2) {
+        p.holder.visible = Math.floor(p.life * 8) % 2 === 0;
+      }
+      if (p.life <= 0) this.#removeArenaProp(p, i);
+    }
+    for (let i = this.goldMeteors.length - 1; i >= 0; i--) {
+      const m = this.goldMeteors[i];
+      m.t += dt;
+      const k = Math.min(1, m.t / m.dur);
+      m.mesh.position.set(m.x, 78 * (1 - k) + 2, m.z);
+      m.mesh.rotation.x += dt * 6;
+      m.mesh.rotation.y += dt * 4;
+      if (m.warn) m.warn.scale.setScalar(1 + k * 0.35);
+      if (k >= 1) {
+        this.scene.remove(m.mesh);
+        if (m.warn) { this.scene.remove(m.warn); m.warn.geometry.dispose(); m.warn.material.dispose(); }
+        m.mesh.geometry.dispose();
+        m.mesh.material.dispose();
+        this.goldMeteors.splice(i, 1);
+        this.#resolveGoldAnchor(m);
+      }
+    }
+  }
+
+  #resolveGoldAnchor(m) {
+    const x = m.x;
+    const z = m.z;
+    this.fx.play('fxHoly1', x, 2.4, z, 2.0);
+    this.fx.play('fxWaterImpact', x, 1.4, z, 1.6);
+    this.skillFx.ringBurst('holy', { x, z, radius: 9, count: 64, up: 12 });
+    this.skillFx.pillar('holy', { x, z, radius: 4.2, height: 26, duration: 0.8 });
+    this.#shakeCamera(0.9);
+    this.hitStop = Math.max(this.hitStop, 0.06);
+    if (this.boss && !this.boss.dead) this.#dealBossDamage(m.damage);
+    this.#spawnArenaProp('crater', m.life, { x, z });
+    this.opts.onToast?.('⚓ 陨金轰落！BOSS 受到 250 伤害，落点化为掩体');
+  }
+
+  #clearArenaItems() {
+    for (let i = this.arenaItemProps.length - 1; i >= 0; i--) {
+      this.#removeArenaProp(this.arenaItemProps[i], i);
+    }
+    this.arenaItemProps = [];
+    this.#clearCompassMarker();
+    this.compassT = 0;
+    for (const m of this.goldMeteors) {
+      this.scene.remove(m.mesh);
+      m.mesh.geometry?.dispose();
+      m.mesh.material?.dispose();
+      if (m.warn) {
+        this.scene.remove(m.warn);
+        m.warn.geometry?.dispose();
+        m.warn.material?.dispose();
+      }
+    }
+    this.goldMeteors = [];
   }
 
   // ---------- 玩家道具弹道 ----------
@@ -8307,6 +9445,22 @@ export class BossMode {
         this.#resolveDiveCombo(skill, info, false);
       } else if (skill.kind === 'flamesweep') {
         this.#beginFlameSweep(skill, info, false);
+      } else if (skill.kind === 'ambush') {
+        this.#resolveAmbushSkill(skill, info);
+      } else if (skill.kind === 'grab') {
+        this.#beginGrab(skill, info, false);
+      } else if (skill.kind === 'seal') {
+        this.#resolveSeal(skill, info, false);
+      } else if (skill.kind === 'orbs') {
+        this.#beginOrbs(skill, info);
+      } else if (skill.kind === 'clones') {
+        this.#beginClones(skill, info, false);
+      } else if (skill.kind === 'rings') {
+        this.#beginSeraphRings(skill, info);
+      } else if (skill.kind === 'brand') {
+        // 客机用主机下发的点名 id 复现标记，只演特效不结算
+        info.brandIds = msg.ids;
+        this.#beginBrands(skill, info, false);
       } else {
         this.#playSkillVisual(skill, info, 'hit');
       }
@@ -8978,7 +10132,7 @@ export class BossMode {
       for (let i = 0; i < extra; i++) {
         const slot = this.myItems.findIndex((it) => !it);
         if (slot < 0) break;
-        this.myItems[slot] = ITEM_IDS[Math.floor(Math.random() * ITEM_IDS.length)];
+        this.myItems[slot] = this.#pickItemId();
         // 联动「先遣补给」：第一件开局道具自带一次免伤
         if (i === 0 && this.hexMods.firstItemInvuln > 0) {
           me.invuln = Math.max(me.invuln || 0, 2);
@@ -9267,7 +10421,7 @@ export class BossMode {
       // 军械补给：只补给本机（各端各领一份，和空投补给同一口径）
       const slot = this.myItems.findIndex((it) => !it);
       if (slot >= 0) {
-        this.myItems[slot] = ITEM_IDS[Math.floor(Math.random() * ITEM_IDS.length)];
+        this.myItems[slot] = this.#pickItemId();
         this.opts.onToast?.('🧰 军械补给：获得 1 个随机道具');
       } else {
         this.opts.onToast?.('🧰 军械补给：道具栏已满');

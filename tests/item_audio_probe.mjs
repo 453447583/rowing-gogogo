@@ -11,6 +11,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import WebSocket from 'ws';
+import { ensureTestAccount, seedExpr } from './_account.mjs';
 
 const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const stamp = `${Date.now()}`;
@@ -74,6 +75,14 @@ async function main() {
   await cdp('Page.enable');
   await cdp('Page.reload');
   await sleep(1800);
+
+  // 入口强制登录：必须先注入真 token（占位 token 会被 /auth/session 清掉）。
+  // Vite 把 /auth/* 代理到本机 :3000，所以账号从那边取。
+  const token = await ensureTestAccount('http://127.0.0.1:3000', 'e2e道具音效');
+  if (!token) throw new Error('拿不到测试账号 token');
+  await evaluate(seedExpr({ name: '道具音效探针', token }));
+  await evaluate('location.reload(); 1');
+  await sleep(2200);
 
   // 进单人道具模式
   let t0 = Date.now();
@@ -156,13 +165,14 @@ async function main() {
       window.__sfxLog.length = 0;
       it.handleNet({ t:'itemUse', id:who, item:'missile', target:g.myId,
         x: x + dx, z, vx: 0, vz: 20 });
-      out[key] = window.__sfxLog.filter((s) => s.name === 'incoming_alert')
-        .map((s) => ({ pan: s.pan, vol: s.vol }));
+      out[key] = window.__sfxLog.filter((s) => s.name.startsWith('item_warn_'))
+        .map((s) => ({ pan: s.pan, vol: s.vol, name: s.name }));
     }
     return JSON.stringify(out);
   })()`);
   const wr = JSON.parse(warn.result?.value || '{}');
-  ok((wr.right || []).length > 0, '被锁定时响起来袭预警音', wr);
+  ok((wr.right || []).some((s) => s.name === 'item_warn_missile'),
+    '被导弹锁定时响专属预警音', wr);
   ok((wr.right || []).some((s) => s.pan > 0.3), '右侧来袭 → 声音偏右声道', wr.right);
   ok((wr.left || []).some((s) => s.pan < -0.3), '左侧来袭 → 声音偏左声道', wr.left);
   ok((wr.right || []).some((s) => s.vol < 1), '远处的来袭声比近处小（距离衰减）', wr.right);
@@ -174,8 +184,43 @@ async function main() {
     it.handleNet({ t:'itemFx', id:g.myId, fx:'blocked', by:'rival', x: me.pos.x + 5, z: me.pos.z });
     return JSON.stringify(window.__sfxLog.map((s) => s.name));
   })()`);
-  ok((JSON.parse(blocked.result?.value || '[]')).includes('item_blocked'),
-    '护盾挡下攻击时响"铛"声', blocked.result?.value);
+  ok((JSON.parse(blocked.result?.value || '[]')).includes('item_block_shield'),
+    '护盾挡下攻击时响专属防御音', blocked.result?.value);
+
+  // ⑤ 瞬发秒命中的道具不给预警（只有受击音），有释放过程的才给预警
+  const instant = await evaluate(`(() => {
+    const g = window.__game, it = g.items, me = g.localBoat;
+    const out = {};
+    for (const [i, item] of ['fish','ink','slowboat','tide','rvortex','waterfall','missile','vortex'].entries()) {
+      window.__sfxLog.length = 0;
+      it.handleNet({ t:'itemUse', id:'instant'+i, item, target:g.myId,
+        x: me.pos.x + 30, z: me.pos.z, vx: 0, vz: 10 });
+      out[item] = window.__sfxLog.filter((s) => s.name.startsWith('item_warn_')).map((s) => s.name);
+    }
+    return JSON.stringify(out);
+  })()`);
+  const ir = JSON.parse(instant.result?.value || '{}');
+  const shouldBeSilent = ['fish', 'ink', 'slowboat', 'tide', 'rvortex', 'waterfall'].filter((k) => (ir[k] || []).length);
+  const shouldWarn = ['missile', 'vortex'].filter((k) => !(ir[k] || []).length);
+  ok(shouldBeSilent.length === 0, '瞬发命中道具不播预警', shouldBeSilent);
+  ok(shouldWarn.length === 0, '有释放过程的道具仍播预警', shouldWarn);
+
+  // ⑥ 受击音按道具 id 区分（飞鱼 / 血枪同为 fx:slow）
+  const hitByItem = await evaluate(`(() => {
+    const g = window.__game, it = g.items, me = g.localBoat;
+    const oldShield = me.shieldTimer; me.shieldTimer = 0;
+    const out = {};
+    for (const item of ['fish','bloodlance','holystorm','bladestorm']) {
+      window.__sfxLog.length = 0;
+      it.handleNet({ t:'itemHit', id:g.myId, by:'rival', item, fx:'slow', dur:1, x:me.pos.x, z:me.pos.z });
+      out[item] = window.__sfxLog.map((s) => s.name);
+    }
+    me.shieldTimer = oldShield;
+    return JSON.stringify(out);
+  })()`);
+  const hr = JSON.parse(hitByItem.result?.value || '{}');
+  ok((hr.fish || []).includes('item_hit_fish') && (hr.bloodlance || []).includes('item_hit_bloodlance'),
+    '飞鱼/血枪各有专属受击音', hr);
 
   console.log(`\n道具音效探针：${pass} PASS / ${fail} FAIL`);
   if (fail) process.exitCode = 1;

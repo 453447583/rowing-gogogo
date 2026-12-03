@@ -89,6 +89,8 @@ function skipRaceIntroByUrl() {
 // 每帧复用的临时对象（避免渲染循环里反复 new）
 const VIEW_SIZE = new THREE.Vector2();
 const BLACK_PROBE = new Uint8Array(4);
+// 头顶飘字的投影临时量：每帧 project 一次自己的船顶
+const BOAT_TEXT_V = new THREE.Vector3();
 
 function getStoredQuality() {
   // 老版本把画质存在 rapids-quality 里，新版本统一进 settings。
@@ -244,6 +246,15 @@ export class Game {
     this.noticePending = null;    // { main, sub, tone, priority, ttl }
     this.noticeCooldown = 0;      // 同类提示 1.2s 内不重复报
     this.noticeLastKey = '';
+
+    // 头顶飘字（道具反馈）：只存「自己这条船」的几句话，最多 2 条。
+    // 为什么不做成全场每船一条 —— 用户口径是第三人不可见，
+    // 施放端画自己的命中、受击端画自己的受击，天然只关心本地这一条船，
+    // 省掉跨端同步，也不会 5 人混战时满屏字。
+    this.boatTexts = [];          // { key, main, sub, tone, born, life }
+    this.boatTextSeq = 0;
+    this.boatTextAnchor = null;   // 屏幕像素锚点（做 8px/帧的平滑，防水波抖字）
+    this.boatTextMerged = null;   // { main, at }：0.4s 内同一句合并，不叠两条一样的
 
     // 渲染基础
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -497,6 +508,9 @@ export class Game {
         onToast: (msg) => this.#noteItemToast(msg),
         // 被道具打中 → HUD 失败归因图标（C1：只图标，不写谁打的）
         onMyHit: (msg) => this.#noteItemHit(msg),
+        // 头顶飘字（2026-12-02）：释放/命中/落空/被挡 都走这里。
+        // ItemManager 内部已经过滤成"只报自己这条船"，这里只负责入队。
+        onFloat: (main, sub, tone, life) => this.#queueBoatText(main, sub, tone, life),
       });
       const itemNetTypes = ['itemPick', 'itemUse', 'itemHeld', 'itemHit', 'itemFx', 'lightning'];
       this.offItems = itemNetTypes.map((type) =>
@@ -1109,19 +1123,22 @@ export class Game {
             const gi = Math.max(0, Math.min(lastGi, (pm ? pm.gate : 2) - 1));
             const g = this.track.gates[gi];
             const gn = this.track.gates[(gi + 1) % this.track.gates.length];
-            // 按地点回退 30m（掉落点更靠前，罚得比 R 键略轻一点），不再整门往回丢
-            const rp = this.track.respawnPoint?.(b.pos, (gi + 1) % this.track.gates.length, 30);
-            const px = rp ? rp.x : g[0];
-            const pz = rp ? rp.z : g[1];
-            const hd = rp ? rp.heading : Math.atan2(gn[0] - g[0], gn[1] - g[1]);
-            b.airborne = false;
-            // 掉断层只罚位置（退一段 + 硬直），氮气留着
-            b.resetTo(px, pz, hd, { keepNitro: true });
-            const syF = this.track.surfaceYAt?.(px, pz, gi);
-            b.pos.y = Number.isFinite(syF) ? syF : (this.track.gateY?.[gi] ?? 0);
-            b.speed = 4;   // 硬核档：不给白送的助跑速度
-            b.vy = 0;
-            b.stunTimer = Math.max(b.stunTimer, 0.7);  // 掉谷硬直：方向键短暂失灵
+            // QQ 飞车式：先回到掉谷前最后有效帧（门号也一起退回，不认飞行中偷跑的）；
+            // 没有锚点才用老的「落点 2D 最近点回退 30m」兜底。
+            // 掉断层只罚位置（退一段 + 硬直），氮气留着。
+            if (!this.#respawnToAnchor(b, { id, stun: 0.7, speed: 4 })) {
+              const rp = this.track.respawnPoint?.(b.pos, (gi + 1) % this.track.gates.length, 30);
+              const px = rp ? rp.x : g[0];
+              const pz = rp ? rp.z : g[1];
+              const hd = rp ? rp.heading : Math.atan2(gn[0] - g[0], gn[1] - g[1]);
+              b.airborne = false;
+              b.resetTo(px, pz, hd, { keepNitro: true });
+              const syF = this.track.surfaceYAt?.(px, pz, gi);
+              b.pos.y = Number.isFinite(syF) ? syF : (this.track.gateY?.[gi] ?? 0);
+              b.speed = 4;   // 硬核档：不给白送的助跑速度
+              b.vy = 0;
+              b.stunTimer = Math.max(b.stunTimer, 0.7);  // 掉谷硬直：方向键短暂失灵
+            }
             b.faultFall = 0;
             b.faultGrace = 1.2;
             b.surfaceLandingY = null;
@@ -1179,17 +1196,20 @@ export class Game {
             const pm = this.progressMap.get(id);
             const gi = Math.max(0, Math.min(this.track.gates.length - 2, (pm ? pm.gate : 1) - 1));
             const g = this.track.gates[gi], nx = this.track.gates[gi + 1];
-            // 同样按地点回退 30m；掉出赛道与 R 键走同一套中线逻辑（含近道）
-            const rp = this.track.respawnPoint?.(b.pos, (gi + 1) % this.track.gates.length, 30);
-            const px = rp ? rp.x : g[0];
-            const pz = rp ? rp.z : g[1];
-            const hd = rp ? rp.heading : Math.atan2(nx[0] - g[0], nx[1] - g[1]);
-            b.airborne = false;
-            // 掉出赛道同样只罚位置/时间，氮气条与瓶子保留
-            b.resetTo(px, pz, hd, { keepNitro: true });
-            const syF = this.track.surfaceYAt?.(px, pz, gi);
-            b.pos.y = Number.isFinite(syF) ? syF : (this.track.gateY[gi] ?? 0);
-            b.diveTargetY = b.pos.y;
+            // QQ 飞车 / 跑跑卡丁车：回到出界前最后有效的那一帧，
+            // 不按落点 2D 最近点找「空间上近、但还没跑过」的赛道段。
+            // 掉出赛道同样只罚位置/时间，氮气条与瓶子保留。
+            if (!this.#respawnToAnchor(b, { id })) {
+              const rp = this.track.respawnPoint?.(b.pos, (gi + 1) % this.track.gates.length, 30);
+              const px = rp ? rp.x : g[0];
+              const pz = rp ? rp.z : g[1];
+              const hd = rp ? rp.heading : Math.atan2(nx[0] - g[0], nx[1] - g[1]);
+              b.airborne = false;
+              b.resetTo(px, pz, hd, { keepNitro: true });
+              const syF = this.track.surfaceYAt?.(px, pz, gi);
+              b.pos.y = Number.isFinite(syF) ? syF : (this.track.gateY[gi] ?? 0);
+              b.diveTargetY = b.pos.y;
+            }
             b.fallTimer = 0;
             b.blinkTimer = 0;
             b.vy = 0;
@@ -1438,6 +1458,10 @@ export class Game {
 
     // The host resolves every human/AI pair after remote snapshots are applied.
     if (this.isHost) this.#resolveAuthoritativeBoatCollisions();
+
+    // 复位锚点必须在门号检测之后写：飞出赛道那一刻记录的是「有效进度」，
+    // 之后飞行途中偷跑的门不属于锚点，复位时会被 #respawnToAnchor 一起撤销。
+    this.#updateTrackAnchors();
 
     // 相机
     if (this.localBoat) {
@@ -2213,6 +2237,98 @@ export class Game {
     this.#noteImpact(impactKeyFromFx(msg.fx));
   }
 
+  /**
+   * 头顶飘字入队（2026-12-02）。
+   * @param {string} main 主字：结论（命中 / 未命中 / 被炸沉…）
+   * @param {string} sub  副字：技能名或数值（深水炸弹 / 免疫 3s…）
+   * @param {string} tone gold|green|purple|red|blue（语义见 index.html 的 #boat-text）
+   * @param {number} life 寿命秒数，默认 1.3
+   *
+   * 为什么只留 2 条：这是贴在自己船头的字，不是日志。被飞鱼群咬的同时又中了墨汁，
+   * 报最新那条就够；排成三行会把前方赛道整个盖住。
+   */
+  #queueBoatText(main, sub, tone = 'blue', life = 1.3) {
+    if (!main) return;
+    // BOSS / 竞技场不走这套：前者有自己的卷轴提示，后者根本没有道具赛
+    if (this.isBoss) return;
+    const now = performance.now() / 1000;
+    const subText = sub || '';
+    // 0.4s 内同一句合并：飞鱼群一次咬 5 个人只会出一条「咬中 5 人」
+    const mergeKey = `${main}|${subText}`;
+    if (this.boatTextMerged && this.boatTextMerged.key === mergeKey
+      && now - this.boatTextMerged.at < 0.4) {
+      this.boatTextMerged.at = now;
+      const last = this.boatTexts[this.boatTexts.length - 1];
+      if (last && `${last.main}|${last.sub}` === mergeKey) last.born = now;
+      return;
+    }
+    this.boatTextMerged = { key: mergeKey, at: now };
+    this.boatTextSeq += 1;
+    this.boatTexts.push({
+      key: `bt${this.boatTextSeq}`, main, sub: subText, tone, born: now, life,
+    });
+    while (this.boatTexts.length > 2) this.boatTexts.shift();
+  }
+
+  /**
+   * 把队列里的文字投影成屏幕坐标，供 UI 每帧画。
+   * 锚点 = 自己这条船上方 5.6m（名字牌 3.7m + 半高，留一点空隙）。
+   * 平滑是必须的：船随浪起伏，直接跟 boat.pos 会让字一帧一跳。
+   */
+  #boatFloaters() {
+    const now = performance.now() / 1000;
+    // 只清理过期的（队首最老）；每帧都 filter 会白造数组
+    while (this.boatTexts.length && now - this.boatTexts[0].born >= this.boatTexts[0].life) {
+      this.boatTexts.shift();
+    }
+    if (!this.boatTexts.length) {
+      this.boatTextAnchor = null;
+      return null;
+    }
+    const b = this.localBoat;
+    if (!b) return null;
+    const p = b.group?.position || b.pos;
+    if (!p) return null;
+
+    // 为什么不用「船顶 + 5.6m」：追尾机位离船只有 9m 左右，5.6m 的点在透视里
+    // 会直接飞到天上（实测落在屏幕 15%，和船完全脱开）。
+    // 定位基准改成「玩家 ID 那块名字牌」：Boat.label 固定在 y=3.7，
+    // 投影它就是玩家看到的 ID 高度；文字落在它和船位之间的一小段（22%），
+    // 即「ID 略下方」。这样相机抬高/压低、船型不同、天梯平台不同都自动跟随，
+    // 不用再调一个写死的屏幕比例（0.095 那版实测离 ID 差了整整一段水面）。
+    BOAT_TEXT_V.set(p.x, p.y || 0, p.z).project(this.camera);
+    // z > 1 = 落在远平面外（几乎只在切镜头的一瞬间出现），不画
+    if (BOAT_TEXT_V.z > 1) return null;
+    const w = this.renderer?.domElement?.clientWidth || window.innerWidth;
+    const h = this.renderer?.domElement?.clientHeight || window.innerHeight;
+    const tx = (BOAT_TEXT_V.x * 0.5 + 0.5) * w;
+    const shipY = (-BOAT_TEXT_V.y * 0.5 + 0.5) * h;
+    // Boat.label.position.y = 3.7，名字牌Sprite中心；只借它的高度当锚点，
+    // 不动 Boat.label 本身（天梯 HUD 那套名牌也照旧）。
+    BOAT_TEXT_V.set(p.x, (p.y || 0) + 3.7, p.z).project(this.camera);
+    const nameY = (-BOAT_TEXT_V.y * 0.5 + 0.5) * h;
+    const ty = nameY + (shipY - nameY) * 0.22;
+
+    const a = this.boatTextAnchor;
+    if (!a) this.boatTextAnchor = { x: tx, y: ty };
+    else {
+      a.x += (tx - a.x) * 0.28;
+      a.y += (ty - a.y) * 0.28;
+    }
+    const ax = this.boatTextAnchor.x;
+    const ay = this.boatTextAnchor.y;
+    return this.boatTexts.map((t) => ({
+      key: t.key,
+      x: ax,
+      y: ay,
+      main: t.main,
+      sub: t.sub,
+      tone: t.tone,
+      ttl: Math.max(0, t.life - (now - t.born)),
+      life: t.life,
+    }));
+  }
+
   /** 圈评：。buildReview 的 tone 直接映射成提示条色调（淡出仍交给 UI 按 ttl 算） */
   #showReview(review) {
     if (!review || !settings.get('lapReview')) return;
@@ -2824,9 +2940,14 @@ export class Game {
       return;
     }
 
-    // 按地点复位：沿**主道或近道自己的中线**往回退 35m。
+    // QQ 飞车 / 跑跑卡丁车式 R 键：先回「出界前最后有效帧」。
+    // 卡在赛道外时，落点的最近门可能比锚点靠前很多（弹射飞远的场景尤甚），
+    // 按落点算会把人丢到还没跑过的路段；锚点同时把 pm.gate/lap 一起退回。
+    this.#noteImpact('reset');
+    if (this.#respawnToAnchor(this.localBoat, { id: this.myId })) return;
+
+    // 没有锚点时才走老的「沿中线往回退 35m」兜底。
     // 旧逻辑是"回到最后一个已穿过的门"，门间距 50~90m，一次 R 等于白送半条直道；
-    // 现在退的是固定距离，近道里就沿近道退，不会被拽回主道。
     // pm.gate 不推进 —— 复位既不吞门，也不把圈数/名次往前送。
     const anchor = (nextGate - 1 + N) % N;
     const rp = this.track.respawnPoint?.(this.localBoat.pos, nextGate, 35);
@@ -2842,6 +2963,76 @@ export class Game {
     const dz = next[1] - g[1];
     const len = Math.hypot(dx, dz) || 1;
     reset(g[0] - (dx / len) * 2, g[1] - (dz / len) * 2, Math.atan2(dx, dz), anchor);
+  }
+
+  /**
+   * QQ 飞车 / 跑跑卡丁车式复位锚点：只记录「这一帧还稳稳在赛道上」的位置。
+   *
+   * 弹射器 / 过山车起飞后 constrain() 会早退（ airborne 不钳护栏 ），
+   * 这里也就停写，锚自然停在起跳前最后一帧。之后就算飞出几百米、
+   * 飞行途中 checkGate 把门号一路推进，复位也回到这里 —— 不会被
+   * 落点的 2D 最近点带到「空间上近、但还没经过」的赛道段。
+   *
+   * 调用点放在 #frame 末尾：此时门号检测已跑完，锚里存的是「出界那一刻」
+   * 的真实进度，而不是上一帧的旧值。
+   */
+  #updateTrackAnchors() {
+    if (!this.track?.gates?.length) return;
+    if (this.phase !== 'racing' && this.phase !== 'finished') return;
+    for (const [id, b] of this.boats) {
+      // 远端艇由主机快照驱动，不需要本地锚；AI 只在主机侧记（它也由主机复位）
+      if (!b.isLocal && !(this.isHost && b.isAi)) continue;
+      if (b.airborne || b.onCoaster || b.rampRide || b.waveJump) continue;
+      if ((b.fallTimer || 0) > 0 || (b.faultFall || 0) > 0 || (b.overEdge || 0) > 0) continue;
+      if ((b.voidTimer || 0) > 0) continue;
+      const pm = this.progressMap.get(id);
+      if (!pm || pm.finished) continue;
+      b.trackAnchor = {
+        x: b.pos.x,
+        z: b.pos.z,
+        heading: b.heading,
+        gate: pm.gate,
+        lap: pm.lap,
+        jumpGate: b.jumpGate ?? pm.gate,
+        // 近道里出界的：复位后仍按近道中线的高度算 y，别被拽回主道层
+        onShortcut: !!b.scCommit,
+      };
+    }
+  }
+
+  /**
+   * 回到锚点，并把门号 / 圈数一起退回「出界那一刻」。
+   * 飞行途中靠 checkGate 偷跑的门与圈必须撤销：否则人已经回到起跳点，
+   * 进度却停在前面几个门，下一次过线/名次都会错。
+   * 返回 false 表示没有可用锚点，调用方走老的 respawnPoint 兜底。
+   */
+  #respawnToAnchor(b, opts = {}) {
+    const pm = this.progressMap.get(opts.id);
+    const a = b.trackAnchor;
+    if (!a || !pm || pm.finished) return false;
+    const gi = ((Math.round(a.gate) % this.track.gates.length) + this.track.gates.length)
+      % this.track.gates.length;
+    b.airborne = false;
+    b.resetTo(a.x, a.z, a.heading, { keepNitro: true });
+    const sy = this.track.surfaceYAt?.(a.x, a.z, gi);
+    b.pos.y = Number.isFinite(sy) ? sy : (this.track.gateY?.[gi] ?? b.pos.y);
+    b.diveTargetY = b.pos.y;
+    b.surfaceLandingY = null;
+    // 复位后 pm 必须和位置对齐：不吞门（回到出界时的门）、也不往前送
+    pm.gate = gi;
+    pm.lap = Number.isFinite(a.lap) ? a.lap : pm.lap;
+    pm.prog = this.#progAt(b.pos, pm.lap);
+    b.jumpGate = Number.isFinite(a.jumpGate) ? a.jumpGate : gi;
+    b.gateHint = gi;
+    // resetTo 会清零 stun / speed，硬直与起步速度要在它之后写
+    if (opts.stun) b.stunTimer = Math.max(b.stunTimer, opts.stun);
+    b.speed = opts.speed ?? 0;
+    b.vy = 0;
+    b.blinkTimer = 0;
+    b.fallTimer = 0;
+    b.faultFall = 0;
+    b.overEdge = 0;
+    return true;
   }
 
   // ---------- HUD ----------
@@ -3014,6 +3205,8 @@ export class Game {
           ttl: this.noticeTtl,
         }
         : null,
+      // 头顶飘字（道具反馈）：只给「自己这条船」的一两句话，坐标已投影成像素
+      floaters: this.#boatFloaters(),
     };
   }
 

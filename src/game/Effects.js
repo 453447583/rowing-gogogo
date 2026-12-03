@@ -158,6 +158,14 @@ Object.assign(FX_DEFS, {
   fxWind1: { url: '/effects/EffectMaterials/ef_wind01.efkefc', scale: 0.5 },  // 横向风刃，振翼补一层
 });
 
+// 2026-12-02 第六关「圣翼裁决者」：补上素材包里一直没接进游戏的三段 Effekseer。
+// 目录没有 fxres.json，按原文件名直连加载；加载失败只会禁用这几段，不影响其它特效。
+Object.assign(FX_DEFS, {
+  fxLightningStrike: { url: '/effects/LightningStrike/LightningStrike.efkefc', scale: 0.5 }, // 天雷落地（圣痕引爆）
+  fxMagicWater:      { url: '/effects/MagicWater/MagicWater.efkefc', scale: 0.5 },           // 水面法阵（圣光回廊）
+  fxMagicArea:       { url: '/effects/MagicArea/MagicArea.efkefc', scale: 0.5 },             // 地面法阵（圣印·天锁）
+});
+
 // 小怪技能：同一批官方素材按小怪体量（1.5~4m）重新定标。
 // 不能沿用上面 BOSS 那套 0.5 倍率——那是按 6~10m 的 BOSS 调的，
 // 放到企鹅（1.4m）身上会糊满半个屏幕。

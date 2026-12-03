@@ -262,6 +262,10 @@ export class SkyTowerScenery {
     // 逐层开关：只有刚结束比赛的那层会点亮（逐层赛制）
     this.upliftOpenAt = [];
     this.liftRings = [];
+    // 第 10 层加冕仪式：中央塔身要整根让位给辉夜神像。
+    // 由 SkyTowerMode 在玩家开始爬向第 10 层时就置位，别等到规则过场才藏 ——
+    // 否则刚落地那几秒塔柱还杵在神像正前方。
+    this.forceHideSpire = false;
     this.disposed = false;
     // 当前层天气（WEATHERS 里的对象），由 setWeather 写入；探针读 scenery.weather.id
     this.weather = opts.weather || null;
@@ -390,6 +394,12 @@ export class SkyTowerScenery {
     g.add(tip);
     this.tip = tip;
     this.group.add(g);
+  }
+
+  /** 第 10 层提前收起中央塔身（视觉；碰撞体由 SkyTowerMode 同步撤掉） */
+  setSpireHidden(hidden) {
+    this.forceHideSpire = !!hidden;
+    if (this.spire) this.spire.visible = !this.forceHideSpire;
   }
 
   /**
@@ -651,7 +661,11 @@ export class SkyTowerScenery {
     }
     // 第 10 层（加冕仪式）：中央水晶塔会让位给辉夜神像，整根收起。
     // 升降光柱是独立 group（liftRings），不受影响；皇冠落点也不依赖塔身实体。
-    if (this.spire && layer != null) this.spire.visible = (layer | 0) !== SKY_TOWER.CROWN.LAYER;
+    // forceHideSpire 是"有人已经在往第 10 层爬"的提前开关：天气/层号随后怎么刷新
+    // 都不能把塔再放回来（层号还是 9 的那些广播也不能）。
+    if (this.spire && layer != null) {
+      this.spire.visible = !this.forceHideSpire && (layer | 0) !== SKY_TOWER.CROWN.LAYER;
+    }
   }
 
   /** 场景里跟着玩家高度走的太阳光方向（给 Water/Environment 用的可选接口） */

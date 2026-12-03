@@ -2186,6 +2186,64 @@
       color: transparent;
     }
 
+    /* ---------- 头顶飘字（道具反馈）：主字结论 + 副字技能名 ----------
+       和 #assist-chip 共用字体与斜切规则，但不带玻璃底板 —— 它贴在船头正上方，
+       底板会挡住自己的船和前方水面。颜色沿用提示条那五色的语义：
+       金=命中 / 绿=防御成功 / 紫=受击 / 红=失手 / 蓝=中性播报。
+       位置与透明度由 boatText.js 每帧写，这里只管字形。 */
+    #boat-text .bt-item {
+      display: inline-flex; align-items: baseline; gap: 7px;
+      padding: 2px 10px;
+    }
+    #boat-text .bt-main {
+      font-family: "站酷酷黑", "锐字潮牌真言体", "阿里巴巴普惠体 Heavy",
+                   "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+      font-size: 21px; font-weight: 900; letter-spacing: 0.01em;
+      white-space: nowrap; transform: skewX(-12deg);
+      background-image: linear-gradient(180deg, #FFFFFF 52%, var(--bt-fill) 100%);
+      -webkit-background-clip: text; background-clip: text;
+      color: transparent;
+      -webkit-text-stroke: 1.1px var(--bt-ac);
+      /* 三层：先一道极短的黑影压住亮天空下的笔画边缘（没底板，光靠彩色描边
+         在白天水面上会糊），再是彩色外发光。第一层绝不加大，否则字会发脏。 */
+      filter: drop-shadow(0 1px 2px rgba(6, 16, 30, 0.72))
+              drop-shadow(0 0 3px var(--bt-g2)) drop-shadow(0 0 9px var(--bt-g3));
+    }
+    #boat-text .bt-sub {
+      font-family: inherit;
+      font-size: 11.5px; font-weight: 800; letter-spacing: 0.02em;
+      white-space: nowrap; transform: skewX(-12deg) translateY(-1px);
+      background-image: linear-gradient(180deg, var(--bt-sub1), var(--bt-sub2));
+      -webkit-background-clip: text; background-clip: text;
+      color: transparent;
+      filter: drop-shadow(0 1px 2px rgba(6, 16, 30, 0.65)) drop-shadow(0 0 4px var(--bt-g3));
+    }
+    #boat-text .bt-item[data-tone="gold"] {
+      --bt-ac: #FFC963; --bt-fill: #FFF3D8;
+      --bt-g2: rgba(199, 154, 46, 0.80); --bt-g3: rgba(130, 92, 16, 0.50);
+      --bt-sub1: #FFEFC9; --bt-sub2: #E5B84E;
+    }
+    #boat-text .bt-item[data-tone="green"] {
+      --bt-ac: #56E39A; --bt-fill: #DEF7E6;
+      --bt-g2: rgba(47, 168, 106, 0.80); --bt-g3: rgba(18, 110, 62, 0.50);
+      --bt-sub1: #CFFBE0; --bt-sub2: #4FD08C;
+    }
+    #boat-text .bt-item[data-tone="purple"] {
+      --bt-ac: #C77DFF; --bt-fill: #E8D9FF;
+      --bt-g2: rgba(155, 93, 229, 0.80); --bt-g3: rgba(120, 60, 200, 0.50);
+      --bt-sub1: #E8CEFF; --bt-sub2: #B77BF0;
+    }
+    #boat-text .bt-item[data-tone="red"] {
+      --bt-ac: #FF7B8A; --bt-fill: #FFE3E6;
+      --bt-g2: rgba(226, 75, 90, 0.80); --bt-g3: rgba(150, 30, 48, 0.50);
+      --bt-sub1: #FFD3D8; --bt-sub2: #FF7C8A;
+    }
+    #boat-text .bt-item[data-tone="blue"] {
+      --bt-ac: #62B8FF; --bt-fill: #DFEFFF;
+      --bt-g2: rgba(59, 135, 214, 0.80); --bt-g3: rgba(28, 78, 160, 0.50);
+      --bt-sub1: #D6ECFF; --bt-sub2: #6FB2EC;
+    }
+
     /* 影子差值（挑战模式）：贴在速度表上方（氮气条之上）。落后红、领先金 */
     #ghost-strip {
       position: absolute; right: 26px; bottom: 300px;
