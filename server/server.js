@@ -13,6 +13,7 @@ import { createLeaderboard } from './leaderboard.js';
 import { createStore } from './lb-store.js';
 import { createWallet, sanitizeWalletOp, cleanUid } from './wallet.js';
 import { createAccounts } from './accounts.js';
+import { createAchievements } from './achievements.js';
 import { ticketAllowed, SHOP_MAP } from '../src/data/shop.js';
 import { findCpolarUrl, readUrlFile, normalizeBridgeUrl } from './public-url.js';
 
@@ -29,17 +30,36 @@ const RELAY_TYPES = new Set([
   'itemPick', 'itemUse', 'itemHeld', 'itemHit', 'itemFx', 'lightning',
   // 怪物模式：主机广播 BOSS 状态 / 召唤 / 关卡推进，客户端回传命中
   'bossState', 'bossHit', 'bossSummon', 'bossStage', 'bossEnd', 'bossCast',
+  // 核心机制起手/结束 + 随机落点：漏了这条客机不会跑机制，
+  // 沉默、减速、边缘染色和机制伤害都只在房主端生效（2026-12-08 联机修复）。
+  'bossMech',
+  // 赛艇阶段命中演出：爆点/命中特效/震屏/顿帧/飘字只在本机播，
+  // 房主自己打中又不发 bossHit → 其他端只看到血条掉、看不到打中。
+  // 独立一条纯演出消息，伤害仍走 bossHit/bossState 权威链。
+  'bossHitFx',
   // 海克斯组队选卡：房主选定（或弃牌）后广播给全队，客机只读同步、全队共享同一张卡
   'hexCardPick',
   // 破韧跪地：主机判定满槽、客机跟着跪。漏了这条客机永远看不到 BOSS 破防
   'bossStagger',
   // 双人配合：沉船通报 / 救援 / 协同合击（进度同步 + 预备握手 + 完整演出广播）
   'bossDown', 'bossRescue', 'bossComboState', 'bossComboArm', 'bossComboFire',
+  // 全员团队大招：预备握手 + 房主结算广播（伤害仍走 bossHit）
+  'bossTeamUlt',
+  // 下车角色施法广播：双方互相看到对方的骨骼动作与刀光/命中特效。
+  // 只带演出参数（clip/fx/位置/方向），伤害仍走 bossHit 由房主权威结算。
+  'heroCast',
+  // 术士格挡反击：房主判定格挡成功后回发，施法者据此强化暗影新星。
+  'bossGuard',
+  // V 键飞行动作：纯姿势演出，不进技能栏、不碰伤害权威
+  'heroFly',
+  // 客机→房主下车状态反向同步：房主据此显示客机的角色/位置（原本单向不可见）
+  'bossFootState',
   // 2026-11-22 三件新道具带来的通道：
   //   bossBeacon  救援信标（谁被救 / 谁回血，由各自客户端结算）
   //   bossComboFill 协同伙伴（队友也要把槽位锁满，否则一边满一边空）
   //   bossTeamFx  天使庇佑改为全队生效，真人各自施加
   'bossBeacon', 'bossComboFill', 'bossTeamFx',
+  'bossMinionHit', 'bossMinionDead',
   // 技能演出 / 落雷 / 安全柱 / 熔岩 / 诱饵 / 血包 / 火力核心
   'bossSkill', 'bossThunder', 'bossVortex', 'bossPillar', 'bossLava', 'bossLure',
   'healPack', 'healSpawn', 'fireCoreSpawn', 'fireCore',
@@ -54,8 +74,10 @@ const RELAY_TYPES = new Set([
   // 整局就卡在结算页上等一个不会来的切关。
   'bossPortal', 'bossReady',
   // 潮汐竞技场（1v1）：伤害/血量归受击方算，核心/擂台/回合归房主算，撞击由被撞方本地应用
-  'arenaDmg', 'arenaHp', 'arenaRound', 'arenaSkill', 'arenaEnd',
+  'arenaDmg', 'arenaHp', 'arenaHeal', 'arenaShieldFx', 'arenaRound', 'arenaSkill', 'arenaEnd',
   'arenaCore', 'arenaRing', 'arenaRam',
+  // 大乱斗单路：房主广播兵线快照、客机上报对 NPC 的伤害
+  'arenaWave', 'arenaLaneHit',
   // 组队数据统计：救援（护盾墙挡弹）由施放者端上报，服务器累计后进结算
   'itemStat',
   // 云端天梯：冲刺能量 / 入账 / 开闸 / 结束。
@@ -69,9 +91,9 @@ const RELAY_TYPES = new Set([
   'footBall', 'footGoal',
   // 第 2 层泡泡送包子：抢货 / 掉货 / 送达 / 泡泡生成与爆炸
   'deliverGrab', 'deliverDrop', 'deliverScore', 'bubbleSpawn', 'bubblePop',
-  // 第 3 层道具箱大乱斗：只多一条"本层时间到"（格子/开箱/命中复用上面的
-  // itemPick / itemUse / itemHeld / itemHit / itemFx，服务器零改动）
-  'itemRushEnd',
+  // 第 3 层烫手山芋：道具箱复用 itemPick / itemUse / itemHeld / itemHit / itemFx；
+  // 炸弹的持有者快照 / 传球 / 爆炸三条必须在这里，否则联机只剩房主能看见炸弹
+  'itemRushEnd', 'towerBombState', 'towerBombPass', 'towerBombBoom',
   // 第 4 层雷霆龙骑士（位姿 / 读条 / 输出上报 / 玩家受击 / 结算）
   'towerBossState', 'towerBossCast', 'towerBossHit', 'towerBossHurt', 'towerBossEnd',
   // 第 5 层随机落雷（落点广播 / 命中计数 / 本层结算）。
@@ -81,12 +103,11 @@ const RELAY_TYPES = new Set([
   'towerDefSpawn', 'towerDefState', 'towerDefHit', 'towerDefHurt', 'towerDefEnd',
   // 第 7 层缩圈：圈半径+里程快照 / 掉圈上报 / 本层结算（漏一条客机就看不见圈）
   'towerShrinkState', 'towerShrinkFall', 'towerShrinkEnd',
-  // 第 8 层水晶攻防：血量/箱子/弹药快照、泡泡请求与生成、撞击上报、爆炸推人、破碎、结算
-  'towerCrystalState', 'towerCrystalBox', 'towerCrystalFire', 'towerCrystalBubble',
-  'towerCrystalHit', 'towerCrystalHp', 'towerCrystalPopPush',
-  'towerCrystalDown', 'towerCrystalEnd',
-  // 第 9 层涂地竞速：归属快照、断笔、泡泡请求/爆点、结算
-  'towerPaintState', 'towerPaintBreak', 'towerPaintFire', 'towerPaintPop', 'towerPaintEnd',
+  // 第 8 层天降好物：好物快照 / 拾取 / 挥击 / 炸弹命中 / 掉落 / 结算
+  'towerDropState', 'towerDropPick', 'towerDropSwing', 'towerDropHit',
+  'towerDropFall', 'towerDropEnd',
+  // 第 9 层断桥环跑：跑圈快照 / 检查点 / 掉落 / 结算
+  'towerBridgeState', 'towerBridgeCp', 'towerBridgeFall', 'towerBridgeEnd',
   // 第 10 层加冕仪式：皇冠状态、抢冠、掉冠、加冕、泡泡、击退、掉落、结算
   'towerCrownState', 'towerCrownGrab', 'towerCrownDrop', 'towerCrownScore',
   'towerCrownFire', 'towerCrownBubble', 'towerCrownPop', 'towerCrownKnock',
@@ -112,6 +133,7 @@ const gameDb = await gameStore.init();
 gameStore.attach?.(gameDb.boards || {}, gameDb.players || {}, gameDb.accounts || {}, gameDb.tokens || {});
 const leaderboard = await createLeaderboard({ store: gameStore, db: gameDb });
 const wallet = createWallet({ store: gameStore, db: gameDb });
+const achievements = createAchievements({ store: gameStore, db: gameDb, leaderboard });
 const accounts = createAccounts({ store: gameStore, db: gameDb });
 // 每台服务器一份随机标签：家里 LAN 和线上 Render 的 raceSeq 都从 0 开始，
 // 拼进 op.id 才能防止两边同一局号把积分重复入账。
@@ -180,6 +202,9 @@ const COMPRESSIBLE = new Set([
  */
 function cacheControlFor(urlPath) {
   if (urlPath.endsWith('.html')) return 'no-cache';
+  // GLB 路径不带版本 hash，换模型时旧缓存会让玩家"重启服务也看不到新船"。
+  // 模型体积大但本机/局域网重校验成本低，统一 no-cache：每次都问服务端要不要更新。
+  if (/\.(glb|gltf|bin)$/i.test(urlPath)) return 'no-cache';
   if (urlPath.startsWith('/assets/')) return 'public, max-age=31536000, immutable';
   return 'public, max-age=604800, stale-while-revalidate=2592000';
 }
@@ -203,12 +228,48 @@ function parseRange(header, size) {
   return { start, end };
 }
 
+/** 选一份构建期生成的压缩旁文件（.br/.gz）；有 Range 请求时必须走原文件。 */
+const PRE_STAT_CACHE = new Map(); // 路径 -> { size, mtimeMs }
+function sidecarStat(p) {
+  // 缓存必须按 mtime 失效：`npm run build` 会用同名文件覆盖 .br/.gz，
+  // 只按路径缓存会一直用**旧尺寸**当 Content-Length，
+  // 浏览器收到字节数与响应头不符 → net::ERR_CONTENT_LENGTH_MISMATCH → 首页白屏
+  // （2026-12-04 构建后页面打不开就是这个原因，重启服务才恢复）。
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile() || st.size <= 0) { PRE_STAT_CACHE.set(p, null); return null; }
+    const cached = PRE_STAT_CACHE.get(p);
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached;
+    const out = { size: st.size, mtimeMs: st.mtimeMs };
+    PRE_STAT_CACHE.set(p, out);
+    return out;
+  } catch {
+    PRE_STAT_CACHE.set(p, null);   // 没有预压缩文件
+    return null;
+  }
+}
+
+function pickPrecompressed(filePath, ext, req) {
+  if (!COMPRESSIBLE.has(ext) || req.headers.range) return null;
+  const accept = String(req.headers['accept-encoding'] || '');
+  const candidate = /\bbr\b/.test(accept) ? ['br', `${filePath}.br`]
+    : /\bgzip\b/.test(accept) ? ['gzip', `${filePath}.gz`] : null;
+  if (!candidate) return null;
+  const st = sidecarStat(candidate[1]);
+  return st ? { encoding: candidate[0], path: candidate[1], size: st.size } : null;
+}
+
 function serveStatic(req, res, filePath, urlPath, st) {
   const ext = path.extname(filePath).toLowerCase();
-  const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const identityEtag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
   const cacheControl = cacheControlFor(urlPath);
+  const pre = pickPrecompressed(filePath, ext, req);
+  // 不同编码的 ETag 必须不同，否则浏览器会把 br 和原文当同一份缓存。
+  const etag = pre ? `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}-${pre.encoding}"` : identityEtag;
   if (req.headers['if-none-match'] === etag) {
-    res.writeHead(304, { ETag: etag, 'Cache-Control': cacheControl }).end();
+    const h = { ETag: etag, 'Cache-Control': cacheControl };
+    if (pre) { h['Vary'] = 'Accept-Encoding'; h['Content-Encoding'] = pre.encoding; }
+    res.writeHead(304, h).end();
     return;
   }
   const headers = {
@@ -216,8 +277,8 @@ function serveStatic(req, res, filePath, urlPath, st) {
     'Cache-Control': cacheControl,
     ETag: etag,
     'Last-Modified': st.mtime.toUTCString(),
-    'Accept-Ranges': 'bytes',
   };
+  if (!pre) headers['Accept-Ranges'] = 'bytes';
 
   const range = parseRange(req.headers.range, st.size);
   if (range) {
@@ -237,7 +298,18 @@ function serveStatic(req, res, filePath, urlPath, st) {
     return;
   }
 
-  // 流式压缩，避免把 18MB 整块读进内存；br 用 q4 平衡单核 CPU 和体积。
+  // 构建期已压好：直接发磁盘上的 .br/.gz，请求路径零压缩开销。
+  if (pre) {
+    headers['Content-Encoding'] = pre.encoding;
+    headers['Content-Length'] = pre.size;
+    headers['Vary'] = 'Accept-Encoding';
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') { res.end(); return; }
+    fs.createReadStream(pre.path).on('error', () => res.destroy()).pipe(res);
+    return;
+  }
+
+  // 没有预压缩旁文件时兜底：流式压缩，避免把大文件整块读进内存。
   const accept = String(req.headers['accept-encoding'] || '');
   let encoder = null;
   if (COMPRESSIBLE.has(ext) && st.size > 1024) {
@@ -283,9 +355,10 @@ const httpServer = http.createServer((req, res) => {
       try { body = JSON.parse(await readBody(req, 8192)); } catch { sendJson(res, 400, { ok: false, error: 'bad json' }); return; }
       const p = body || {};
       const out = action === 'session' ? await accounts.session(p.token)
-        : action === 'register' ? await accounts.register(p.user, p.pass, p.nick)
+        : action === 'register' ? await accounts.register(p.user, p.pass, p.nick, p.characterId)
           : action === 'login' ? await accounts.login(p.user, p.pass)
             : action === 'nick' ? await accounts.setNick(p.token, p.nick)
+            : action === 'char' ? await accounts.setCharacter(p.token, p.characterId)
               : await accounts.reset(p.user, p.code, p.pass);
       sendJson(res, out?.ok === false ? 400 : 200, out && typeof out === 'object' ? out : { ok: false, error: 'unauthorized' });
     })().catch((err) => {
@@ -405,12 +478,13 @@ async function handleBridgeRequest(req, res, urlPath) {
     try { body = JSON.parse(await readBody(req, 8192)); } catch { return sendJson(res, 400, { ok: false, error: 'bad json' }); }
     const p = body?.payload || {};
     const action = String(body?.action || '');
-    const out = action === 'register' ? await accounts.register(p.user, p.pass, p.nick)
+    const out = action === 'register' ? await accounts.register(p.user, p.pass, p.nick, p.characterId)
       : action === 'login' ? await accounts.login(p.user, p.pass)
         : action === 'reset' ? await accounts.reset(p.user, p.code, p.pass)
           : action === 'nick' ? await accounts.setNick(p.token, p.nick)
-            : action === 'session' ? await accounts.session(p.token)
-              : { ok: false, error: 'bad action' };
+            : action === 'char' ? await accounts.setCharacter(p.token, p.characterId)
+              : action === 'session' ? await accounts.session(p.token)
+                : { ok: false, error: 'bad action' };
     return sendJson(res, out?.ok === false ? 400 : 200, out);
   }
 
@@ -450,6 +524,11 @@ async function handleBridgeRequest(req, res, urlPath) {
         if (op && wallet.apply(op).ok) applied++;
         continue;
       }
+      if (it?.type === 'achEvent') {
+        // 成就事件由家里重算，op.id 幂等；不信任线上缓存里的已解锁结果
+        if (achievements.applyOp(it.op).ok) applied++;
+        continue;
+      }
       const clean = sanitizeBridgeItem(it);
       if (!clean) continue;
       // add() 内部还会和本地权威缓存比一次，比当前榜差的不会覆盖
@@ -484,9 +563,9 @@ function probeOwnServer(port) {
       let body = '';
       res.on('data', (chunk) => {
         body += chunk;
-        if (body.length > 4096) { finish(body.includes('激流勇进')); req.destroy(); }
+        if (body.length > 4096) { finish(body.includes('狂澜竞渡')); req.destroy(); }
       });
-      res.on('end', () => finish(body.includes('激流勇进')));
+      res.on('end', () => finish(body.includes('狂澜竞渡')));
       res.on('error', () => finish(false));
     });
     req.on('error', () => finish(false));
@@ -498,7 +577,7 @@ function probeOwnServer(port) {
 // 它们要的是各自独立的实例，别被这里拦下。
 if (!process.env.PORT && (await probeOwnServer(HTTP_PORT))) {
   console.log('========================================');
-  console.log('  《激流勇进》服务器已经在运行');
+  console.log('  《狂澜竞渡》服务器已经在运行');
   console.log(`  直接打开:  http://localhost:${HTTP_PORT}`);
   console.log(`  无需重复启动；要重启请先关闭占用 ${HTTP_PORT}/${WS_PORT} 的旧进程`);
   console.log('========================================');
@@ -519,7 +598,7 @@ httpServer.on('error', (err) => {
 httpServer.listen(HTTP_PORT, () => {
   const ips = getLanIps();
   console.log('========================================');
-  console.log('  激流勇进 · 局域网主机已启动');
+  console.log('  狂澜竞渡 · 局域网主机已启动');
   console.log('========================================');
   console.log(`  本机游玩:  http://localhost:${HTTP_PORT}`);
   for (const ip of ips) {
@@ -600,7 +679,7 @@ const room = {
   // 单局积分制：队伍分（blue/red），每局结束累加
   teamScores: { blue: 0, red: 0 },
   roundWins: { blue: 0, red: 0 },
-  // 组队数据：id -> { hit, taken, rescue }（命中 / 被击 / 救援）
+  // 道具数据：id -> { hit, defend, taken, rescue }（命中 / 防御成功 / 被击 / 救援）
   itemStats: new Map(),
   settings: {
     laps: 3, rounds: 1, aiCount: 0, difficulty: 'normal',
@@ -747,7 +826,15 @@ function ensureTeams() {
 
 function statsFor(id) {
   let s = room.itemStats.get(id);
-  if (!s) { s = { hit: 0, taken: 0, rescue: 0 }; room.itemStats.set(id, s); }
+  if (!s) {
+    s = { hit: 0, defend: 0, taken: 0, rescue: 0 };
+    room.itemStats.set(id, s);
+  }
+  // 老房间/中途加入时可能只有部分字段，统一补齐再累加，避免 NaN 或 undefined。
+  if (s.defend == null) s.defend = 0;
+  if (s.hit == null) s.hit = 0;
+  if (s.taken == null) s.taken = 0;
+  if (s.rescue == null) s.rescue = 0;
   return s;
 }
 
@@ -807,6 +894,7 @@ function rosterPayload() {
     players: [...room.players.values()].map((p) => ({
       id: p.id, name: p.name, boatId: p.boatId, ai: p.ai || false,
       avatar: p.avatar || null,
+      characterId: p.characterId || 'girl01',
       ready: p.ready === true,
       offline: !p.ai && !isOnline(p),
       team: room.teams.get(p.id) || null,
@@ -835,6 +923,17 @@ function newOpId(kind, uid) {
 function sendWallet(p) {
   if (!p || !p.uid || !p.ws) return;
   sendTo(p, { t: 'wallet', ...wallet.snapshot(p.uid, p.name) });
+}
+
+/** 成就解锁：本人收到解锁弹窗 + 最新快照；同时刷新钱包积分。 */
+function sendAchievementUnlocks(p, res) {
+  if (!p?.uid || !res?.newly?.length) return;
+  sendTo(p, {
+    t: 'achUnlock',
+    items: res.newly,
+    snapshot: achievements.snapshot(p.uid, p.name),
+  });
+  sendWallet(p);
 }
 
 /**
@@ -878,6 +977,9 @@ function walletStyle(uid, name = '') {
     paintColor: paint?.color || '',
     // 喷射皮肤只在本机渲染（尾焰层开销大，不跟着远端船开），名单里只带 key
     nitroFx: snap.equip?.nitroFx || '',
+    // 船头挂件 / 登场姿势：只带 key，客户端按 SHOP_MAP 还原造型与动作
+    ornament: snap.equip?.ornament || '',
+    pose: snap.equip?.pose || '',
     badges,
   };
 }
@@ -935,12 +1037,13 @@ function handleConnection(ws, req = null) {
     const name = String(msg.name || '玩家').slice(0, 10);
     const key = String(msg.session || '').slice(0, 64);
     let uid = cleanUid(msg.uid);
+    let characterId = 'girl01';
     // 登录账号的 token 优先于本机 uid：同一账号在多台设备上共用同一个钱包
     const token = String(msg.token || '').slice(0, 160);
     if (token) {
       try {
         const acc = await accounts.session(token);
-        if (acc) uid = acc.uid;
+        if (acc) { uid = acc.uid; characterId = acc.characterId || 'girl01'; }
       } catch { /* 网络抖动时先按本机 uid 进房，UI 会提示登录失效 */ }
     }
     const avatar = safeAvatar(msg.avatar);
@@ -960,6 +1063,7 @@ function handleConnection(ws, req = null) {
         prev.session = key;
         // 老客户端没有 uid；升级后第一次重连补上，已绑定的 uid 不允许被改
         if (uid && !prev.uid) prev.uid = uid;
+        if (characterId) prev.characterId = characterId;
         if (avatar) prev.avatar = avatar;
         // 换连接就当作重新开麦：旧浏览器页签可能还挂着麦克风，不能让它的 voiceOn 复活。
         if (prev.voiceOn) broadcastVoice({ t: 'voiceState', id: prev.id, on: false }, prev.id);
@@ -994,7 +1098,7 @@ function handleConnection(ws, req = null) {
       return;
     }
     me = {
-      id, ws, session: key, uid, name,
+      id, ws, session: key, uid, name, characterId, token,
       boatId: null, ready: false, ai: false, avatar: avatar || null,
       inGame: false, lastRaceAt: 0,
       state: null, prog: -1, lap: 0, bestLap: null,
@@ -1099,6 +1203,17 @@ function handleConnection(ws, req = null) {
       return;
     }
 
+    // ---- 大厅选角：个人选择，服务端校验白名单并回写账号，开赛时随 roster 下发 ----
+    if (msg.t === 'char') {
+      const id = ['girl01', 'boy01', 'yaoshi01', 'shushi01', 'tank01'].includes(msg.characterId) ? msg.characterId : 'girl01';
+      if (id !== me.characterId) {
+        me.characterId = id;
+        if (me.token) accounts.setCharacter(me.token, id).catch((err) => console.warn('[角色] 持久化失败:', err?.message || err));
+        broadcast(rosterPayload());
+      }
+      return;
+    }
+
     // ---- 排行榜：查询 / 房主上报 ----
     // 竞速成绩由服务器在结算时自己记账（最可信）；只有怪物 / 海克斯没有统一结算，
     // 才由房主在这一局结束时一次性上报。
@@ -1157,6 +1272,20 @@ function handleConnection(ws, req = null) {
           if (res.ok) sendWallet(p);
         }
       }
+      // 成就：经典看胜利 / 人数，海克斯看通过层数；全员同记。
+      for (const who of (room.raceRoster || [])) {
+        if (!who?.uid) continue;
+        const p = [...room.players.values()].find((x) => !x.ai && x.name === who.name);
+        if (!p?.uid) continue;
+        const res = achievements.applyEvent(p.uid, p.name, 'boss', {
+          variant,
+          victory: msg.victory === true,
+          cleared: clearedForScore,
+          totalTime: msg.totalTime,
+          humans: room.raceHumans,
+        }, { opId: newOpId(`ach-boss:${variant}`, p.uid) });
+        sendAchievementUnlocks(p, res);
+      }
       return;
     }
 
@@ -1170,6 +1299,17 @@ function handleConnection(ws, req = null) {
         sendWallet(me);
         try { broadcast(rosterPayload()); } catch { /* 忽略 */ }
       });
+      return;
+    }
+    if (msg.t === 'achGet') {
+      // 成就页打开 / 细分刷新：线上先从家里拉一次权威快照，LAN 直接读内存。
+      const reply = () => {
+        sendTo(me, { t: 'ach', ...achievements.snapshot(me.uid, me.name) });
+        // 补算历史成就可能直接加了积分，顺手把右上角余额刷新。
+        sendWallet(me);
+      };
+      if (gameStore.kind === 'remote') wallet.refresh().catch(() => {}).finally(reply);
+      else reply();
       return;
     }
     if (msg.t === 'shopBuy' || msg.t === 'shopEquip' || msg.t === 'shopUnequip') {
@@ -1251,6 +1391,10 @@ function handleConnection(ws, req = null) {
           d, mode: 'tower', n: p.name,
         }, { localOnly: gameStore.kind === 'remote' });
         if (res.ok) sendWallet(p);
+        const achRes = achievements.applyEvent(p.uid, p.name, 'tower', { layer: s.layer }, {
+          opId: newOpId('ach-tower', p.uid),
+        });
+        sendAchievementUnlocks(p, achRes);
       });
       return;
     }
@@ -1697,13 +1841,30 @@ function handleConnection(ws, req = null) {
 
     // ---- 道具模式：中继道具/闪电消息给其他玩家 ----
     if (RELAY_TYPES.has(msg.t) && room.phase === 'racing') {
-      // 组队数据：命中 / 被击 / 救援（只统计玩家之间；AI 打的、自己打自己不算）
+      if (room.mode === 'skytower') {
+        if (['towerLayer', 'towerOpen', 'towerPull', 'towerEnd', 'towerScore',
+          'towerFallStart', 'towerFallEnd'].includes(msg.t) && me.id !== room.hostId) return;
+        if (['towerLand', 'towerFallReq'].includes(msg.t)
+          && me.id !== room.hostId && msg.id !== me.id) return;
+      }
+      // 道具分项：命中 / 防御成功 / 被击 / 救援。
+      // 只统计房间内对象之间的事件，自己打自己不算；服务器是唯一计数权威，
+      // 客机收到广播后只播演出，不再本地加分（Items.js 也是这个口径）。
       if (msg.t === 'itemHit') {
         const by = msg.by || me.id;
         const victim = room.players.get(msg.id);
         if (victim && room.players.has(by) && victim.id !== by) {
           statsFor(by).hit += 1;
           statsFor(victim.id).taken += 1;
+        }
+      } else if (msg.t === 'itemFx' && msg.fx === 'blocked') {
+        // 护盾/天使/屏障挡下攻击：记在被保护者头上。
+        // by 可能来自旧客户端而缺失，这种也认防守方的本地判定，避免漏计。
+        const target = msg.id;
+        const by = msg.by;
+        if (target && room.players.has(target)
+          && (!by || (room.players.has(by) && by !== target))) {
+          statsFor(target).defend += 1;
         }
       } else if (msg.t === 'itemFx' && msg.fx === 'angel' && msg.by) {
         const by = msg.by;
@@ -1780,6 +1941,8 @@ function startRound() {
   room.roundEndTimer = null;
   room.phase = 'racing';
   room.round += 1;
+  // 道具分项按“每一局”统计：多局制下一局必须清零，否则第 2 局直接继承第 1 局的命中/防御。
+  room.itemStats.clear();
   room.raceSeq += 1; // 单局序号：客户端用它识别"这一局是不是新的一局"
   // 开赛墙钟：随 start 广播下发，客户端据此把「过场 + 倒计时」锚在同一条时间轴上。
   // 双开自测时后台标签页的 rAF 会被浏览器暂停，没有这条锚点，那一端会滞留在倒计时。
@@ -1845,7 +2008,7 @@ function startRound() {
     .slice(0, 6)
     .map((p) => ({
       name: p.name, avatar: typeof p.avatar === 'string' ? p.avatar : '',
-      boatId: p.boatId || '', uid: p.uid || '',
+      boatId: p.boatId || '', uid: p.uid || '', characterId: p.characterId || 'girl01',
     }));
   room.lbDone.clear();
   room.ticketDone.clear();
@@ -1869,6 +2032,9 @@ function startRound() {
   const order = [...room.players.values()].map((p) => ({
     id: p.id, name: p.name, boatId: hexBoatByPlayer.get(p.id) || p.boatId, ai: p.ai, avatar: p.avatar || null,
     team: room.teams.get(p.id) || null,
+    // 驾驶人角色随开局同步：Game 按这个 id 建 CharacterRig（男角色挂弓/女角色挂剑）。
+    // 老客户端没有该字段会回落 girl01，不影响兼容。
+    characterId: p.characterId || 'girl01',
     // 涂装 / 光效 / 徽章随开局同步，所有人可见
     style: p.ai || !p.uid ? null : walletStyle(p.uid, p.name),
   }));
@@ -2013,7 +2179,7 @@ function endRound() {
     const pts = racers.length - i; // 第1名 N 分，依次递减
     p.roundPoints = pts;
     room.scores.set(p.id, (room.scores.get(p.id) || 0) + pts);
-    const st = room.itemStats.get(p.id) || { hit: 0, taken: 0, rescue: 0 };
+    const st = room.itemStats.get(p.id) || { hit: 0, defend: 0, taken: 0, rescue: 0 };
     return {
       id: p.id, name: p.name, boatId: p.boatId, ai: p.ai, avatar: p.avatar || null,
       team: room.teams.get(p.id) || null,
@@ -2023,7 +2189,7 @@ function endRound() {
       points: pts,
       dnf: !(p.finished && p.finishTime != null),
       totalScore: room.scores.get(p.id),
-      stats: { hit: st.hit, taken: st.taken, rescue: st.rescue },
+      stats: { hit: st.hit || 0, defend: st.defend || 0, taken: st.taken || 0, rescue: st.rescue || 0 },
       style: p.ai || !p.uid ? null : walletStyle(p.uid, p.name),
     };
   });
@@ -2056,8 +2222,8 @@ function endRound() {
   let roundWinner = null;
   let teamRoundScores = { blue: 0, red: 0 };
   const teamStats = {
-    blue: { hit: 0, taken: 0, rescue: 0 },
-    red: { hit: 0, taken: 0, rescue: 0 },
+    blue: { hit: 0, defend: 0, taken: 0, rescue: 0 },
+    red: { hit: 0, defend: 0, taken: 0, rescue: 0 },
   };
   if (room.format === 'team' && room.mode !== 'boss') {
     const blue = results.filter((r) => r.team === 'blue');
@@ -2078,9 +2244,10 @@ function endRound() {
     room.roundWins[roundWinner] += 1;
     for (const r of results) {
       if (!r.team || !teamStats[r.team]) continue;
-      teamStats[r.team].hit += r.stats.hit;
-      teamStats[r.team].taken += r.stats.taken;
-      teamStats[r.team].rescue += r.stats.rescue;
+      teamStats[r.team].hit += r.stats.hit || 0;
+      teamStats[r.team].defend += r.stats.defend || 0;
+      teamStats[r.team].taken += r.stats.taken || 0;
+      teamStats[r.team].rescue += r.stats.rescue || 0;
     }
   }
 
@@ -2101,6 +2268,8 @@ function endRound() {
     }
   }
   const teamInfo = {
+    mode: room.mode,
+    itemMode: room.mode === 'item',
     format: room.format,
     teamNames: room.teamNames,
     matchFormat: room.settings.matchFormat,
@@ -2113,6 +2282,25 @@ function endRound() {
   };
   clearTimeout(room.raceWatchdog);
   room.raceWatchdog = null;
+  // 成就：只认服务器结算结果；AI 和 DNF 不进任何累计。
+  const achHumans = results.filter((r) => !r.ai);
+  const achAllFinished = achHumans.length > 0 && achHumans.every((r) => !r.dnf);
+  for (const r of achHumans) {
+    const p = room.players.get(r.id);
+    if (!p?.uid) continue;
+    const achRes = achievements.applyEvent(p.uid, p.name, 'race', {
+      mode: room.mode,
+      mapId: room.mapId,
+      rank: r.rank,
+      finished: !r.dnf,
+      bestLap: r.bestLap,
+      stats: r.stats,
+      teamWin: isFinal && !!(winnerTeam && r.team === winnerTeam),
+      humans: achHumans.length,
+      allFinished: achAllFinished,
+    }, { opId: newOpId('ach-race', p.uid) });
+    sendAchievementUnlocks(p, achRes);
+  }
   if (isFinal) {
     const standings = [...room.scores.entries()]
       .map(([id, score]) => {

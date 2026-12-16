@@ -10,7 +10,8 @@ import {
 import { BossArena } from './BossArena.js';
 import { BossThemes } from './BossThemes.js';
 import { BossMode } from './BossMode.js';
-import { ArenaMode } from './ArenaMode.js';
+import { ArenaPvpMode } from './ArenaPvpMode.js';
+import { ArenaPvpArena } from './ArenaPvpArena.js';
 import { SkyTowerMode, SKY_TOWER_NET_TYPES } from './SkyTowerMode.js';
 import { SkyTowerArena } from './SkyTowerArena.js';
 import { CameraRig } from './CameraRig.js';
@@ -22,8 +23,13 @@ import { Boat, NITRO_TOP_KMH } from './Boat.js';
 import { ItemManager, ITEM_DEFS } from './Items.js';
 import { LapTelemetry, IMPACT_ICONS, impactKeyFromFx } from './LapTelemetry.js';
 import { GhostBoat } from './GhostBoat.js';
+import { CharacterRig, preloadPodiumModels } from './CharacterRig.js';
+import { BOAT_DRIVER_SEATS, DEFAULT_CHARACTER_ID, getCharacter } from '../data/characters.js';
 import { readGhost, decodeGhost, writeGhost, encodeGhost, ghostKey } from './GhostStore.js';
 import { Effects } from './Effects.js';
+import { WebVfx } from './WebVfx.js';
+import { PodiumStage } from './PodiumStage.js';
+import { SkyTowerPodium, towerPodiumAnchor } from './SkyTowerPodium.js';
 import { NITRO_JETS, NITRO_SKINS, BOSS_BOOST_JET } from './nitroFx.js';
 import { NitroSparkles } from './NitroSparkles.js';
 import { NitroJetStream } from './NitroJetStream.js';
@@ -119,6 +125,9 @@ export function boatCollisionRoll(def, otherDef, impactSpeed, lateral) {
   return (lateral >= 0 ? 1 : -1) * angle;
 }
 
+// GLB 纹理由同款模型共享，保留作者指定的采样下限，换档时只更新变化的纹理。
+const originalAnisotropy = new WeakMap();
+
 // 游戏核心：一局比赛的完整生命周期
 export class Game {
   /**
@@ -129,6 +138,7 @@ export class Game {
    * @param {object} opts.startMsg 服务器 start 消息 {mapId, laps, round, rounds, order}
    * @param {Function} opts.onHud 每帧 HUD 数据回调
    * @param {Function} opts.onFinish 本地玩家完赛回调
+   * @param {Function} opts.onDnfCutscene 未完赛过场每帧回调 (t, duration, info)
    * @param {Function} opts.onGateAny 任意玩家过门回调（用于飘字等）
    */
   constructor(container, opts) {
@@ -137,11 +147,21 @@ export class Game {
     this.myId = opts.myId;
     // 自己装备的船体涂装（#rrrr 十六进制）；联机远端玩家改用 entry.style.paintColor
     this.myPaint = opts.myPaint || '';
+    // 自己装备的船头挂件（商品 key）；联机远端玩家改用 entry.style.ornament
+    this.myOrnament = opts.myOrnament || '';
     // 商城喷射皮肤：只覆盖本地玩家的尾焰视觉参数，不碰物理 / 成绩
     this.myNitroFx = opts.myNitroFx || '';
     // 名次栏要把房主那一行标红，客机也需要知道远端房主是谁
     this.hostId = opts.hostId || opts.myId;
     this.opts = opts;
+    // input 是整页共享的单例：上一局在「艇毁下车」状态退出时 skillMode 会留在 true，
+    // 下一局怪物/海克斯还在船内阶段，Q/E/1 就被当成角色技能键吞掉（表现为道具放不出来）。
+    // 每局开赛前统一回到「船内」输入口径，模式自己的绑定在这之后重新设置。
+    if (opts.input) {
+      opts.input.skillMode = false;
+      opts.input.itemMode = false;
+      opts.input.bossItemMode = false;
+    }
     // 挑战模式（2026-11-18）：单人专属玩法，赛道 / 物理 / 计圈 / 大浪全部沿用竞速口径，
     // 所以这里把 mode **归一化成 'race'** —— 下游几十处 `mode === 'race'` 的判定
     // （大浪、开场镜头、浪跳、布景分组）不用逐个加分支，少改动就少漏洞。
@@ -200,6 +220,9 @@ export class Game {
     this.psPressedAt = null;    // 真正触发判定的那一刻倒计时剩多少（调试/探针用）
     this.startSlowMo = 0;       // 冲线慢动作剩余真实时长（秒），见 #checkFinishLine
     this.startSlowMoScale = 0.32; // 慢动作倍率：0.32× ≈ 把 0.85s 拉成 2.7s 的观感
+    // BOSS 终结一击的分段慢镜（2026-12-11）：优先级高于单段 startSlowMo。
+    // 每段 {scale, left} 按真实帧时间递减；见 playSlowMoSteps / #frame。
+    this.slowMoSteps = null;
     this.raceTime = 0;
     this.lapStart = 0;
     this.lapTimes = [];
@@ -208,8 +231,16 @@ export class Game {
     this.finishTime = null;
     this.finishWindowActive = false;
     this.finishWindowRemaining = 0;
+    // 未完赛过场（竞速 / 道具）：10 秒观察期结束后，本地未冲线者播 4.5 秒乏力动画。
+    // 纯演出状态：不改 phase / finished / 名次 / 服务端状态；结束回调由 main 接进领奖台。
+    this.dnfCutscene = false;
+    this.dnfT = 0;
+    this.dnfDuration = 4.5;
+    this._dnfEnd = null;
     this.podiumGroup = null;
     this.podiumEntries = [];
+    this.podiumRigs = [];
+    this.podiumStage = null;
     // BOSS 锁头镜头 → 追尾镜头的交接标记：传送门阶段锁消失时慢速过渡，避免镜头猛甩
     this._bossLockOn = false;
     this.lastGateSent = -1;
@@ -237,7 +268,7 @@ export class Game {
     this.ghostKeyId = '';         // mapId:boatId，存新纪录时复用
     this.ghostSavedFlash = 0;     // 刚生成新幽灵的提示计时
     // 中央提示条（2026-11-18 重做）：撞墙归因 / 完美起步等系统提示 / 每圈评价
-    // 共用**同一个槽**，渲染位置 = 屏幕水平正中、距顶 25vh（见 index.html #hud-assist）。
+    // 共用**同一个槽**，渲染位置 = 屏幕中央偏下（见 index.html #hud-assist）。
     // 抢占规则：priority 3 = 归因，2 = 系统提示，1 = 圈评。
     // 低优先级的提示不丢，进 pending 等当前这条播完再上 —— 玩家不会在同一秒
     // 被告知四件互相打架的事，也不会因为撞了一下墙就把这圈的评价整段吞掉。
@@ -267,6 +298,8 @@ export class Game {
 
     // Effekseer 粒子特效（护盾/氮气/漩涡/爆炸）
     this.fx = new Effects();
+    // 00GameDevs 外部特效宿主：模块按需加载，跟 Effekseer 共用同一场景/相机。
+    this.webVfx = new WebVfx(this.scene);
     this.fx.init(this.renderer);
 
     this.scene = new THREE.Scene();
@@ -284,18 +317,25 @@ export class Game {
     this.cameraRig.fovBase = Number(settings.get('fov')) || 62;
     // 电影级后处理（泛光/青橙调色/暗角/颗粒/SMAA 或 FXAA），画质可切换
     this.quality = getStoredQuality();
+    // Iris Xe: keep high-detail water and reflections, save fill rate on
+    // full-screen post effects. Never overwrite stored graphics preferences.
+    const gl = this.renderer.getContext();
+    const gpuInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    this.irisRace = !this.isBoss && !this.isSkyTower && !!gpuInfo &&
+      /Iris.*Xe/i.test(gl.getParameter(gpuInfo.UNMASKED_RENDERER_WEBGL));
     // 怪物模式的主题场景发光面片密集，泛光压一档；其它模式用原来的强度。
     // 熔岩主题反过来：水面亮纹本来就是靠"超过 1 的自发光被 bloom 抓到"成立的，
     // 沿用 0.92 的阈值会把裂隙全滤掉，只剩一片暗红地壳。所以按地图单独放大/降阈，
     // 其余地图拿不到 lava 字段，这两个数仍是 1 / 0.92，渲染完全不变。
+    const budget = this.#racePixelBudget();
     this.post = new PostFx(this.renderer, this.scene, this.camera, {
-      quality: this.quality,
+      quality: budget ? 'low' : this.quality,
+      racePixelBudget: budget,
+      pixelScale: settings.get('renderScale'),
       bloomScale: this.isBoss ? 0.55 : (this.mapDef.lava?.bloomScale ?? 1),
       bloomThreshold: this.isBoss ? 1.0 : (this.mapDef.lava?.bloomThreshold ?? 0.92),
       fx: this.fx,
     });
-    // 渲染分辨率倍数：在画质档位之外单独降内部分辨率
-    this.post.setPixelScale(settings.get('renderScale'));
     this.#bindSettings();
 
     // 显卡上下文丢失（驱动重置 / TDR）：高画质下的大帧很容易触发。
@@ -364,9 +404,11 @@ export class Game {
     });
     this.track = this.isSkyTower
       ? new SkyTowerArena(this.scene)
-      : this.isBoss
-        ? new BossArena(this.scene, BOSS_ARENA)
-        : new Track(this.scene, this.mapDef, { mode: this.mode, water: this.water });
+      : this.isArena
+        ? new ArenaPvpArena(this.scene, this.fx)
+        : this.isBoss
+          ? new BossArena(this.scene, BOSS_ARENA)
+          : new Track(this.scene, this.mapDef, { mode: this.mode, water: this.water });
     if (this.isSkyTower) {
       // Environment 的渐变天空/地形在云端会穿帮，整组隐藏（灯也在组里，等于一起关掉）：
       // 天梯的天空/灯光全部由 SkyTowerScenery 自己按天气重建。
@@ -394,7 +436,7 @@ export class Game {
     // 湖泊环线专属赛事视觉层：只有这张图会创建，其它地图连对象都不存在。
     // 先建成隐藏，由 #applyStadium() 按「lake + 晴朗白天 + ?lakeStadium=0」统一决定可见性。
     // 只加看台/广告板这类岸边道具，不碰水面渲染。
-    this.lakeStadium = this.mapDef.id === 'lake' && !this.isBoss
+    this.lakeStadium = this.mapDef.id === 'lake' && !this.mapDef.voyage && !this.isBoss
       ? createLakeStadium(this.scene, this.mapDef)
       : null;
     this.lakeStadium?.setEnabled(false);
@@ -420,7 +462,7 @@ export class Game {
     this.track.setBuoyPalette?.(this.weather?.id);
     // 镜头防穿地：把赛道面采样器交给相机。只有烘焙赛道才启用 ——
     // 普通水面图的 surfaceYAt 恒为 0，夹了等于把镜头锁在水面以上，白丢浪感。
-    if (this.track.openTrack) {
+    if (this.track.openTrack || this.track.voyage) {
       this.cameraRig.groundSampler = (x, z) => this.track.surfaceYAt(x, z);
     }
     this.colliders = this.env.colliders;
@@ -464,6 +506,7 @@ export class Game {
 
     // 艇
     this.boats = new Map(); // id -> Boat
+    this.characterRigs = new Map(); // id -> CharacterRig（驾驶人，坐姿/下车共用）
     this.localBoat = null;
     this.aiBoats = [];
     this.#createBoats();
@@ -520,7 +563,7 @@ export class Game {
         // 道具模式：Q/W/E 使用对应槽位道具（槽位空则忽略）
         this.opts.input.itemMode = true;
         this.opts.input.onItem = (slot) => {
-          if (this.phase !== 'racing' || this.finished || !this.items) return;
+          if (this.phase !== 'racing' || this.finished || this.dnfCutscene || !this.items) return;
           // 氮气键早就有"眩晕中不能用"的口径，道具键以前没有：被炸沉/打转时
           // 还能照常放护盾和导弹，既不合理也让受击状态失去意义。
           const b = this.localBoat;
@@ -542,16 +585,18 @@ export class Game {
     this.bossMode = null;
     this.offBoss = [];
     if (this.mode === 'boss') {
-      this.bossMode = new BossMode({
-        scene: this.scene,
-        fx: this.fx,
-        net: this.net,
+    this.bossMode = new BossMode({
+      scene: this.scene,
+      fx: this.fx,
+      webVfx: this.webVfx,
+      net: this.net,
         myId: this.myId,
         isHost: this.isHost || this.solo,
         solo: this.solo,
         order: this.order,
         boats: this.boats,
         localBoat: this.localBoat,
+        characterRigs: this.characterRigs,
         input: this.opts.input,
         arena: this.track,
         // 漩涡阵需要把漩涡中心写进水面着色器
@@ -563,11 +608,20 @@ export class Game {
         onToast: this.opts.onToast,
         onWeather: (id, stage) => this.#applyWeather(id, stage),
         onCutscene: (info) => this.opts.onBossCutscene?.(info),
+        onTeamUltCutscene: (info) => this.opts.onTeamUltCutscene?.(info),
+        onHeroUltCutscene: (info) => this.opts.onHeroUltCutscene?.(info),
         onCutsceneEnd: () => {
           // 过场结束：让追尾相机从当前机位平滑接管，避免镜头硬切
           this.cameraRig.adopt(this.camera);
           this.opts.onBossCutsceneEnd?.();
         },
+        // 过场慢镜：BossMode 只发请求，真正压世界 dt 仍在 Game.#frame 里
+        onSlowMo: (scale, duration) => this.playSlowMo(scale, duration),
+        onSlowMoSteps: (steps) => this.playSlowMoSteps(steps),
+        // 命中冲击：只做画面径向模糊+漩涡，伤害/状态/联机消息一律不动。
+        // 海克斯（variant='hex'）与经典怪物模式共用 BossMode，这里一处覆盖两种。
+        // 第三参数是脉冲时长：BOSS 终结一击要 1.0s，普通命中用默认 0.55s。
+        onImpactBlur: (strength, worldPos, duration) => this.post?.pulseImpact?.(strength, worldPos, duration),
         onStageResult: (data) => this.opts.onBossStageResult?.(data),
         // 海克斯三选一浮层（本局核心 / 通关卡牌）
         onHexCards: (info) => this.opts.onHexCards?.(info),
@@ -582,11 +636,27 @@ export class Game {
       });
       const bossNetTypes = [
         'bossState', 'bossHit', 'bossSummon', 'bossStage', 'bossEnd', 'bossCast',
+        // 核心机制起手/结束：服务端 RELAY_TYPES 已放行，客户端也必须注册，
+        // 否则 BossMode.handleNet 里的 bossMech 分支永远收不到，客机不跑机制。
+        'bossMech',
+        // 赛艇阶段瞬时命中演出（爆点/命中特效/飘字/震屏/顿帧）：与 bossHit 权威伤害分离，
+        // 房主打中也会广播，其他端照样看得到打中反馈。
+        'bossHitFx',
         // 海克斯组队选卡：房主选定/弃牌后广播，客机据此全队同步卡牌效果
         'hexCardPick',
         'bossDown', 'bossRescue', 'bossStagger',
         // 协同合击：进度同步 / 预备握手 / 完整演出广播（旧 bossCombo 已废弃）
         'bossComboState', 'bossComboArm', 'bossComboFire',
+        // 全员团队大招：car 预备握手 + 房主结算广播（伤害仍走 bossHit 权威链路）
+        'bossTeamUlt',
+        // 下车角色施法：双方互看骨骼动作与技能特效（伤害仍走 bossHit 权威链路）
+        'heroCast', 'bossGuard',
+        'bossComboFill', 'bossBeacon', 'bossTeamFx', 'healSpawn',
+        'bossMinionHit', 'bossMinionDead',
+        // V 键飞行动作：纯姿势演出同步（不进技能栏、不影响判定）
+        'heroFly',
+        // 客机→房主的下车状态/位置/基础动作反向同步（房主原本只下发不接收，看不到客机角色）
+        'bossFootState',
         // 技能演出 / 落雷 / 安全柱 / 熔岩 / 诱饵 / 血包 / 火力核心：
         // 漏掉任意一条，客机就只剩红圈没有演出，或干脆看不到拾取物
         'bossSkill', 'bossThunder', 'bossVortex', 'bossPillar', 'bossLava', 'bossLure',
@@ -609,7 +679,7 @@ export class Game {
     // 调用（canControl / driveBoat / driveAi / updateCamera / hudData / respawnLocal …）
     // 都不需要再加分支，直接指到这里。
     if (this.isArena) {
-      this.bossMode = new ArenaMode({
+      this.bossMode = new ArenaPvpMode({
         scene: this.scene,
         fx: this.fx,
         net: this.net,
@@ -619,26 +689,36 @@ export class Game {
         order: this.order,
         boats: this.boats,
         localBoat: this.localBoat,
+        characterRigs: this.characterRigs,
         input: this.opts.input,
         arena: this.track,
         camera: this.camera,
+        // V 键切斜俯视角时借 rig 实时算追尾机位，切回时不会从旧机位甩回来
+        cameraRig: this.cameraRig,
+        // 鼠标选目标 / 右键拖动转镜头需要画布坐标与屏幕投影
+        canvas: this.renderer?.domElement || null,
+        format: this.format,
+        teamNames: this.teamNames,
         onToast: this.opts.onToast,
+        // 大招横幅只在本机显示（远端玩家的过场不播）
+        onHeroUltCutscene: (info) => this.opts.onHeroUltCutscene?.(info),
         onMatchEnd: (d) => this.opts.onArenaEnd?.(d),
-        // 复活瞬间把追尾相机硬切回船后：死亡期间相机在"抬高的俯视机位"，
-        // 不硬切的话它会从半空用两三秒慢慢飞回来，中途还会穿一下水面
-        onRespawn: () => { if (this.localBoat) this.cameraRig.snapTo(this.localBoat); },
-        // 开场动画播完同样硬切一次：动画结尾机位 ≈ 追尾机位，snapTo 同步内部
-        // heading/高度低通状态，第一帧起就是标准船尾视角，不会甩镜头
-        onCinemaEnd: () => { if (this.localBoat) this.cameraRig.snapTo(this.localBoat); },
+        // 复活瞬间把追尾相机硬切回角色背后：死亡期间相机在抬高的俯视机位，
+        // 不硬切的话它会从半空慢慢飞回来。
+        onRespawn: () => {
+          const me = this.bossMode?.players?.get(this.myId);
+          if (me?.boat) this.cameraRig.snapTo(me.boat);
+        },
+        onCinemaEnd: () => {
+          const me = this.bossMode?.players?.get(this.myId);
+          if (me?.boat) this.cameraRig.snapTo(me.boat);
+        },
       });
+      // 步战 PK 的网络消息：伤害（受击方权威）、血量/死亡/复活、技能演出、整局结束。
+      // 全部沿用服务端已放行的 arena* 通道，不新增协议。
       this.offBoss = [
-        // 伤害/血量/回合/核心/撞出/盾击/技能 —— 少注册任何一种，客机就会
-        // 「血条不动 / 核心不动 / 撞人没反馈 / 看不到对手放技能」，
-        // 而且症状都不报错，只能靠联机实测发现。
-        'arenaDmg', 'arenaHp', 'arenaRound', 'arenaEnd', 'arenaSkill',
-        'arenaCore', 'arenaRing', 'arenaRam',
-        // 道具：10 件道具沿用道具赛那套消息，ItemManager 自己会认
-        'itemPick', 'itemUse', 'itemHit', 'itemFx',
+        'arenaDmg', 'arenaHp', 'arenaHeal', 'arenaShieldFx', 'arenaSkill', 'arenaEnd',
+        'arenaWave', 'arenaLaneHit', // 大乱斗单路：兵线快照 / 对 NPC 伤害
       ].map((type) =>
         this.net.on(type, (e) => this.bossMode.handleNet(e.detail)),
       );
@@ -666,10 +746,17 @@ export class Game {
         localBoat: this.localBoat,
         input: this.opts.input,
         camera: this.camera,
+        // 第 8 层第一人称：枪口准星需要画布坐标做射线拾取
+        canvas: this.renderer?.domElement || null,
         arena: this.track,
         weather: this.weather,
+        // 第 8/9 层是人物小游戏：复用 Game 已经按玩家建好的角色 rig
+        characterRigs: this.characterRigs,
+        // 练习模式直达指定层（联机 start 消息里没有这个字段）
+        startLayer: opts.startMsg.startLayer,
         onToast: this.opts.onToast,
         onEnd: (d) => this.opts.onSkyTowerEnd?.(d),
+        onTowerPodium: (entries, award) => this.showPodium(entries, { ...award, tower: true }),
         onCinemaEnd: () => { if (this.localBoat) this.cameraRig.snapTo(this.localBoat); },
         // 每层天气：天空/灯光由 SkyTowerScenery 自己换，这边负责"整条天气链"
         // —— 雨雪粒子、星空顶、水色、浪高全部走现有 Environment/Water，不再另写一套
@@ -714,6 +801,8 @@ export class Game {
     this.order.forEach((entry, i) => {
       spawns.set(entry.id, this.track.spawnTransform(i, this.order.length));
     });
+    // 云端天梯组队：敌方赛艇头顶名牌染红，我方（含自己）保持白色，一眼分清队友/对手
+    const myTeam = this.entryById.get(this.myId)?.team || '';
 
     for (const entry of this.order) {
       const baseDef = getBoat(entry.boatId);
@@ -723,6 +812,9 @@ export class Game {
       // 船体涂装：联机走开局下发的 style；单人 / 自己走本地装备（只加颜色字段，不改 BOATS 原数据）
       const paintColor = entry.style?.paintColor || (isLocal ? this.myPaint : '');
       if (paintColor) def = { ...def, paintColor };
+      // 船头挂件：同样只加一个 key 字段，Boat 按 SHOP_MAP 还原造型
+      const ornament = entry.style?.ornament || (isLocal ? this.myOrnament : '');
+      if (ornament) def = { ...def, ornament };
       const boat = new Boat(this.scene, def, entry.name, isLocal, {
         color: this.weather.waterColor ?? this.mapDef.waterColor,
         crest: this.weather.waterCrest ?? this.mapDef.waterCrest ?? this.mapDef.waterColor,
@@ -732,6 +824,8 @@ export class Game {
         // 云端天梯踩的是玻璃/浮空甲板，不是水面：不要尾迹、漂移痕、水花和水雾，
         // 否则甲板上会留下一圈圈白色泡沫弧（用户截图里圈出来的就是它）。
         noWake: this.mode === 'skytower',
+        labelColor: this.isSkyTower && this.format === 'team' && myTeam
+          && entry.team && entry.team !== myTeam ? '#ff4d4d' : '',
       });
       const s = spawns.get(entry.id);
       boat.resetTo(s.x, s.z, s.heading);
@@ -743,6 +837,30 @@ export class Game {
       // Track.#edgeRule 靠这个标记给 AI 保留护栏。
       boat.isAi = !!entry.ai;
       this.boats.set(entry.id, boat);
+      boat.onModelReady((root) => {
+        if (this.boats.get(entry.id) === boat) this.#applyModelFiltering(root);
+      });
+
+      // 驾驶人：每个玩家按账号角色 id 建一份骨骼动画，加载完挂到船体驾驶座。
+      // 缺模型 / 角色已锁时 CharacterRig 静默降级，不会破坏任何现有模式。
+      const driverSlot = this.mode === 'skytower' ? 'skytower'
+        : (this.mode === 'boss' || this.mode === 'arena') ? 'bossVehicle' : this.mode;
+      const rig = new CharacterRig({
+        scene: this.scene,
+        characterId: entry.characterId || DEFAULT_CHARACTER_ID,
+        slot: driverSlot,
+        // 竞技场是纯步战：角色常驻世界，不挂到船体驾驶座
+        autoAdd: this.isArena,
+      });
+      this.characterRigs.set(entry.id, rig);
+      rig.load().then((ok) => {
+        if (!ok || this.boats.get(entry.id) !== boat) return;
+        this.#applyModelFiltering(rig.root);
+        if (this.isArena) return;
+        // 等真实船体装配完再挂：modelRoot 已经做过缩放/转正/压水线，
+        // 直接挂 group 会跟着视觉旋转和吃水偏移跑，出现悬空或半截埋进船壳。
+        boat.onModelReady((root) => rig.attachTo(root, BOAT_DRIVER_SEATS[def.id]));
+      });
 
       // 出生点可能已经越过起点线（烘焙图固定往前 16m）：起始门 / 圈数跟着出生点走，
       // 否则"下一门"在船背后，一开局就报逆行，第一圈的中间门也不会判。
@@ -778,6 +896,9 @@ export class Game {
     // AI 船不出声（见 Boat.#playNitroSound），这里只是让真人队友的氮气能算出远近。
     for (const b of this.boats.values()) b.listener = this.localBoat;
     this.cameraRig.snapTo(this.localBoat);
+    // 领奖台只有 10 秒，冲线后才下载 4 份姿势 GLB 会来不及（台上没人）。
+    // 开赛后空闲预拉取，用 setTimeout 避开开局这一帧的加载高峰。
+    setTimeout(() => { preloadPodiumModels().catch(() => {}); }, 1500);
   }
 
   /**
@@ -921,6 +1042,13 @@ export class Game {
     // 船顶的姓名牌是 3D 精灵，不吃 CSS，要单独收：镜头贴到艇上方掠过时
     // 那块名字会占掉半个屏幕，比 HUD 还抢戏。
     document.body?.classList?.add('intro-on');
+    const card = document.getElementById?.('grid-intro');
+    if (card) {
+      card.querySelector('small').textContent = this.mode === 'item' ? 'ITEM RACE' : 'RAPIDS RACE';
+      card.querySelector('strong').textContent = this.mapDef.name;
+      card.querySelector('span').textContent = [me.def.name, this.laps + ' 圈'].join('   /   ');
+      card.hidden = this.solo;
+    }
     for (const b of boats) if (b.label) b.label.visible = false;
     this.camera.fov = this.cameraRig.fovBase;
     this.camera.updateProjectionMatrix();
@@ -937,12 +1065,47 @@ export class Game {
     // 只接管倒计时阶段；外部强行切阶段（调试/断线重连）时立刻交还
     if (this.phase !== 'countdown') { this.#endRaceIntro(); return false; }
     // 墙钟推进：后台标签页 rAF 被暂停时，过场不会跟着停在半空
+    // 单人首帧的着色器编译可能耗时数秒。首帧呈现后再开始计时，联机保留墙钟。
+    if (this.solo && !intro.presented) {
+      intro.presented = true;
+      this.introAt = performance.now();
+      intro.frames = 0;
+    }
+    if (this.solo && intro.frames++ === 1) {
+      this.introAt = performance.now();
+      document.getElementById?.('grid-intro')?.removeAttribute('hidden');
+    }
     if (Number.isFinite(this.introAt)) {
       intro.t = (performance.now() - this.introAt) / 1000;
     } else {
       intro.t += dt;
     }
     const p = Math.min(1, intro.t / intro.dur);
+    // 在船体局部坐标中完成登艇，始终跟随浮动的驾驶座。晚加载或跳过时直接入座。
+    const rig = this.characterRigs.get(this.myId);
+    if (!intro.boarding && p >= .19 && intro.t < intro.dur - .95 && rig?.root?.parent && rig.actions.has('jump')
+        && !BOAT_DRIVER_SEATS[this.myEntry.boatId]?.mount
+        && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      intro.boarding = { rig, seat: rig.root.position.clone(), start: p };
+      rig.play('jump', { once: true, fade: .08, speed: rig.actions.get('jump').getClip().duration / .85 });
+    }
+    const boarding = intro.boarding;
+    if (boarding && !boarding.done && boarding.rig.root) {
+      const t = Math.min(1, (p - boarding.start) * intro.dur / .88);
+      const root = boarding.rig.root;
+      root.position.copy(boarding.seat);
+      root.position.x -= (1 - t) * (1 - t) * .85;
+      root.position.y += .32 * (1 - t) + 1.5 * t * (1 - t);
+      if (t >= .76 && !boarding.seated) {
+        boarding.rig.play('sit', { fade: .2 });
+        boarding.seated = true;
+      }
+      boarding.done = t >= 1;
+    }
+    if (p > .36 && !intro.ignition) {
+      intro.ignition = true;
+      audio.play('gridIgnition');
+    }
     const u = p * p * (3 - 2 * p);  // smoothstep：起收慢、中段快
     intro.curve.getPointAt(Math.min(0.9999, u), intro.pos);
     // 贴水段别钻进浪里（浪峰 1m+，路径压得很低）；height 是相对起跑段水面的，要加回基准
@@ -959,6 +1122,12 @@ export class Game {
 
   /** 结束过场：摘掉 HUD 遮罩，把追尾相机的内部状态对到本船（第一帧不甩镜头） */
   #endRaceIntro() {
+    const boarding = this.raceIntro?.boarding;
+    if (boarding?.rig.root && !boarding.done) {
+      boarding.rig.root.position.copy(boarding.seat);
+      boarding.rig.play('sit', { fade: .05 });
+    }
+    document.getElementById?.('grid-intro')?.setAttribute('hidden', '');
     this.raceIntro = null;
     document.body?.classList?.remove('intro-on');
     for (const b of this.boats.values()) if (b.label) b.label.visible = true;
@@ -996,6 +1165,31 @@ export class Game {
     this.sendTimer = 0;    // 立刻把自己的状态发出去，别等下一个 33ms
   }
 
+  /**
+   * 过场慢镜：只压世界 dt，不冻输入、不压 UI 计时。
+   * 多处同时请求时取更长的时长；倍率以更长的那次为准。
+   */
+  playSlowMo(scale = 0.35, duration = 0.8) {
+    if (!(duration > 0)) return;
+    this.slowMoSteps = null; // 分段演出期间被新的单段请求打断时，以新请求为准
+    if (duration >= this.startSlowMo) this.startSlowMoScale = scale;
+    this.startSlowMo = Math.max(this.startSlowMo, duration);
+  }
+
+  /**
+   * 分段慢镜：依次按真实时间走完 [{scale,duration}, ...]。
+   * 只压世界 dt，输入/HUD/网络都不受影响，也不需要新增联机消息。
+   * 远端靠已有的 heroCast/hitDelay 在自己机器上跑同一段节奏。
+   */
+  playSlowMoSteps(steps) {
+    if (!Array.isArray(steps) || !steps.length) return;
+    this.startSlowMo = 0;
+    this.slowMoSteps = steps
+      .filter((s) => s && Number(s.duration) > 0)
+      .map((s) => ({ scale: Math.max(0.05, Number(s.scale) || 1), left: Number(s.duration) }));
+    if (!this.slowMoSteps.length) this.slowMoSteps = null;
+  }
+
   // ---------- 主循环 ----------
   #loop = () => {
     this.rafId = requestAnimationFrame(this.#loop);
@@ -1027,7 +1221,17 @@ export class Game {
     // 单独走 rawDt，慢放绝不会把成绩一起拖长。剩余时长也用 rawDt 递减，
     // 这样"0.85 秒慢动作"是玩家真实感受到的 0.85 秒。
     let slowK = 0;
-    if (this.startSlowMo > 0) {
+    if (this.slowMoSteps?.length) {
+      // 分段慢镜（BOSS 终结一击）：当前段倍率生效，按真实时间切到下一段
+      const step = this.slowMoSteps[0];
+      slowK = step.scale;
+      step.left -= rawDt;
+      if (step.left <= 0) {
+        this.slowMoSteps.shift();
+        if (!this.slowMoSteps.length) this.slowMoSteps = null;
+      }
+      dt *= slowK;
+    } else if (this.startSlowMo > 0) {
       this.startSlowMo = Math.max(0, this.startSlowMo - rawDt);
       slowK = this.startSlowMoScale;
       dt *= slowK;
@@ -1037,7 +1241,7 @@ export class Game {
     this.water.update(this.elapsed);
     this.lakeStadium?.update?.(this.elapsed);
     this.arenaStadium?.update?.(this.elapsed, dt);
-    this.env.update(dt, this.camera, this.localBoat?.speed || 0);
+      this.env.update(dt, this.camera, this.localBoat?.speed || 0);
     this.themes?.update(dt, this.elapsed);
     // 昼夜循环：水面天光/水色跟随太阳，避免水面和天空脱节
     this.water.applyDayTint(this.env.dayTint);
@@ -1061,11 +1265,18 @@ export class Game {
       dt,
     );
     this.track.updateVisual(this.nextGate % this.track.gates.length, this.elapsed);
-    this.track.updateMechs(dt, this.elapsed); // 赛道机关：加速带/伸缩柱动画
+    const voyage = this.track.voyage;
+    let mechTime=this.elapsed;
+    if(voyage){
+      if(!this.solo && this.netOffset!=null && this.opts.startMsg.startAt)
+        mechTime=Math.max(0,(performance.now()-this.netOffset-this.opts.startMsg.startAt)/1000);
+      voyage.focus(this.localBoat,this.progressMap.get(this.myId),this.phase,this.opts.input,dt);
+    }
+    this.track.updateMechs(dt, mechTime);
 
     // 潜行区/立交桥：所有艇按赛道位置计算目标高度（本地/AI/远程统一，视觉由各自 #applyPose 平滑）
     // 烘焙赛道（openTrack）的高度完全由 gateY 决定，必须一起算，否则云端 63m 爬不上去
-    if (this.track.dives.length || this.track.overpass || this.track.openTrack || this.track.gateHeights) {
+    if (this.track.dives.length || this.track.overpass || this.track.openTrack || this.track.gateHeights || voyage) {
       for (const [id, b] of this.boats) {
         const progress = this.progressMap.get(id);
         // 门号提示：螺旋塔/自叠回程里同一片 x,z 上下叠着好几圈跑道，
@@ -1078,20 +1289,29 @@ export class Game {
         // 晴天浪峰就有 +0.5m）—— 浪一过就把船盖住，玩家原话"吃水太深、水面几乎把赛艇挡住"。
         // 所以水线段（|h| < 1.5）不传 diveTargetY，让船正常吃浪；云端/瀑布/栈道这些
         // 抬高段照旧贴 gateY 走，否则会穿板、掉下去。
-        const dh = this.track.diveHeightAt(b.pos, b.gateHint, b.deckState);
-        b.diveTargetY = (this.track.openTrack && dh != null && Math.abs(dh) < 1.5) ? null : dh;
+        let dh = this.track.diveHeightAt(b.pos, b.gateHint, b.deckState);
+        if (voyage) {
+          b.voyageLap=progress?.lap||1;
+          dh=voyage.depth(b,dh);
+        }
+        if (this.track.river || voyage) {
+          const ahead = this.track.surfaceYAt(b.pos.x + 5*Math.sin(b.heading), b.pos.z + 5*Math.cos(b.heading), b.gateHint);
+          b.riverPitch = Math.atan2(dh - (b.depthOffset||0) - ahead, 5);
+          b.group.rotation.order = 'YXZ';
+        }
+        b.diveTargetY = ((this.track.openTrack || voyage) && dh != null && Math.abs(dh) < 1.5) ? null : dh;
         // 光让船"跟着浪浮"还不够：洞里的可见水面是 cave_water 网格（基本是平的 ≈ gateY），
         // 船跟着海面浪谷往下沉，浪谷时整条船就沉到那块平水面底下（用户："隧道里吃水还是太深"）。
         // 这里给一个**不许沉下去的下限**：船高永远不低于赛道水面 + 5cm。
         // 开阔水面波浪本身就把船托得比这个高，所以不影响外面的浪感。
-        b.floatFloorY = this.track.openTrack && !b.airborne && !b.onCoaster && b.fallTimer <= 0
+        b.floatFloorY = (this.track.openTrack || voyage) && !b.airborne && !b.onCoaster && b.fallTimer <= 0
           ? (this.track.surfaceYAt(b.pos.x, b.pos.z, b.gateHint) ?? 0) + 0.05
           : null;
         // 腾空中的船还要知道"脚下那块水面"在哪：瀑布坡 / 云端 / 栈道都是抬高的，
         // 不写这个就会在中段砸到 y=0 再被拉回去（20m 瞬移）。
         // 但**掉落中的船不能给**：掉落是从赛道面上往下掉，给了就等于"一帧落地"，
         // 船会原地弹回去重来，永远掉不下去。
-        b.surfaceLandingY = b.airborne && this.track.openTrack && b.fallTimer <= 0
+        b.surfaceLandingY = b.airborne && (this.track.openTrack || voyage) && b.fallTimer <= 0
           ? this.track.surfaceYAt(b.pos.x, b.pos.z, b.gateHint)
           : null;
       }
@@ -1177,7 +1397,7 @@ export class Game {
     // 掉落是"三段式"：先在空中自由落体 → 最后 0.7s 艇身闪烁 → 归位到上一个门。
     // 触发来源有两个：① Track 打的 overEdge 标记（冲出无护栏的悬崖边缘）；
     // ② 掉到赛道面以下（弹射/被撞飞/贴边掉出都可兜住）。
-    if (this.track.openTrack) {
+    if (this.track.openTrack || voyage) {
       const FALL_TIME = 1.05;       // 整段坠落时长（含闪烁）
       const BLINK_FROM = 0.7;       // 剩这么多秒时开始闪
       for (const [id, b] of this.boats) {
@@ -1229,6 +1449,7 @@ export class Game {
           continue;
         }
         // 触发 ②：已经掉到赛道面以下（含云端镂空 / 被撞出边界）
+        if (voyage) continue; // Only authored gaps can cause falls. Dive lanes may be below the surface.
         const surf = this.track.surfaceYAt(b.pos.x, b.pos.z, b.gateHint) || 0;
         if (b.pos.y < surf - 3.5 && !b.airborne) {
           b.fallTimer = FALL_TIME;
@@ -1273,7 +1494,7 @@ export class Game {
       // "希望赛艇飞在空中，而不是依附于瀑布上，加大物理检测，类似现在巨浪的物理飞行效果"。
       // 用的就是浪尖抛飞那套（waveJump：12m/s² 轻重力 + 仍受护栏约束），
       // 所以手感和大浪起跳完全一致，不会再被走廊硬拉回瀑布面。
-      const jumps = this.mapDef.baked && this.mapDef.baked.jumps;
+      const jumps = (this.mapDef.voyage || this.mapDef.baked) && this.mapDef.jumps;
       if (jumps) {
         for (const [id, b] of this.boats) {
           const pm = this.progressMap.get(id);
@@ -1349,8 +1570,9 @@ export class Game {
         }
       }
     } else if (this.phase === 'racing' || this.phase === 'finished') {
-      // 慢放期间照真实时间走：否则一次 0.85 秒的慢放会让成绩凭空快 1.8 秒
-      this.raceTime += slowK ? rawDt : dt;
+      // 慢放期间照真实时间走：否则一次 0.85 秒的慢放会让成绩凭空快 1.8 秒。
+      // DNF 过场期间成绩已经冻结，不再让计时继续爬。
+      if (!this.dnfCutscene) this.raceTime += slowK ? rawDt : dt;
     }
 
     if (this.finishWindowActive) {
@@ -1360,8 +1582,10 @@ export class Game {
         this.finishWindowRemaining = 0;
       }
     }
+    // DNF 过场按真实时间推进，避免后台补帧/慢放把 4.5 秒拉长
+    if (this.dnfCutscene) this.#updateDnfCutscene(rawDt);
     // 冲线后彻底交还操控权：油门/转向/漂移/氮气全部锁死（镜头切近景环绕）
-    const canControl = this.phase === 'racing' && !this.finished
+    const canControl = this.phase === 'racing' && !this.finished && !this.dnfCutscene
       && (!this.bossMode || this.bossMode.canControl());
 
     // 本地艇
@@ -1390,7 +1614,7 @@ export class Game {
       this.track.applyMechs(this.localBoat, dt); // 赛道机关：加速带/伸缩柱
       this.track.updateCoaster(this.localBoat, dt); // 金龙过山车：弹射/自动轨道触发
       if (!this.isHost) this.#boatVsBoats(this.localBoat);
-      if (this.phase === 'racing' && !this.finished && !this.isBoss) {
+      if (this.phase === 'racing' && !this.finished && !this.dnfCutscene && !this.isBoss) {
         this.#checkLocalGates();
         this.#checkFinishLine();
       }
@@ -1466,7 +1690,8 @@ export class Game {
     // 相机
     if (this.localBoat) {
       const cinematic = this.bossMode?.updateCamera(this.camera, dt) || this.#raceIntroCamera(dt);
-      let followBoat = this.localBoat;
+      // 下车近战时追尾相机改跟角色替身（船已消失），否则镜头会留在原地看空水面。
+      let followBoat = this.bossMode?.getFollowTarget?.() || this.localBoat;
       // 阵亡观战：镜头交给还活着的队友。**1v1 竞技场没有队友**——这里 find 出来的
       // "队友"其实是正在打你的对手，会变成强制看敌人视角；竞技场的阵亡镜头由
       // ArenaMode.updateCamera 自己接管（抬高俯看，避免跟着沉船钻进水下）。
@@ -1477,17 +1702,24 @@ export class Game {
           if (mate) followBoat = mate.boat;
         }
       }
-      if (this.podiumGroup) {
+      if (this.podiumGroup && (!this.isTowerPodium || !cinematic)) {
         this.cameraRig.focusPodium(this.podiumGroup, dt);
+      } else if (this.dnfCutscene) {
+        // 未完赛过场：低机位侧后绕着本地艇走，已完赛的人不进这个分支，继续原环绕镜头
+        this.cameraRig.focusDnf(followBoat, dt, this.dnfT);
       } else if (this.finished && !this.bossMode) {
         // 完赛特写：贴近赛艇缓慢环绕，右侧整块留给结算面板
         this.finishCamT = (this.finishCamT || 0) + dt;
         this.cameraRig.focusFinish(followBoat, dt, this.finishCamT, this.elapsed);
       } else if (!cinematic) {
-        // 打 BOSS：低空追尾 + 注视点锁在 BOSS 身上（镜头永远朝向怪物，不俯视）
-        const lock = this.bossMode?.getLockTarget?.();
+        // 打 BOSS：低空追尾 + 注视点锁在 BOSS 身上（镜头永远朝向怪物，不俯视）。
+        // 下车角色战同样锁 BOSS —— 用户口径是「战斗视角跟随 BOSS，不是角色前方」。
+        // 角色比船矮，followLookAt 的 playerBias 把注视点往角色方向偏一点，
+        // 角色保留在画面下 1/3，不再掉进底部 HUD；BOSS 仍在正前方。
+        const onFoot = !!this.bossMode?.getFollowTarget?.();
+        const lock = onFoot ? this.bossMode?.getFootLockTarget?.() : this.bossMode?.getLockTarget?.();
         if (lock) {
-          this.cameraRig.followLookAt(followBoat, lock, dt);
+          this.cameraRig.followLookAt(followBoat, lock, dt, onFoot ? 0.22 : 0);
           this._bossLockOn = true;
         } else {
           // 击败 BOSS 后传送门阶段锁头会消失；先慢速过渡 1.35s 再回追尾，
@@ -1505,9 +1737,10 @@ export class Game {
       // 把天梯特意的"无雾"覆盖掉（天空球会被雾染成一块平板色），所以整段跳过。
       const uwK = this.isSkyTower ? 0
         : THREE.MathUtils.clamp((0.3 - this.camera.position.y) / 1.8, 0, 1);
-      if (!this.isSkyTower) this.env.setUnderwater(uwK);
+      const waterBlend=Math.max(uwK,this.track.voyage?.underwater(this.camera.position.y)??0);
+      if (!this.isSkyTower) this.env.setUnderwater(waterBlend);
       // 后处理也要知道：水下靠"逐通道吸收"才有深海蓝调（雾只负责远景，不负责色温）
-      this.post?.setUnderwater?.(uwK);
+      this.post?.setUnderwater?.(waterBlend);
     }
     this.updatePodium(dt);
 
@@ -1518,8 +1751,34 @@ export class Game {
       this.items.update(dt, this.elapsed, this.elapsed);
     }
 
+    // 驾驶人骨骼动画（坐姿 / 下车动作 / 注册页选角共用同一套 clip）
+    for (const rig of this.characterRigs.values()) {
+      // 艇内坐姿小动作：保持 sit 超过 6 秒就播一次 Blender 新做的 sitFidget，
+      // once 播完 CharacterRig 自动回 basePose(sit)。下车后 basePose 改掉即自动停。
+      if (rig.loaded && rig.basePose === 'sit') {
+        if (rig.currentKey === 'sit') {
+          rig.__seatIdleT = (rig.__seatIdleT || 0) + dt;
+          if (rig.__seatIdleT > 6) {
+            rig.__seatIdleT = 0;
+            rig.play('sitFidget', { once: true, fade: 0.25 });
+          }
+        } else {
+          rig.__seatIdleT = 0;
+        }
+      }
+      rig.update(dt);
+    }
+
     // 怪物模式：关卡流程 / BOSS / 小怪 / 道具
     if (this.bossMode) this.bossMode.update(dt, this.elapsed);
+    if (this.mode === 'boss') {
+      const boss = this.bossMode?.boss;
+      if (this.filteredBossModel !== boss?.model) {
+        this.filteredBossModel = boss?.model;
+        this.#applyModelFiltering(boss?.model);
+      }
+      this.water.setBossShadow(boss);
+    }
 
     // 网络发送 30Hz（本地 + 主机代 AI）。累计量用**真实帧时间**并保留余数：
     //  · 不能用世界 dt：命中顿帧会把 dt 压到 0.08 倍、慢动作也会缩放，
@@ -1549,6 +1808,8 @@ export class Game {
 
     // Effekseer 更新（渲染前）
     this.fx.update(dt);
+    // 00GameDevs 外部特效：只推进视觉实例，不参与判定/联机。
+    this.webVfx?.update(dt);
     // 道具倒影（P1）：在主渲染之前，用镜像相机把"艇 / 浮标"单独渲一张低分辨率图。
     // 清单每帧给一次，内部按 uuid 比对 —— 没换船/换图就不会重复遍历。
     if (!this.isSkyTower) {
@@ -1558,8 +1819,9 @@ export class Game {
     // 每帧先复位画布尺寸与 GL 视口/裁剪盒（见方法注释）
     this.#guardCanvasSize();
     this.#resetViewport();
-    // 后处理渲染（低画质时内部直接走 renderer.render）
-    this.post.render(dt);
+    // 后处理渲染（低画质也走最小合成链，命中冲击在其内部生效）
+    // 第二参数是真实帧时间：hit-stop 会压世界 dt，冲击脉冲不能跟着变慢。
+    this.post.render(dt, frameMs / 1000);
     // Effekseer 绘制：中/高画质由 PostFx 里的 FxPass 画进合成器；
     // 低画质没有合成器，才需要在这里单独绘制
     if (!this.post.isActive) this.fx.draw(this.camera);
@@ -1747,35 +2009,158 @@ export class Game {
     this.#resetViewport();
   }
 
+  /**
+   * 未完赛过场（DNF）：10 秒观察期结束时本地仍未冲线才启动。
+   * 只做演出 —— 不改 phase / finished / 名次 / 服务端状态；
+   * 已完赛玩家根本不进这里，继续原本的 focusFinish 环绕 + 结算面板。
+   * @param {number} duration 秒
+   * @param {Function} onEnd 结束回调（main 用它接进领奖台）
+   */
+  startDnfCutscene(duration = 4.5, onEnd = null) {
+    if (this.dnfCutscene || this.finished || !this.localBoat) return false;
+    this.dnfCutscene = true;
+    this.dnfT = 0;
+    this.dnfDuration = Math.max(0.5, duration);
+    this._dnfEnd = typeof onEnd === 'function' ? onEnd : null;
+    this.localBoat.startDnfPose?.(this.dnfDuration);
+    // 驾驶人复用现成 clip：先一记挫败受击，再回坐姿，不加新素材
+    const rig = this.characterRigs.get(this.myId);
+    if (rig?.loaded) {
+      rig.play('hit', { fade: 0.18 });
+      this._dnfRigTimer = 0.95;
+    } else {
+      this._dnfRigTimer = 0;
+    }
+    const p = this.localBoat.pos;
+    this.fx?.play('fxWaterImpact', p.x, 0.9, p.z, 0.45);
+    return true;
+  }
+
+  /** 供 UI 小卡读取的实时数据；只从已有进度/赛道算，不新增同步字段 */
+  getDnfInfo() {
+    const boat = this.localBoat;
+    const total = this.track?.arcTotal || 1;
+    const finishLaps = this.finishLaps || this.laps || 1;
+    const pm = boat ? this.progressMap.get(this.myId) : null;
+    const lap = Math.max(1, pm?.lap || 1);
+    const arc = boat && this.track?.arcAt
+      ? (this.track.arcAt(boat.pos.x, boat.pos.z).s || 0)
+      : 0;
+    const remain = Math.max(0, (finishLaps - lap) * total + (total - arc));
+    const full = Math.max(1, finishLaps * total);
+    return {
+      name: this.entryById.get(this.myId)?.name || '玩家',
+      lap,
+      finishLaps,
+      remain,
+      progress: THREE.MathUtils.clamp(1 - remain / full, 0, 1),
+    };
+  }
+
+  #updateDnfCutscene(dt) {
+    this.dnfT += dt;
+    if (this._dnfRigTimer > 0) {
+      this._dnfRigTimer -= dt;
+      if (this._dnfRigTimer <= 0) {
+        const rig = this.characterRigs.get(this.myId);
+        if (rig?.loaded) rig.play('sit', { fade: 0.3 });
+      }
+    }
+    this.opts.onDnfCutscene?.(this.dnfT, this.dnfDuration, this.getDnfInfo());
+    if (this.dnfT >= this.dnfDuration) {
+      this.dnfT = this.dnfDuration;
+      this.stopDnfCutscene();
+    }
+  }
+
+  /** 收起 DNF 姿态并触发结束回调；重复调用只会触发一次 */
+  stopDnfCutscene() {
+    if (!this.dnfCutscene) return;
+    this.dnfCutscene = false;
+    this.localBoat?.clearDnfPose?.();
+    const rig = this.characterRigs.get(this.myId);
+    if (rig?.loaded) rig.play('sit', { fade: 0.25 });
+    const end = this._dnfEnd;
+    this._dnfEnd = null;
+    end?.();
+  }
+
   showPodium(entries = [], opts = {}) {
     // 组队赛制：全队上同一座宽冠军台；个人赛制仍是金银铜三阶台。
     const teamMode = !!opts.team;
+    this.isTowerPodium = !!opts.tower;
     // DNF racers remain in the detailed results table, never on a podium.
     this.podiumEntries = entries.filter((entry) => entry.dnf !== true).slice(0, 3);
     for (const source of this.boats.values()) source.group.visible = false;
+    // 舞台先自己释放（含灯光/纹理/shadowMap 状态恢复），避免被下面通用 traverse 重复 dispose
+    this.podiumStage?.dispose();
+    this.podiumStage = null;
     this.podiumGroup?.traverse((obj) => {
-      if (obj.isMesh) { obj.geometry.dispose(); if (obj.material) obj.material.dispose(); }
+      if (obj.isMesh) {
+        obj.geometry.dispose();
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const material of materials) material?.dispose();
+      }
     });
     if (this.podiumGroup) this.scene.remove(this.podiumGroup);
+    // 领奖台烟花只属于这一轮颁奖，换一批领奖者前清干净
+    this.webVfx?.clearId('fireworks');
+    // 领奖台角色：每名次一份 rig，换一批领奖者要收掉旧的，别留残影
+    for (const rig of this.podiumRigs || []) rig.dispose();
+    this.podiumRigs = [];
     const group = new THREE.Group();
+    // 舞台：完整背景墙/灯牌/广告牌/音箱塔/飞艇/旋转聚光灯，包在原有金银铜台外面。
+    // Stage 自带灯光与 shadowMap 开关，dispose 时恢复原状态。
+    const Stage = this.isTowerPodium ? SkyTowerPodium : PodiumStage;
+    this.podiumStage = new Stage({
+      renderer: this.renderer,
+      entries: this.podiumEntries,
+      teamMode,
+      score: opts.score,
+      teamName: opts.teamName,
+    });
+    group.add(this.podiumStage.group);
     // Results are staged at each map's authored offshore anchor, never beside
     // the finish line where course props can hide the podium from the camera.
-    const podium = this.mapDef.podium || { x: 0, z: 0, heading: 0 };
-    group.position.set(podium.x, 0.05, podium.z);
+    const podium = this.isTowerPodium ? towerPodiumAnchor : this.mapDef.podium || { x: 0, z: 0, heading: 0 };
+    group.position.set(podium.x, podium.y ?? 0.05, podium.z);
     group.rotation.y = podium.heading || 0;
-    const podiumDefs = teamMode
-      ? [{ x: 0, y: 0.8, h: 1.6, w: 11.4, c: 0xf0bf43 }]
-      : [{ x: 0, y: 1.25, h: 2.5, w: 3.6, c: 0xf0bf43 }, { x: -4.4, y: 0.8, h: 1.6, w: 3.0, c: 0xb9c8d3 }, { x: 4.4, y: 0.5, h: 1.0, w: 3.0, c: 0xbd754e }];
-    podiumDefs.forEach((p) => {
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(p.w, p.h, 3.0), new THREE.MeshStandardMaterial({ color: p.c, metalness: 0.42, roughness: 0.3 }));
-      mesh.position.set(p.x, p.y, 0); group.add(mesh);
-      const trim = new THREE.Mesh(new THREE.BoxGeometry(p.w * 1.02, 0.12, 3.1), new THREE.MeshStandardMaterial({ color: 0x5be0ff, emissive: 0x168eb5, emissiveIntensity: 1.5 }));
-      trim.position.set(p.x, p.y + p.h * 0.5, 0); group.add(trim);
-    });
     // 组队：队员在宽台上并排；个人：金银铜三阶高度
     const soloX = [0, -4.4, 4.4];
     const teamX = this.podiumEntries.length >= 3 ? [-3.7, 0, 3.7] : this.podiumEntries.length === 2 ? [-1.9, 1.9] : [0];
+    // 台面顶面：角色站这里；赛艇漂在台前水面（局部 -Z = 镜头侧，避免挡住角色）
+    const topY = teamMode ? [2.0] : [2.7, 2.1, 1.7];
     this.podiumEntries.forEach((entry, i) => {
+      const x = teamMode ? teamX[i] : soloX[i];
+      // ---- 角色：站在领奖台上循环舞蹈（各玩家自己的角色，缺字段回退默认） ----
+      // 结算 rows 不一定带 characterId；本局 rig 里就有现成的角色 id
+      const characterId = entry.characterId || this.characterRigs.get(entry.id)?.def?.id || DEFAULT_CHARACTER_ID;
+      const charDef = getCharacter(characterId);
+      const rig = new CharacterRig({
+        scene: group,
+        characterId,
+        // 2026-12-08：领奖台只播减面后的专属胜利姿势，主模型动作集保持原样给比赛/下车用。
+        modelUrl: charDef.podiumModel || charDef.url,
+        clips: charDef.podiumClip ? { dance: charDef.podiumClip } : undefined,
+        slot: 'podium',
+        autoAdd: false,
+      });
+      this.podiumRigs.push(rig);
+      rig.load().then((ok) => {
+        if (!ok || !this.podiumRigs.includes(rig) || !rig.root) return;
+        group.add(rig.root);
+        // 2026-12-09 舞台真实光影：角色要向台面投影，否则四盏聚光灯只照亮不落影
+        rig.root.traverse?.((obj) => {
+          if (obj.isMesh) { obj.castShadow = true; obj.receiveShadow = true; }
+        });
+        rig.root.position.set(x, topY[teamMode ? 0 : i], 0);
+        // 角色正面朝 +Z；领奖台镜头在 -Z 侧，转 180° 面向镜头
+        rig.root.rotation.y = Math.PI;
+        rig.root.scale.setScalar(1.55);
+        rig.basePose = 'dance';
+        rig.play('dance', { fade: 0 });
+      }).catch(() => {});
+
       const source = this.boats.get(entry.id);
       if (!source) return;
       const sourceVisual = source.modelRoot || source.fallbackHull || source.group;
@@ -1785,24 +2170,42 @@ export class Game {
       const isSkinned = sourceVisual.getObjectByProperty?.('isSkinnedMesh', true) !== undefined;
       const clone = isSkinned ? cloneSkinned(sourceVisual) : sourceVisual.clone(true);
       clone.userData.podiumBoat = true;
-      const PODIUM_SCALE = 0.82;
-      clone.position.set(
-        teamMode ? teamX[i] : soloX[i],
-        teamMode ? 1.7 : [2.55, 1.7, 1.15][i],
-        0,
-      );
-      clone.scale.multiplyScalar(PODIUM_SCALE);
-      clone.rotation.y = Math.PI;
-      // 角色赛艇的 modelLiftY 是"蹄子埋进水里 0.25m"，领奖台上得把这个沉入量补回来，
-      // 否则牛会陷进奖台顶面里一截（黄牛配金台，颜色又接近，看着就像腿没了）。
-      // 缩放是加在 clip 根节点上的，内部的 lift 也跟着缩了，所以这里乘同一个系数。
-      if (source.def?.fitTo === 'height') {
-        clone.position.y -= (Number(source.def.modelLiftY) || 0) * PODIUM_SCALE;
+      // 驾驶角色挂在船模型下，整棵 clone 会把人也复制过来。
+      // 领奖台下面只留空船：先收集带 __characterRig 标记的节点，遍历结束后统一摘掉
+      // （在 traverse 里直接 remove 会打断遍历）。
+      const riders = [];
+      clone.traverse((obj) => { if (obj.userData?.__characterRig) riders.push(obj); });
+      for (const rider of riders) rider.removeFromParent();
+      if (this.isTowerPodium) {
+        clone.traverse((object) => {
+          if (!object.isMesh) return;
+          object.geometry = object.geometry.clone();
+          object.material = Array.isArray(object.material)
+            ? object.material.map((material) => material.clone()) : object.material.clone();
+        });
       }
-      clone.traverse((obj) => { if (obj.isMesh) { obj.visible = true; obj.castShadow = false; obj.receiveShadow = false; } });
+      // 2026-12-09 赛艇上台：从台下水面移到三级台前方的中层台面，斜 45° 摆放。
+      // 中层台面 z∈[-5.2,5.2]、三级台前缘 z=-1.5，红框空位可用深 3.7m（z -5.2~-1.5）。
+      // 斜 45° 后船的 z 向投影 = (长+宽)×0.707×scale，超过 3.7m 的船自动缩小。
+      const PODIUM_SCALE = 0.82;
+      const hull = source.def?.hull || { length: 4.4, width: 1.6 };
+      const ANGLE = Math.PI / 4; // 统一斜 45°
+      const zFootprint = (hull.length + hull.width) * Math.SQRT1_2; // 斜 45° 的 z 向投影
+      const maxFootprint = 3.5; // 留 0.2m 余量，避免船头/尾压到台沿
+      const fitScale = Math.min(1, maxFootprint / (zFootprint * PODIUM_SCALE));
+      const scale = PODIUM_SCALE * fitScale;
+      // 船中心放在红框空位中心 z≈-3.35；台面顶 y=1.005，模型船底贴台面
+      clone.position.set(x, 1.03, -3.35);
+      clone.scale.multiplyScalar(scale);
+      // 船头朝 +Z，镜头在 -Z 侧看向 +Z：屏幕右 = 世界 -X，屏幕左 = 世界 +X。
+      // 2026-12-09 统一朝屏幕左下：rotation.y = π-45°，船头世界方向 (+X,-Z)
+      // 投影到屏幕就是左下。注意 π+45° 是屏幕右下（之前搞反了）。
+      clone.rotation.y = Math.PI - ANGLE;
+      clone.userData.danceBaseRot = clone.rotation.y;
+      // 上台展示：船身投影到台面（castShadow 开），不再像水面漂浮那样关掉
+      clone.traverse((obj) => { if (obj.isMesh) { obj.visible = true; obj.castShadow = true; obj.receiveShadow = true; } });
 
-      // 领奖台动作：有 dance 剪辑的角色（牛来号）在台上跳自己的舞；
-      // 其余船只没有骨骼动作，沿用 updatePodium 里的摇晃。
+      // 牛来号赛艇自己的舞蹈保留（角色在台上跳，牛在台前水面跳）
       const danceName = source.def?.anim?.dance;
       const danceClip = danceName ? (source.animClips || []).find((c) => c.name === danceName) : null;
       if (danceClip) {
@@ -1824,19 +2227,38 @@ export class Game {
     this.scene.add(group);
     this.podiumGroup = group;
     this.podiumTime = 0;
+    if (this.isTowerPodium) return;
+    // 竞速/道具赛颁奖台烟花：两波错开 4.5s，10s 观察期内一直有庆祝感。
+    // 只走 WebVfx 视觉层，不影响结算板/倒计时/音频，也不发任何联机消息。
+    const podiumFx = {
+      x: podium.x, y: 6.5, z: podium.z,
+      ttl: 4.2,
+      options: {
+        color: '#6ff0b8', colorB: '#ffd166', colorC: '#8fd8ff', colorD: '#ff8fc8',
+        fireworkCount: 6, size: 0.8, burstSize: 0.9,
+        speed: 1.4, glowIntensity: 1, density: 0.7,
+      },
+    };
+    this.webVfx?.spawn('fireworks', podiumFx);
+    this.webVfx?.spawn('fireworks', { ...podiumFx, delay: 4.5 });
   }
 
   updatePodium(dt) {
     if (!this.podiumGroup) return;
     this.podiumTime = (this.podiumTime || 0) + dt;
+    // 舞台灯光/飞艇/跑马灯/LED 屏动画
+    this.podiumStage?.update?.(dt);
     const boats = this.podiumGroup.children.filter((obj) => obj.userData?.podiumBoat);
     boats.forEach((obj, i) => {
-      obj.position.y += (Math.sin(this.podiumTime * (1.2 + i * 0.18) + i) * 0.08 - (obj.userData.wave || 0)) * 0.12;
-      obj.userData.wave = Math.sin(this.podiumTime * (1.2 + i * 0.18) + i) * 0.08;
-      obj.rotation.z = i === 0 ? Math.sin(this.podiumTime * 1.5) * 0.07 : i === 1 ? -0.08 : Math.sin(this.podiumTime * 0.75) * 0.11;
-      // 角色赛艇的跳舞动作（其他船没有 mixer，是空操作）
+      // 赛艇上台展示：不再有水面波浪，改成原地轻微摇摆（绕斜放基准角小幅摆动）
+      const base = obj.userData.danceBaseRot ?? Math.PI;
+      obj.rotation.y = base + Math.sin(this.podiumTime * 0.9 + i) * 0.06;
+      obj.rotation.z = Math.sin(this.podiumTime * 1.4 + i) * 0.025;
+      // 牛来号赛艇的跳舞动作（其他船没有 mixer，是空操作）
       obj.userData.mixer?.update(dt);
     });
+    // 台上角色的骨骼舞蹈：rig 的 root 也在 group 下，但不是 podiumBoat
+    for (const rig of this.podiumRigs || []) rig.update(dt);
   }
 
   // ---------- 门/圈判定 ----------
@@ -1858,6 +2280,7 @@ export class Game {
     boat.surfaceDriftGain = onIce ? ice.driftGain : 1;
     // 冰壳区的水面被 discard 掉了：船改贴冰面高度（0.26，与 Environment 的冰壳一致）
     boat.iceRideY = onIce ? 0.26 : null;
+    this.track.voyage?.surface(boat);
   }
 
   /**
@@ -2475,8 +2898,12 @@ export class Game {
     }
     if (pm.lap > this.finishLaps) {
       this.finished = true;
-      this.finishWindowActive = true;
-      this.finishWindowRemaining = 10;
+      // 内部窗口同样只由首位完赛者开启：AI 先冲线时已开过，
+      // 玩家随后冲线不能把剩余时间重置回 10 秒。
+      if (!this.finishWindowActive) {
+        this.finishWindowActive = true;
+        this.finishWindowRemaining = 10;
+      }
       this.finishTime = this.raceTime;
       this.localBoat?.cancelDriftForCollision();
       pm.finished = true;
@@ -2484,7 +2911,7 @@ export class Game {
       pm.prog = T.totalProgressUnits(this.laps);
       // 冲线慢动作（任务2）：环绕镜头本来就在跑，这里再把世界放慢 0.32×，
       // 把"赢的那一刻"拉长成 0.85 秒的观感。只要自己压线就触发，不看名次。
-      this.startSlowMo = 0.85;
+      this.playSlowMo(0.32, 0.85);
       audio.play('finish');
       // finish: true 是完赛的**唯一**凭证 —— 服务器不再靠"消息里带 totalTime"猜
       this.net.send({
@@ -2808,6 +3235,10 @@ export class Game {
       boat.pos.x, boat.pos.z, Math.sin(boat.heading), Math.cos(boat.heading),
     );
     if (lane) { lookX += lane.x; lookZ += lane.z; }
+    if(this.track.voyage && !scTarget){
+      const shift=this.track.voyage.avoid(pm.gate,boat);
+      lookX+=shift[0];lookZ+=shift[1];
+    }
 
     let desired = Math.atan2(lookX - boat.pos.x, lookZ - boat.pos.z);
     let dh = desired - boat.heading;
@@ -2916,11 +3347,12 @@ export class Game {
     if (!this.localBoat || this.phase !== 'racing' || this.finished) return;
     const pm = this.progressMap.get(this.myId);
     if (!pm) return;
+    // 失败归因：按 R 脱困也是一种「为什么我慢了」，给个复位图标。
+    // 放在所有分支之前，避免旧代码在锚点失败后二次计数。
+    this.#noteImpact('reset');
     const N = this.track.gates.length;
     const nextGate = ((pm.gate % N) + N) % N;
     const reset = (x, z, heading, gateForY) => {
-      // 失败归因：按 R 脱困也是一种「为什么我慢了」，给个复位图标
-      this.#noteImpact('reset');
       // keepNitro：R 只是脱困，不该没收攒好的氮气条与氮气瓶
       this.localBoat.resetTo(x, z, heading, { keepNitro: true });
       // 高度优先问赛道本身（复位点可能落在两个门之间，用某一扇门的高度会串层），
@@ -2940,11 +3372,15 @@ export class Game {
       return;
     }
 
-    // QQ 飞车 / 跑跑卡丁车式 R 键：先回「出界前最后有效帧」。
-    // 卡在赛道外时，落点的最近门可能比锚点靠前很多（弹射飞远的场景尤甚），
-    // 按落点算会把人丢到还没跑过的路段；锚点同时把 pm.gate/lap 一起退回。
-    this.#noteImpact('reset');
-    if (this.#respawnToAnchor(this.localBoat, { id: this.myId })) return;
+    // QQ 飞车 / 跑跑卡丁车式 R 键：出界/腾空时回「出界前最后有效帧」。
+    // ⚠ 锚点由 #updateTrackAnchors 每帧写成当前位置，正常行驶时它 == 原地。
+    // 以前无条件先用锚点，表现就是「按 R 原地不动」。只有真的离开正常赛道状态，
+    // 锚点才代表出界前那一帧；其余情况一律走下面的「沿中线往回退 35m」。
+    const b = this.localBoat;
+    const offTrack = !!b.airborne || !!b.onCoaster || !!b.rampRide || !!b.waveJump
+      || (b.fallTimer || 0) > 0 || (b.faultFall || 0) > 0
+      || (b.overEdge || 0) > 0 || (b.voidTimer || 0) > 0;
+    if (offTrack && this.#respawnToAnchor(b, { id: this.myId })) return;
 
     // 没有锚点时才走老的「沿中线往回退 35m」兜底。
     // 旧逻辑是"回到最后一个已穿过的门"，门间距 50~90m，一次 R 等于白送半条直道；
@@ -3113,6 +3549,9 @@ export class Game {
         ai: !!e?.ai,
         isMe: id === this.myId,
         isHost: id === this.hostId,
+        // 完赛状态：左侧名次板在别人冲线后立刻挂「已完成」标签，
+        // 不再只靠中央提示条（那条已经按用户要求删掉，免得挡住赛道）
+        finished: !!this.progressMap.get(id)?.finished,
         // 组队赛制下给排名板画队伍色圆点；个人赛制为 undefined，UI 不渲染
         team: this.format === 'team' ? (e?.team || '') : '',
         // 头像框 / 称号 / 徽章：比赛名词栏也要按装备显示，不能只在商城预览看得见
@@ -3185,7 +3624,7 @@ export class Game {
       } : null,
       ink: this.items ? Math.max(0, this.items.inkTimer) : 0,
       shield: this.localBoat.shieldTimer > 0 ? this.localBoat.shieldTimer : 0,
-      flash: this.items ? this.items.screenFlash : 0,
+      flash: this.items && !settings.get('reduceItemFlash') ? this.items.screenFlash : 0,
       debuffs: this.#debuffChips(),
       wrongWay: this.wrongWayShown,
       // 幽灵车：delta > 0 = 我落后（红），< 0 = 我领先（金）
@@ -3197,6 +3636,7 @@ export class Game {
       } : null,
       // 中央提示条：撞墙归因 / 完美起步等系统提示 / 每圈评价共用同一个槽
       // （抢占与排队见 #notice；这里只把当前生效的那一条吐给 UI）
+      voyageStatus: this.track.voyage?.status ?? null,
       notice: this.notice && this.noticeTtl > 0
         ? {
           main: this.notice.main,
@@ -3222,6 +3662,20 @@ export class Game {
    * 构造和"玩家切天气"两条路径都要过这里 —— 只改 #applyWeather 的话开局仍是白天。
    */
   #themeWeather(base) {
+    if(this.mapDef.voyage && base.id==='day'){
+      const {waterColor,waterDeep,waterCrest,fogDensity,fogColor}=this.mapDef;
+      const sky=this.mapDef.id==='magma'?getWeather('starry'):base;
+      return {...sky,waterColor,waterDeep,waterCrest,fogDensity,fogColor,waveScale:.48};
+    }
+    if (this.mapDef.baked?.mirrorRiver && base.id === 'day') {
+      const { waterColor, waterDeep, waterCrest, fogColor, fogDensity } = this.mapDef;
+      return { ...base, waterColor, waterDeep, waterCrest, fogColor, fogDensity, waveScale: .52 };
+    }
+    if (this.mapDef.id === 'strait' && base.id === 'day') {
+      const { daylight, fogColor, fogDensity, waterColor, waterDeep, waterCrest } = this.mapDef;
+      return { ...base, ...daylight, fogColor, fogDensity, waterColor, waterDeep, waterCrest,
+        skyTop: daylight.sky.top, skyBottom: daylight.sky.horizonColor };
+    }
     const lava = this.mapDef.lava;
     if (!lava) return base;
     const palette = lava.weatherBy?.[base.id] ?? lava.weather ?? {};
@@ -3318,6 +3772,8 @@ export class Game {
         this.post?.setWeather?.(weather);
         this.#setWakeColors(weather.waterColor ?? theme.weather.waterColor);
       } else {
+        this.weather = theme.weather;
+        this.post?.setWeather?.(theme.weather);
         this.#setWakeColors(theme.weather.waterColor);
       }
       return;
@@ -3368,6 +3824,23 @@ export class Game {
    * 订阅设置变更：画质 / 渲染分辨率 / 视场角 / 抖动都在这里落地。
    * 面板是"改了立刻生效"的，所以不能等到下一局才重建 —— 玩家会以为没生效。
    */
+  #racePixelBudget() {
+    return this.irisRace && settings.get('autoQuality') && !this.qualityLockedByUser
+      && this.quality === 'high' ? 590000 : 0;
+  }
+
+  #configureRacePost() {
+    const budget = this.#racePixelBudget();
+    const scale = settings.get('renderScale');
+    if (budget === this.post.racePixelBudget) {
+      this.post.setPixelScale(scale);
+      return;
+    }
+    this.post.racePixelBudget = budget;
+    this.post.pixelScale = scale;
+    this.post.setQuality(budget ? 'low' : this.quality, true);
+  }
+
   #bindSettings() {
     this._onSettings = (e) => {
       const k = e.detail?.key;
@@ -3376,14 +3849,20 @@ export class Game {
           // 玩家自己动过画质 → 本局不再让看门狗背着人降档
           this.qualityLockedByUser = true;
           this.#applyQuality(settings.get('quality'), { persist: false });
-        } else if (k === 'renderScale') this.post.setPixelScale(settings.get('renderScale'));
+          if (this.post.racePixelBudget) this.#configureRacePost();
+        } else if (k === 'autoQuality' && this.irisRace) this.#configureRacePost();
+        else if (k === 'renderScale') {
+          if (this.post.racePixelBudget) this.qualityLockedByUser = true;
+          this.#configureRacePost();
+        }
         else if (k === 'fov') this.cameraRig.fovBase = Number(settings.get('fov')) || 62;
         else if (k === 'shake' && this.bossMode) this.bossMode.shakeScale = this.shakeScale;
         return;
       }
       // 恢复默认：全部重来一遍
       this.#applyQuality(settings.get('quality'), { persist: false });
-      this.post.setPixelScale(settings.get('renderScale'));
+      this.qualityLockedByUser = false;
+      this.#configureRacePost();
       this.cameraRig.fovBase = Number(settings.get('fov')) || 62;
       if (this.bossMode) this.bossMode.shakeScale = this.shakeScale;
     };
@@ -3396,13 +3875,38 @@ export class Game {
     return Math.max(0, Math.min(1, Number(settings.get('shake')) || 0));
   }
 
+  #applyModelFiltering(root) {
+    if (!root) return;
+    const target = this.quality === 'high' ? 8 : this.quality === 'medium' ? 2 : 1;
+    const limit = Math.min(target, this.renderer.capabilities.getMaxAnisotropy());
+    root.traverse((obj) => {
+      if (!obj.isMesh) return;
+      const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of materials) {
+        const map = mat?.map;
+        if (!map?.isTexture || !map.generateMipmaps || map.isCanvasTexture) continue;
+        if (!originalAnisotropy.has(map)) originalAnisotropy.set(map, map.anisotropy);
+        const next = Math.max(originalAnisotropy.get(map), limit);
+        if (map.anisotropy === next) continue;
+        map.anisotropy = next;
+        map.needsUpdate = true;
+      }
+    });
+  }
+
   #applyQuality(level, { persist = true, announce = true } = {}) {
     if (!QUALITY_LABEL[level] || level === this.quality) return;
     this.quality = level;
-    this.post.setQuality(level);
+    if (this.post.racePixelBudget && this.qualityLockedByUser) this.#configureRacePost();
+    else this.post.setQuality(this.post.racePixelBudget ? 'low' : level);
     this.water?.setQuality(level);
     this.env?.setQuality?.(level);
-    for (const b of this.boats?.values() ?? []) b.detail = level !== 'low';
+    for (const b of this.boats?.values() ?? []) {
+      b.detail = level !== 'low';
+      this.#applyModelFiltering(b.modelRoot);
+    }
+    for (const rig of this.characterRigs?.values() ?? []) this.#applyModelFiltering(rig.root);
+    this.#applyModelFiltering(this.filteredBossModel);
     if (persist) settings.set('quality', level);
     if (announce) this.opts.onToast?.(`🖼 画质：${QUALITY_LABEL[level]}`);
   }
@@ -3479,6 +3983,7 @@ export class Game {
     // 开场镜头中途退出（回大厅/换模式）：一定要摘掉 intro-on，
     // 否则常驻 HUD / 聊天 / 按钮会一直停在 opacity:0，整个界面像卡死。
     this.raceIntro = null;
+    document.getElementById?.('grid-intro')?.setAttribute('hidden', '');
     document.body?.classList?.remove('intro-on');
     window.removeEventListener('resize', this.#onResize);
     this.renderer.domElement.removeEventListener('webglcontextlost', this._onContextLost, false);
@@ -3487,6 +3992,9 @@ export class Game {
     this.offSnap?.();
     this.offRoute?.();
     this.offFinishEvt?.();
+    // DNF 过场若还没播完就退局，别在 dispose 后再回调 main 进领奖台
+    this.dnfCutscene = false;
+    this._dnfEnd = null;
     this._offSettings?.();
     for (const off of this.offItems || []) off();
     for (const off of this.offBoss || []) off();
@@ -3498,15 +4006,33 @@ export class Game {
     this.items?.dispose();
     this.post?.dispose();
     this.fx?.dispose();
+    this.webVfx?.dispose();
     this.nitroSparkles?.dispose();
     this.nitroSparkles = null;
     this.nitroJetStream?.dispose();
     this.nitroJetStream = null;
+    this.podiumStage?.dispose();
+    this.podiumStage = null;
     if (this.podiumGroup) {
+      if (this.isTowerPodium) {
+        this.podiumGroup.traverse((object) => {
+          if (!object.userData.podiumBoat) return;
+          object.traverse((part) => {
+            if (!part.isMesh) return;
+            part.geometry.dispose();
+            const materials = Array.isArray(part.material) ? part.material : [part.material];
+            for (const material of materials) material.dispose();
+          });
+        });
+      }
       this.scene.remove(this.podiumGroup);
       this.podiumGroup = null;
     }
+    for (const rig of this.podiumRigs || []) rig.dispose();
+    this.podiumRigs = [];
     for (const boat of this.boats.values()) boat.dispose();
+    for (const rig of this.characterRigs.values()) rig.dispose();
+    this.characterRigs.clear();
     this.ghostBoat?.dispose();
     this.ghostBoat = null;
     this.themes?.dispose();

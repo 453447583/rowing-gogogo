@@ -11,10 +11,18 @@ import { SkyTowerBossRun } from './SkyTowerBossRun.js';
 import { SkyTowerThunderRun } from './SkyTowerThunderRun.js';
 import { SkyTowerDefense } from './SkyTowerDefense.js';
 import { SkyTowerShrinkRun } from './SkyTowerShrinkRun.js';
-import { SkyTowerCrystalRun } from './SkyTowerCrystalRun.js';
-import { SkyTowerPaintRun } from './SkyTowerPaintRun.js';
+import { SkyTowerDropRun } from './SkyTowerDropRun.js';
+import { SkyTowerBridgeRun } from './SkyTowerBridgeRun.js';
 import { SkyTowerCrownRun } from './SkyTowerCrownRun.js';
+import { SkyTowerFloorArt } from './SkyTowerFloorArt.js';
+import { towerPodiumAnchor } from './SkyTowerPodium.js';
+import {
+  setTowerPreviewCamera, THUNDER_DRUM_HIT, THUNDER_FLOOR, THUNDER_REVEAL_LEFT,
+  ThunderFestival, TOWER_START_CUE, towerFloorTips,
+} from './SkyTowerPresentation.js';
+import { scoreTowerLayer, towerEventLayer } from './skyTowerScoring.js';
 import { SkyTowerFall } from './SkyTowerFall.js';
+import { BOAT_DRIVER_SEATS } from '../data/characters.js';
 // 看台内壁的几何参数从这里取，保证碰撞和视觉共用同一份数字
 import { arenaStandWall } from './ArenaStadium.js';
 // 第 3 层道具栏图标/名称/说明直接取道具赛那张表（HUD 三条槽用的是同一份结构）
@@ -31,6 +39,11 @@ const TOWER_LAYER_ICON_KEYS = [
 const cardEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
 ));
+
+// 留出入画、落位和全队定格的时间。
+const GLORY_FLY_DUR = 2.4;
+const GLORY_HOVER = 1.75;
+const GLORY_END_TIME = GLORY_FLY_DUR + GLORY_HOVER + 0.25;
 
 /**
  * 云端天梯关卡控制器（赛场中央高塔 · 10 层）。
@@ -53,6 +66,22 @@ const cardEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
 
 const R = SKY_TOWER;
 const TWO_PI = Math.PI * 2;
+// 人物层移动用：把相机的水平前方取出来（和 BossMode 的步行操控同口径）
+const CAM_FWD = new THREE.Vector3();
+// 人物掉落：先播 death 骨骼动作 + 自由落体，落够时间再回安全点。
+// 和赛艇落水同口径（扣 10 分），但人物不需要飞 100 多米，1.35 秒足够看清。
+const FOOT_FALL_TIME = 1.35;
+const FOOT_FALL_GRAVITY = 26;
+// 人物模式镜头：转向速率和注视点跟随都放慢，减轻晕 3D。
+// 追尾距离/高度与赛艇层接近，保证看的还是角色背后的正常视角。
+const FOOT_CAM = {
+  dist: 10.2,
+  height: 4.0,
+  lookAhead: 5.0,
+  yawRate: 2.0,
+  posRate: 4.2,
+  lookRate: 3.4,
+};
 
 function skipCinemaByUrl() {
   try {
@@ -73,8 +102,16 @@ export class SkyTowerMode {
     this.boats = opts.boats;
     this.localBoat = opts.localBoat;
     this.camera = opts.camera;
+    // 第 8 层第一人称需要画布做鼠标坐标 -> NDC + 拾取射击事件
+    this.canvas = opts.canvas || null;
     this.input = opts.input;
     this.order = opts.order || [];
+    // 第 8/9 层是人物小游戏：角色 rig 由 Game 统一创建（所有玩家都有）
+    this.characterRigs = opts.characterRigs || new Map();
+    // 练习模式直达层（0 基）；联机 start 消息没有这个字段
+    this.startLayer = Number.isFinite(+opts.startLayer)
+      ? Math.max(0, Math.min(layerCount() - 1, (+opts.startLayer | 0) - 1))
+      : 0;
     // 组队赛制下的队伍名：HUD 右上角队伍对抗条要用
     this.teamNames = opts.teamNames || { blue: '蓝队', red: '红队' };
     // 订单里带 team 就是组队局（最多 3v3）；个人局保持原来的 3 人上限
@@ -82,6 +119,7 @@ export class SkyTowerMode {
     this.onToast = opts.onToast || (() => {});
     this.onEnd = opts.onEnd || (() => {});
     this.onCinemaEnd = opts.onCinemaEnd || null;
+    this.onTowerPodium = opts.onTowerPodium || null;
     // 落水/重生后把镜头硬切回船尾（Game 传 cameraRig.snapTo）
     this.onRespawn = opts.onRespawn || null;
     // 每层天气（WEATHERS 里的对象）：第一层用大厅选的天气，往上按天气表循环
@@ -117,9 +155,11 @@ export class SkyTowerMode {
     // 第 2 层：泡泡送包子。货物归属与泡泡判定都归房主，客机只放视觉。
     this.deliver = new SkyTowerBubbleRun(this.scene, {
       fx: this.fx,
+      colliders: this.arena.shoreColliders,
       authority: this.isHost,
       myId: this.myId,
       indexOf: (id) => this.ids.indexOf(id),
+      teamOf: (id) => this.players.get(id)?.team || null,
       netSend: (msg) => this.#netEvent(msg),
       onScore: (id, pts) => this.#onDeliverScore(id, pts),
       onEvent: (e) => this.#onDeliverEvent(e),
@@ -140,7 +180,7 @@ export class SkyTowerMode {
 
     // 玩家状态
     this.players = new Map();
-    for (const e of this.order) {
+    for (const e of this.order.slice(0, this.teamMode ? 6 : 3)) {
       this.players.set(e.id, {
         id: e.id, name: e.name || e.id, ai: !!e.ai, avatar: e.avatar || '',
         team: e.team || '',
@@ -148,16 +188,28 @@ export class SkyTowerMode {
         score: 0, layerPts: new Map(), cargo: [], layer: 0, alive: true, falls: 0,
         energy: R.DASH_ENERGY_MAX, overheat: 0, dashTimes: [], ramCd: 0,
         respawn: 0, invuln: 0, pushCd: 0,
+        // 第 8/9 层人物状态：脚离甲板高度 / 跳跃 / 短冲 / 登场标记
+        footY: 0, footVy: 0, footJumpCd: 0, footDashT: 0, footDashCd: 0,
+        footOn: false, footAnim: '', footStun: 0, footDetached: false,
+        // 坠落演出：非空时人物正在掉下去，输入锁死，落地动画播完再回安全点
+        footFalling: false, footFall: null,
       });
     }
     // 组队赛制最多 3v3（6 人）同场；个人局仍沿用原来的前 3 人
-    this.ids = this.order.map((e) => e.id).slice(0, this.teamMode ? 6 : 3);
+    this.ids = [...this.players.keys()];
+    this.layerResults = new Map();
+    this.individualStandings = new Map();
+    this.teamStandings = new Map();
+    this.fallPenalties = new Map();
+    this.contributions = new Map();
+    this.gloryIds = null;
     // BOSS 层「伤害 → 赋分」的已发放分（按累计伤害取整，零头不丢）
     this.bossAwarded = new Map();
 
     // 2026-11-30 出界落水演出（视觉版）：房主唯一权威，客机先本地预测再对齐房主 payload。
     // 实例放在这里是因为它需要 players / boats / ids 全部就位。
     this.fall = new SkyTowerFall({
+      scene: this.scene,
       boats: this.boats,
       players: this.players,
       fx: this.fx,
@@ -178,7 +230,7 @@ export class SkyTowerMode {
       },
     });
 
-    // 第 3 层：道具箱大乱斗（复用道具赛的 ItemManager，见 SkyTowerItemRush 顶部注释）
+    // 第 3 层：烫手山芋（炸弹传递；道具箱只刷辅助道具，见 SkyTowerItemRush 顶部注释）
     this.itemRush = new SkyTowerItemRush(this.scene, {
       myId: this.myId,
       isHost: this.isHost,
@@ -191,7 +243,7 @@ export class SkyTowerMode {
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onItemRushScore(id, pts, kind),
       onEvent: (e) => this.#onItemRushEvent(e),
-      teamOf: (id) => this.players.get(id)?.team ?? null,
+      teamOf: (id) => this.players.get(id)?.team || null,
     });
 
     // 第 4 层：雷霆龙骑士 · 双船伤害竞速（复用 Boss 实体，不接管 BossMode）
@@ -236,7 +288,7 @@ export class SkyTowerMode {
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onDefenseScore(id, pts, kind),
       onEvent: (e) => this.#onDefenseEvent(e),
-      teamOf: (id) => this.players.get(id)?.team ?? null,
+      teamOf: (id) => this.players.get(id)?.team || null,
     });
 
     // 第 7 层：缩圈 · 累计里程竞速（跑得多者胜，掉下去扣里程再抓回圈内）
@@ -250,39 +302,43 @@ export class SkyTowerMode {
       onToast: (m) => this.onToast(m),
       onScore: (id, pts, kind) => this.#onShrinkScore(id, pts, kind),
       onEvent: (e) => this.#onShrinkEvent(e),
-      teamOf: (id) => this.players.get(id)?.team ?? null,
+      teamOf: (id) => this.players.get(id)?.team || null,
       isAi: (id) => !!this.players.get(id)?.ai,
     });
 
-    // 第 8 层：水晶攻防（撞碎对方水晶 / 泡泡炸弹 / 道具箱）
-    this.crystal = new SkyTowerCrystalRun(this.scene, {
+    // 第 8 层：云端射击馆（第一人称 · 固定射击台 · 天空打靶）
+    this.drop = new SkyTowerDropRun(this.scene, {
+      deferVisuals: true,
+      myId: this.myId,
+      isHost: this.isHost,
+      solo: this.solo,
+      fx: this.fx,
+      camera: this.camera,
+      canvas: this.canvas,
+      net: { send: (msg) => this.#netEvent(msg) },
+      onToast: (m) => this.onToast(m),
+      onScore: (id, pts, kind) => this.#onDropScore(id, pts, kind),
+      onEvent: (e) => this.#onDropEvent(e),
+      // 掉下去先播人物坠落动画，再由 Mode 统一复活（不再原地瞬移）
+      onFootFall: (id, boat, respawn) => this.#beginFootFall(id, boat, respawn),
+      teamOf: (id) => this.players.get(id)?.team || null,
+      isAi: (id) => !!this.players.get(id)?.ai,
+    });
+
+    // 第 9 层：断桥环跑（人物 · 追尾视角 · GLB 浮空环道）
+    this.bridge = new SkyTowerBridgeRun(this.scene, {
+      deferVisuals: true,
       myId: this.myId,
       isHost: this.isHost,
       solo: this.solo,
       fx: this.fx,
       net: { send: (msg) => this.#netEvent(msg) },
       onToast: (m) => this.onToast(m),
-      onScore: (id, pts, kind) => this.#onCrystalScore(id, pts, kind),
-      onEvent: (e) => this.#onCrystalEvent(e),
-      sideOf: (id) => this.#sideOf(id),
+      onScore: (id, pts, kind) => this.#onBridgeScore(id, pts, kind),
+      onEvent: (e) => this.#onBridgeEvent(e),
+      onFootFall: (id, boat, respawn) => this.#beginFootFall(id, boat, respawn),
+      teamOf: (id) => this.players.get(id)?.team || null,
       isAi: (id) => !!this.players.get(id)?.ai,
-      colliders: this.arena.shoreColliders,
-    });
-
-    // 第 9 层：涂地竞速（船尾自动留色 / 网格归属 / 撞人断笔）
-    this.paint = new SkyTowerPaintRun(this.scene, {
-      myId: this.myId,
-      isHost: this.isHost,
-      solo: this.solo,
-      fx: this.fx,
-      net: { send: (msg) => this.#netEvent(msg) },
-      onToast: (m) => this.onToast(m),
-      onScore: (id, pts, kind) => this.#onPaintScore(id, pts, kind),
-      onEvent: (e) => this.#onPaintEvent(e),
-      sideOf: (id) => this.#sideOf(id),
-      isAi: (id) => !!this.players.get(id)?.ai,
-      invulnOf: (id) => this.players.get(id)?.invuln || 0,
-      colliders: this.arena.shoreColliders,
     });
 
     // 第 10 层：加冕仪式（抢皇冠 / 加冕区读条）
@@ -296,6 +352,7 @@ export class SkyTowerMode {
       onScore: (id, pts, kind) => this.#onCrownScore(id, pts, kind),
       onEvent: (e) => this.#onCrownEvent(e),
       sideOf: (id) => this.#sideOf(id),
+      teamMode: this.teamMode,
       isAi: (id) => !!this.players.get(id)?.ai,
       invulnOf: (id) => this.players.get(id)?.invuln || 0,
       colliders: this.arena.shoreColliders,
@@ -311,15 +368,20 @@ export class SkyTowerMode {
     this.fightTime = 0;          // fight 阶段累计时间（结算/榜单用）
     // 2026-11-27 逐层赛制：一层一局（等待全员 → 规则过场 → 60s 比赛 → 清场开门）。
     // 升降光柱按层独立，只有当前层比赛结束时才开。
-    this.layerIndex = 0;
+    this.layerIndex = this.startLayer;
+    this.floorArt = new SkyTowerFloorArt(this.scene, this.startLayer);
+    this.thunderFestival = new ThunderFestival(this.scene, this.thunder);
+    this.layerReceipt = null;
+    this.previewBeat = false;
+    this.#preloadLayers(this.startLayer);
+    // 第 8/9 层进入人物模式时记录当前层（-1 = 船模式）
+    this.footLayer = -1;
+    // 客机：本层固定出生点是否已经摆过（防止重复广播把玩家反复瞬移）
+    this.footSpawnedLayer = -1;
     this.layerPhase = 'wait';     // wait | cutscene | round | travel | done
-    // 客机专用：上一份「房主权威」的层 / 阶段。
-    // 阶段切换必须只认这条线，不能拿本地 layerPhase 判断 —— 本地过场兜底会提前
-    // 把 layerPhase 改成 round，随后迟到的 cutscene 广播就会被误判成「本局结束」，
-    // 提前清场（足球变 dead / 升降梯提前点亮）。
+    // 客机专用：上一份房主确认的楼层和阶段。
     this.hostLayer = null;
     this.hostLayerPhase = null;
-    this.hostLeftSeen = R.LAYER_ROUND;
     this.layerTimeLeft = R.LAYER_ROUND;
     this.layerWaitLeft = R.LAYER_WAIT;
     this.cutsceneLeft = 0;
@@ -335,6 +397,10 @@ export class SkyTowerMode {
     this.lastLayerShown = 0;
     this.footNet = 0;             // 球位姿广播的节流计时（15Hz）
     this._cardTimer = null;
+    // 终局荣耀光球演出：金球从神像双手飞向总分冠军；期间冻结船只，演完才弹结算
+    this.gloryFlights = [];
+    this.gloryCutT = 0;
+    this.gloryCutStarted = false;
 
     this.camPos = new THREE.Vector3();
     this.camLook = new THREE.Vector3();
@@ -355,11 +421,16 @@ export class SkyTowerMode {
     // 第 3 层还要用 1/2/3 放道具：天梯里 W 是油门，不能照搬道具赛的 Q/W/E
     // （Input.itemMode 一开，W 就被道具槽吞掉，油门直接没了）。
     this.dashQueued = false;
+    this.attackQueued = false;
     this.itemQueued = -1;
     this._onKeyDown = (e) => {
       if (e.repeat) return;
       if (e.code === 'KeyK' || e.key === 'k' || e.key === 'K') {
         this.dashQueued = true;
+        return;
+      }
+      if (e.code === 'KeyJ' || e.key === 'j' || e.key === 'J') {
+        this.attackQueued = true;
         return;
       }
       const slot = { Digit1: 0, Digit2: 1, Digit3: 2, Numpad1: 0, Numpad2: 1, Numpad3: 2 }[e.code];
@@ -378,23 +449,28 @@ export class SkyTowerMode {
     // 注意要遍历 boats 而不是 ids：ids 只取前 3/6 人，多出来的真人艇同样需要
     // skyLayer 作为「天梯艇」标记，否则它上楼后快照 y 会被 Boat 当成普通高度丢掉。
     let spawnIndex = 0;
+    const startL = this.startLayer;
     for (const [id, boat] of this.boats) {
       if (!boat) continue;
-      const s = this.#spawnTransform(id, spawnIndex++);
-      boat.pos.set(s.x, layerY(0) + 0.4, s.z);
+      const s = startL === 0
+        ? this.#spawnTransform(id, spawnIndex++)
+        : this.#startLayerSpawn(spawnIndex++, startL);
+      boat.pos.set(s.x, layerY(startL) + 0.4, s.z);
       boat.heading = s.heading;
       boat.vel.set(0, 0, 0);
-      boat.skyLayer = 0;
-      boat.diveTargetY = layerY(0) + 0.4;
+      boat.skyLayer = startL;
+      boat.diveTargetY = layerY(startL) + 0.4;
       boat.waveJumpEnabled = false;
       boat.waveLaunchEnabled = false;
+      const p = this.players.get(id);
+      if (p) p.layer = startL;
     }
 
     this.hud = {};
     this.#syncHud();
-    // 第一层的天气立刻生效（第 0 层 = 大厅选的天气，通常和 Game 已套过的同一套，
-    // Game 那边会按 id 判重跳过重复的 env.setWeather）
-    this.#applyLayerWeather(0);
+    // 起始层天气立刻生效（练习模式可能直接从第 8/9 层开局）
+    if (startL === R.CROWN.LAYER) this.#hideTopLayerSpire();
+    this.#applyLayerWeather(startL);
   }
 
   /**
@@ -469,12 +545,12 @@ export class SkyTowerMode {
   #spawnAllCargo() {
     for (let layer = 0; layer < R.LAYER_SPAWN.length; layer++) {
       // 第 1 层水球赛、第 2 层送包子、第 3 层道具箱、第 4 层打 BOSS、
-      // 第 5 层躲雷、第 6 层塔防、第 7 层缩圈：这些层都有自己的主角，运货那套货物一律不刷
+      // 第 5 层躲雷、第 6 层塔防、第 7 层缩圈、第 8/9 层人物小游戏：这些层都有自己的主角，运货那套货物一律不刷
       if (layer === R.FOOTBALL.LAYER || layer === R.DELIVER.LAYER
         || layer === R.ITEMRUSH.LAYER || layer === R.BOSSRUSH.LAYER
         || layer === R.THUNDER.LAYER || layer === R.DEFENSE.LAYER
-        || layer === R.SHRINK.LAYER || layer === R.CRYSTAL.LAYER
-        || layer === R.PAINT.LAYER || layer === R.CROWN.LAYER) continue;
+        || layer === R.SHRINK.LAYER || layer === R.DROP.LAYER
+        || layer === R.BRIDGE.LAYER || layer === R.CROWN.LAYER) continue;
       const cfg = R.LAYER_SPAWN[layer];
       R.CARGO_TYPES.forEach((type, ti) => {
         for (let k = 0; k < (cfg.counts[ti] || 0); k++) this.#spawnOneCargo(type, layer);
@@ -559,13 +635,11 @@ export class SkyTowerMode {
       }
       const art = iconSrc(TOWER_LAYER_ICON_KEYS[shown] || SKY_TOWER_ICON.mode);
       const parts = String(info.rule || '').split(/\s*[·•]\s*/).filter(Boolean);
-      const r1 = parts[0] || '';
-      const r2 = parts[1] || '冲刺';
       const name = String(info.name || '');
       const long = [...name].length >= 5;
       // 规则两格并排各只有 ~230 单位宽：第 3/5 层这种长句会直接顶出卡片
       // （"棋盘落雷"就是这样溢出的）。超过 9 个字就改成整行竖排，并允许换行。
-      const ruleStacked = [r1, r2].some((t) => [...String(t)].length > 9);
+      const ruleStacked = parts.length !== 2 || parts.some((t) => [...t].length > 9);
       const starPos = [
         'left:calc(16 * var(--ru));top:calc(16 * var(--ru))',
         'right:calc(16 * var(--ru));top:calc(16 * var(--ru))',
@@ -584,13 +658,12 @@ export class SkyTowerMode {
         `<div class="badge"><i></i><span>第 ${shown + 1} / ${layerCount()} 层</span><i></i></div>`,
         `<h1 class="title${long ? ' long' : ''}">${cardEsc(name)}</h1>`,
         `<div class="rules${ruleStacked ? ' stacked' : ''}">`,
-        `<div class="rcell"><span class="ic">${art ? `<img src="${art}" alt="">` : ''}</span><span class="tx">${cardEsc(r1)}</span></div>`,
-        `<div class="rcell"><span class="kbd">K</span><span class="tx">${cardEsc(r2)}</span></div>`,
+        ...parts.map((rule, index) => `<div class="rcell"><span class="ic">${index === 0 && art ? `<img src="${art}" alt="">` : '<span aria-hidden="true">◆</span>'}</span><span class="tx">${cardEsc(rule)}</span></div>`),
         '</div>',
         `<div class="timer"><b>${R.LAYER_ROUND}</b></div>`,
         `<div class="segs">${segs}</div>`,
-        `<button class="cta" type="button">${review ? '返回本层' : '开始挑战'}</button>`,
-        '<div class="nav-hint">← → 切换层 · R 重看规则 · K 冲刺</div>',
+        `<button class="cta" type="button">${review ? '返回本层' : this.isHost || this.solo ? '开始挑战' : '收起规则'}</button>`,
+        '<div class="nav-hint">← → 切换楼层 · R 重看规则</div>',
         '</div></div>',
         '<button class="nav-btn l" type="button" aria-label="上一层">‹</button>',
         '<button class="nav-btn r" type="button" aria-label="下一层">›</button>',
@@ -624,14 +697,15 @@ export class SkyTowerMode {
       void el.offsetWidth;
       el.classList.add('show');
       if (this._cardTimer) clearTimeout(this._cardTimer);
-      this._cardTimer = setTimeout(() => this.#hideLayerCard(),
-        (review ? 5 : R.LAYER_CUTSCENE) * 1000);
+      this._cardTimer = review ? setTimeout(() => this.#hideLayerCard(), 5000) : null;
       this.#showLayerBanner(layer);
     } catch { /* 无 DOM 环境（探针）忽略 */ }
   }
 
   #hideLayerCard() {
     try {
+      if (this._cardTimer) clearTimeout(this._cardTimer);
+      this._cardTimer = null;
       const el = document.getElementById('tower-layer-card');
       if (el) el.classList.remove('show');
       this._cardPreviewLayer = null;
@@ -672,15 +746,485 @@ export class SkyTowerMode {
   // ---------------------------------------------------------------- 接口：对齐 BossMode
 
   canControl() {
-    // 规则过场期间镜头在环绕本层，暂时交给自动镜头；其余 fight 阶段正常操作
-    return this.phase === 'fight' && this.layerPhase !== 'cutscene' && !this.finished;
+    // 规则过场期间镜头在环绕本层，暂时交给自动镜头；其余 fight 阶段正常操作。
+    // 终局金球演出（gloryCutT>0）是过场：锁输入，船一律不许动。
+    return this.phase === 'fight' && this.layerPhase !== 'cutscene'
+      && (this.isHost || this.solo || this.layerPhase !== 'wait')
+      && !this.finished && this.gloryCutT <= 0;
   }
 
   /** 冲刺改写输入；同时每帧把船钉在当前平台高度（浮空物理的关键） */
   driveBoat(dt, rawInput) {
     if (!this.localBoat) return rawInput;
+    const p = this.players.get(this.myId);
+    // 第 8/9 层：人物模式接管移动（WASD + Space 跳 + J 挥击 + K 短冲）
+    if (p && this.#isFootLayer(p.layer) && this.layerPhase === 'round' && this.phase === 'fight') {
+      return this.#footLocalInput(p, this.localBoat, rawInput, dt);
+    }
     this.#driveOne(this.localBoat, this.myId, dt, rawInput);
     return rawInput;
+  }
+
+  // ---------------------------------------------------------------- 第 8/9 层：人物模式
+
+  #isFootLayer(layer) {
+    return layer === R.DROP.LAYER || layer === R.BRIDGE.LAYER;
+  }
+
+  #footCfg(layer) {
+    return layer === R.BRIDGE.LAYER ? R.BRIDGE : R.DROP;
+  }
+
+  #footLayerDeck(layer) {
+    return layerY(layer) + 0.30;
+  }
+
+  /**
+   * 起跳条件：只有「双脚确实站在甲板上」才允许起跳。
+   * 脚掌一旦离开甲板（缺口 / 伸缩板收起 / 被风车推出跑道），哪怕脚底还停在
+   * 板面高度、还没沉下去，空格也必须立即失效 —— 这就是 Unity `isGrounded`、
+   * Godot `is_on_floor()` 的通行口径。否则在坠落状态下起跳，角色会从板下
+   * 顶回板面、穿过甲板模型再掉下去（第 9 层断桥穿模 bug）。
+   */
+  #footCanJump(p, boat) {
+    if (!boat || p.footAirborne) return false;
+    if (p.footY < -0.02 || p.footY > 0.02) return false;
+    if (p.footVy > 0.01) return false;
+    if (p.layer === R.BRIDGE.LAYER && this.bridge) {
+      return this.bridge.isSupported(boat.pos.x, boat.pos.z);
+    }
+    return true;
+  }
+
+  /** 本地人物输入：和赛艇层一样用「相机屏幕方向」操控，镜头保持普通追尾视角 */
+  #footLocalInput(p, boat, rawInput, dt) {
+    // 正在坠落：操控锁死，人物由 #updateFootFall 单独推进
+    if (p.footFalling) return { throttle: 0, steer: 0, drift: false, nitro: false, worldMag: 0 };
+    const C = this.#footCfg(p.layer);
+    boat.diveTargetY = layerY(p.layer) + 0.4;
+    boat.speedMul = 1;
+
+    // 第 8 层：固定射击台，不移动 / 不跳 / 不冲刺。
+    // 鼠标瞄准与射击由 DropRun 自己监听画布；这里只保留 J 作为备用射击键。
+    if (p.layer === R.DROP.LAYER) {
+      this.dashQueued = false;
+      if (this.attackQueued) {
+        this.attackQueued = false;
+        if ((p.footStun || 0) <= 0) this.drop?.fire(this.myId);
+      }
+      return { throttle: 0, steer: 0, drift: false, nitro: false, worldMag: 0 };
+    }
+
+    const keys = this.input?.keys;
+    const stunned = (p.footStun || 0) > 0;
+    let throttle = stunned ? 0 : (rawInput?.throttle || 0);
+    let steer = stunned ? 0 : (rawInput?.steer || 0);
+    if (!this.canControl()) { throttle = 0; steer = 0; }
+
+    // 跳跃
+    if (!stunned && keys?.has?.(' ') && p.footJumpCd <= 0 && this.#footCanJump(p, boat)) {
+      p.footVy = C.JUMP_VY;
+      p.footJumpCd = 0.55;
+      this.#playFootAction(p.id, 'jump');
+      this.fx?.play?.('jump', boat.pos.x, boat.pos.y, boat.pos.z, 0.8);
+    }
+    // K 短冲
+    if (this.dashQueued) {
+      this.dashQueued = false;
+      if (!stunned && p.footDashCd <= 0) {
+        p.footDashT = C.DASH_TIME;
+        p.footDashCd = C.DASH_CD;
+        this.fx?.play?.('nitro', boat.pos.x, boat.pos.y + 0.6, boat.pos.z, 0.9);
+      }
+    }
+    // J：第 9 层没有可挥的东西，直接消耗掉，避免切层后残留
+    if (this.attackQueued) this.attackQueued = false;
+
+    // 屏幕上方 = 相机水平前方 f；屏幕左 = (fz, -fx)。
+    // Input 的 steer：A/← 为 +1（左），D/→ 为 -1（右）。
+    let fx = 0;
+    let fz = 1;
+    if (this.camera) {
+      this.camera.getWorldDirection(CAM_FWD);
+      CAM_FWD.y = 0;
+      const cl = Math.hypot(CAM_FWD.x, CAM_FWD.z);
+      if (cl > 1e-4) {
+        fx = CAM_FWD.x / cl;
+        fz = CAM_FWD.z / cl;
+      }
+    } else if (boat) {
+      // 相机没就绪时退化到角色朝向，避免开局按 W 不动
+      fx = Math.sin(boat.heading);
+      fz = Math.cos(boat.heading);
+    }
+    const mx = fx * throttle + fz * steer;
+    const mz = fz * throttle - fx * steer;
+    const len = Math.hypot(mx, mz);
+    if (len < 0.01) return { throttle: 0, steer: 0, drift: false, nitro: false, worldMag: 0 };
+    const wx = mx / len;
+    const wz = mz / len;
+    const maxSpd = boat.def?.maxSpeed || 34;
+    const dash = p.footDashT > 0 ? C.DASH_MUL : 1;
+    return {
+      throttle: 0, steer: 0, drift: false, nitro: false,
+      worldX: wx, worldZ: wz,
+      worldMag: Math.min(1, (C.FOOT_SPEED * dash) / Math.max(1, maxSpd)),
+    };
+  }
+
+  #footAiInput(id, boat) {
+    const p = this.players.get(id);
+    if (!p || !boat) return { throttle: 0, steer: 0, drift: false, nitro: false };
+    if (p.footFalling) return { throttle: 0, steer: 0, drift: false, nitro: false };
+    const C = this.#footCfg(p.layer);
+    boat.diveTargetY = layerY(p.layer) + 0.4;
+    // 第 8 层：AI 站桩，开枪由 DropRun 在房主侧统一模拟
+    if (p.layer === R.DROP.LAYER) {
+      return { throttle: 0, steer: 0, drift: false, nitro: false };
+    }
+    let target = null;
+    if (p.layer === R.BRIDGE.LAYER) {
+      target = this.bridge?.aiTarget(boat, id) || null;
+      // AI 也会跳缺口：隔一会儿起跳，空中可以跨过 1 米多的缺口；
+      // 和玩家同口径——只有站在甲板上才允许起跳，坠落后不会再从空中弹起来。
+      if (p.footJumpCd <= 0 && this.#footCanJump(p, boat) && Math.random() < 0.02) {
+        p.footVy = C.JUMP_VY;
+        p.footJumpCd = 0.6;
+        this.#playFootAction(id, 'jump');
+      }
+    }
+    if (!target) return { throttle: 0, steer: 0, drift: false, nitro: false };
+    const dx = target.x - boat.pos.x;
+    const dz = target.z - boat.pos.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.4) return { throttle: 0, steer: 0, drift: false, nitro: false };
+    const maxSpd = boat.def?.maxSpeed || 34;
+    return {
+      throttle: 0, steer: 0, drift: false, nitro: false,
+      worldX: dx / len, worldZ: dz / len,
+      worldMag: Math.min(1, C.FOOT_SPEED / Math.max(1, maxSpd)),
+    };
+  }
+
+  /**
+   * 统一设置「当前人物层」，负责进入 / 离开人物模式。
+   *
+   * 房主在 `#beginLayer` 调用；客机必须在 `#applyLayerState` 也调用一次 ——
+   * 2026-12-08 用户实测：加入房间的一方第 8/9 层始终留在赛艇视角，
+   * 看不到第一人称射击台，也看不到断桥，就是因为客机从未设置 footLayer。
+   */
+  #setFootLayer(layer) {
+    const want = this.#isFootLayer(layer) ? layer : -1;
+    if (this.footLayer === want) return;
+    if (this.footLayer >= 0) {
+      for (const id of this.players.keys()) this.#exitFootFor(id);
+      this.attackQueued = false;
+      if (this.camera) this.camera.up.set(0, 1, 0);
+    }
+    if (want < 0) this.footSpawnedLayer = -1;
+    this.footLayer = want;
+  }
+
+  /** 进入人物模式：摘角色、藏赛艇 */
+  #enterFootFor(id, layer) {
+    const p = this.players.get(id);
+    const boat = this.boats.get(id);
+    if (!p || !boat || p.footOn) return;
+    p.footOn = true;
+    p.footY = 0;
+    p.footVy = 0;
+    p.footJumpCd = 0;
+    p.footDashT = 0;
+    p.footDashCd = 0;
+    p.footStun = 0;
+    p.footDetached = false;
+    p.footFalling = false;
+    p.footFall = null;
+    p.footAirborne = false;
+    // 人物层镜头更慢：CameraRig 读到这个标记会降低转向速率
+    boat.camFoot = true;
+    boat.speedMul = 1;
+    // 角色模型可能比开局晚到（练习模式直达第 8 层时尤其明显）：
+    // 先保持赛艇可见，等 rig.loaded 后再摘人藏船，避免出现"看不见的人"。
+    this.#attachFootRig(id, layer);
+  }
+
+  /** 角色模型就绪后摘下来放到甲板；未就绪时下一帧继续尝试 */
+  #attachFootRig(id, layer) {
+    const p = this.players.get(id);
+    const boat = this.boats.get(id);
+    const rig = this.characterRigs.get(id);
+    if (!p?.footOn || !boat || p.footDetached || !rig?.loaded) return;
+    p.footDetached = true;
+    rig.basePose = 'standStill';
+    rig.detachToWorld(boat.pos.x, this.#footLayerDeck(layer), boat.pos.z, boat.heading, 2.1);
+    rig.setSpeed(1);
+    rig.play('standStill', { fade: 0.1 });
+    // 第 8 层是第一人称：本地玩家隐藏自己的角色，远端玩家照常显示
+    if (rig.root) rig.root.visible = !(layer === R.DROP.LAYER && id === this.myId);
+    boat.setVisible?.(false);
+  }
+
+  /** 退出人物模式：赛艇复原、角色回驾驶座 */
+  #exitFootFor(id) {
+    const p = this.players.get(id);
+    const boat = this.boats.get(id);
+    if (!p?.footOn || !boat) return;
+    p.footOn = false;
+    p.footY = 0;
+    p.footVy = 0;
+    p.footStun = 0;
+    p.footDetached = false;
+    p.footFalling = false;
+    p.footFall = null;
+    p.footAirborne = false;
+    boat.camFoot = false;
+    boat.setVisible?.(true);
+    const rig = this.characterRigs.get(id);
+    if (rig?.loaded) {
+      // 坠落途中被强制换层：把翻滚姿态清掉，否则回驾驶座会歪着
+      if (rig.root) {
+        rig.root.rotation.x = 0;
+        rig.root.rotation.z = 0;
+        rig.root.visible = true;
+      }
+      if (this.camera) this.camera.up.set(0, 1, 0);
+      const seat = BOAT_DRIVER_SEATS[boat.def?.id];
+      boat.onModelReady?.((root) => rig.attachTo(root, seat));
+      rig.basePose = 'sit';
+      rig.setSpeed(1);
+      rig.play('sit', { fade: 0.2 });
+    }
+  }
+
+  /** 每帧推进人物高度 / 动画 / 塔柱推离；进入/退出也在这里兜底 */
+  #updateFoot(dt) {
+    if (this.footLayer < 0) {
+      // 不在人物层：清掉 J 的排队，避免下次进第 8 层时凭空挥一刀
+      this.attackQueued = false;
+      return;
+    }
+    const layer = this.footLayer;
+    const C = this.#footCfg(layer);
+    for (const [id, p] of this.players) {
+      if (p.layer !== layer) { if (p.footOn) this.#exitFootFor(id); continue; }
+      if (!p.footOn) this.#enterFootFor(id, layer);
+      else if (!p.footDetached) this.#attachFootRig(id, layer);
+      const boat = this.boats.get(id);
+      if (!boat) continue;
+      // 坠落中：输入已锁，单独推进自由落体 + 骨骼动作，播完再复活
+      if (p.footFall) { this.#updateFootFall(dt, id, p); continue; }
+      p.footJumpCd = Math.max(0, p.footJumpCd - dt);
+      p.footDashCd = Math.max(0, p.footDashCd - dt);
+      p.footDashT = Math.max(0, p.footDashT - dt);
+      p.footStun = Math.max(0, p.footStun - dt);
+      // 第 9 层 Kill-plane：脚下没有支撑就真的往下掉，
+      // 掉到甲板以下 KILL_DEPTH 才触发坠落/复活；空中不按角度瞬判。
+      // 只对本地玩家 / 房主 AI 生效，远端玩家由他们自己的客户端判定。
+      const canDrop = !!this.bridge && layer === R.BRIDGE.LAYER
+        && (id === this.myId || (this.isHost && p.ai));
+      const supported = !this.bridge || layer !== R.BRIDGE.LAYER
+        || this.bridge.isSupported(boat.pos.x, boat.pos.z);
+      // 掉落判定口径（对齐 Unity/Godot/UE 角色控制器的通行做法）：
+      //   每帧只问「当前脚掌下方有没有甲板」——有就站住/落地，没有就真下坠，
+      //   掉到 KILL_DEPTH 才触发坠落演出。不看历史位置、不看累计离板时间。
+      //   跳跃滞空（footY>0）是正常物理，不是「离开甲板」：跳过缝隙后落到板上
+      //   必须照常站住。上一版把任何一帧 !supported 都永久锁死，才导致一跳就掉。
+      if (canDrop && !supported && p.footY <= 0) p.footAirborne = true;
+      // 重力每帧都施加：跳跃上升、滞空、坠落都靠它，落地由下面的 snap 收住。
+      p.footVy -= C.GRAVITY * dt;
+      p.footY += p.footVy * dt;
+      // 落地：脚下有甲板 + 正在下落 + 脚底不高于板面 + 没被「无支撑下坠」锁住。
+      // 不设 snap 深度阈值：只要板还在脚下就该站住（Godot floor_snap 的语义），
+      // 高速落地一帧穿透多深都能接住，不会误判成掉下去。
+      if (!p.footAirborne && supported && p.footVy <= 0 && p.footY <= 0) {
+        p.footY = 0;
+        p.footVy = 0;
+      }
+      if (canDrop && p.footY < -R.BRIDGE.KILL_DEPTH) {
+        this.bridge.noteFall(id, boat, true);
+        continue;
+      }
+      boat.diveTargetY = layerY(layer) + 0.4;
+      // 中央水晶塔柱 + 第 9 层 GLB 旗门立柱：人物也一样不能穿进去
+      const d = Math.hypot(boat.pos.x, boat.pos.z);
+      const minR = R.SPIRE_R + 0.6;
+      if (d > 0.001 && d < minR && (id === this.myId || (this.isHost && p.ai))) {
+        boat.pos.x = (boat.pos.x / d) * minR;
+        boat.pos.z = (boat.pos.z / d) * minR;
+      }
+      if (this.bridge && layer === R.BRIDGE.LAYER
+        && (id === this.myId || (this.isHost && p.ai))) {
+        this.bridge.resolveFootCollision(boat);
+      }
+      const rig = this.characterRigs.get(id);
+      if (!rig?.loaded || !p.footDetached) continue;
+      rig.follow(boat.pos.x, this.#footLayerDeck(layer) + p.footY, boat.pos.z, boat.heading);
+      if (rig.onceAction) continue;
+      const spd = Math.hypot(boat.vel.x, boat.vel.y);
+      const pose = spd > C.FOOT_SPEED * 0.62 ? 'run' : spd > 0.7 ? 'walk' : 'standStill';
+      if (rig.basePose !== pose) rig.basePose = pose;
+      rig.setSpeed(Math.min(1.7, Math.max(0.6, spd / 4.2)));
+      if (rig.currentKey !== pose) rig.play(pose, { fade: 0.12 });
+    }
+  }
+
+  #playFootAction(id, key) {
+    const rig = this.characterRigs.get(id);
+    if (!rig?.loaded) return;
+    try { rig.play(key, { once: true, fade: 0.08 }); } catch { /* 动画缺失不影响玩法 */ }
+  }
+
+  /**
+   * 人物掉出平台/跑道：和赛艇落水同口径，先播坠落演出再复活。
+   * 扣分仍由第 8/9 层模块在房主侧结算，这里只负责「骨骼动作 + 物理 + 回场」。
+   * respawn 由模块给：第 8 层回中心安全圈，第 9 层回上一个检查点。
+   */
+  #beginFootFall(id, boat, respawn) {
+    const p = this.players.get(id);
+    if (!p || p.footFall) return;
+    const layer = p.layer | 0;
+    // 只有当前正在跑的人物层才播坠落，防止旧层事件在换层后触发
+    if (!this.#isFootLayer(layer) || this.footLayer !== layer) return;
+    const b = boat || this.boats.get(id);
+    const deck = this.#footLayerDeck(layer);
+    const x = b ? b.pos.x : 0;
+    const z = b ? b.pos.z : 0;
+    p.footFalling = true;
+    p.footFall = {
+      t: 0,
+      layer,
+      x, z,
+      // Kill-plane 真坠落时脚底已经在甲板下，继续从当前高度往下演，不要瞬移回台面
+      y: deck + (p.footY || 0),
+      // 沿出界瞬间的水平速度继续飞一段，再自由落体
+      vx: b ? b.vel.x : 0,
+      vz: b ? b.vel.y : 0,
+      vy: p.footVy < 0 ? Math.max(-6, p.footVy) : 1.6,
+      spin: Math.random() < 0.5 ? -1 : 1,
+      heading: b ? b.heading : 0,
+      respawn: respawn || { x: 0, z: 0, heading: 0 },
+    };
+    p.footY = 0;
+    p.footVy = 0;
+    p.footOffT = 0;
+    p.footAirborne = false;
+    if (b) {
+      b.vel.set(0, 0);
+      b.vy = 0;
+      b.speed = 0;
+      // 船体留在台边当"坠落原点"，镜头不会跟着人物一起栽下去；
+      // 人物 rig 单独往台外掉，1.35 秒后再把船瞬移回安全点。
+      b.diveTargetY = layerY(layer) + 0.4;
+    }
+    const rig = this.characterRigs.get(id);
+    if (rig?.loaded) {
+      if (rig.root) { rig.root.rotation.x = 0; rig.root.rotation.z = 0; }
+      // 第 8 层第一人称：本地角色平时隐藏，只有坠落演出时临时显示
+      if (rig.root && layer === R.DROP.LAYER && id === this.myId) rig.root.visible = true;
+      // 现有动作里 death 最像「失去平衡摔下去」；缺这个槽时 CharacterRig 会退到 hit。
+      rig.basePose = 'death';
+      try { rig.play('death', { once: true, hold: true, fade: 0.1 }); } catch { /* 缺动作不影响 */ }
+    }
+    this.fx?.play?.('hit', x, this.#footLayerDeck(layer) + 1.0, z, 0.9);
+  }
+
+  #updateFootFall(dt, id, p) {
+    const f = p.footFall;
+    if (!f) return;
+    f.t += dt;
+    // 空气阻力很小：保留一点出界惯性，但不会飞几十米
+    f.vx *= Math.exp(-0.9 * dt);
+    f.vz *= Math.exp(-0.9 * dt);
+    f.vy -= FOOT_FALL_GRAVITY * dt;
+    f.x += f.vx * dt;
+    f.z += f.vz * dt;
+    f.y += f.vy * dt;
+    const rig = this.characterRigs.get(id);
+    if (rig?.loaded) {
+      rig.follow(f.x, f.y, f.z, f.heading);
+      // 翻滚：绕角色横轴前倾 + 一点侧倾，和自由落体重力方向一起读起来更自然
+      if (rig.root) {
+        rig.root.rotation.x = -Math.min(1.15, f.t * 2.1);
+        rig.root.rotation.z = f.spin * Math.min(0.75, f.t * 1.5);
+      }
+    }
+    if (f.t >= FOOT_FALL_TIME) this.#finishFootFall(id, p);
+  }
+
+  #finishFootFall(id, p) {
+    const f = p.footFall;
+    if (!f) return;
+    const C = this.#footCfg(f.layer);
+    const b = this.boats.get(id);
+    const spawn = f.respawn || { x: 0, z: 0, heading: 0 };
+    const y = layerY(f.layer) + 0.4;
+    if (b) {
+      b.pos.set(spawn.x, y, spawn.z);
+      b.prevPos.copy(b.pos);
+      b.vel.set(0, 0);
+      b.vy = 0;
+      b.speed = 0;
+      // 坠落前被风车扇飞留下的硬直/角速度必须清掉，否则复活后会「被什么碰了一下」
+      // 一样继续往跑道外滑（用户 2026-12-06 反馈的复活 bug）。
+      b.stunTimer = 0;
+      b.angVel = 0;
+      b.heading = Number.isFinite(spawn.heading) ? spawn.heading : 0;
+      b.airborne = false;
+      b.diveTargetY = y;
+    }
+    p.footFall = null;
+    p.footFalling = false;
+    p.footY = 0;
+    p.footVy = 0;
+    p.footAirborne = false;
+    // 第 9 层复活只做短暂顿挫；旧的 2.5 秒操作锁会让人以为「人物动不了」
+    p.footStun = Math.max(p.footStun || 0, C.RESPAWN_STUN ?? C.RESPAWN_LOCK);
+    p.invuln = Math.max(p.invuln || 0, 1.2);
+    const rig = this.characterRigs.get(id);
+    if (rig?.loaded) {
+      if (rig.root) { rig.root.rotation.x = 0; rig.root.rotation.z = 0; }
+      rig.basePose = 'standStill';
+      try { rig.play('standStill', { fade: 0.15 }); } catch { /* 缺动作不影响 */ }
+      if (p.footDetached) rig.follow(spawn.x, this.#footLayerDeck(f.layer), spawn.z, b?.heading || 0);
+      // 第 8 层第一人称：复活后重新隐藏本地角色
+      if (rig.root && f.layer === R.DROP.LAYER && id === this.myId) rig.root.visible = false;
+    }
+    if (f.layer === R.DROP.LAYER && this.camera) this.camera.up.set(0, 1, 0);
+    this.fx?.play?.('ring', spawn.x, y, spawn.z, 1.1);
+    if (id === this.myId) this.onRespawn?.();
+  }
+
+  /** 开赛时把人物摆到本层固定出生点（两端确定性一致） */
+  #placeFootSpawns(layer) {
+    const dropLayer = layer === this.drop?.layer;
+    // 第 8 层是固定射击台：按参与人数排成一条横线，必须用同一份 ids 顺序
+    const ids = dropLayer && this.ids.length ? this.ids : [...this.boats.keys()];
+    if (dropLayer) this.drop.layoutStations(ids);
+    ids.forEach((id, i) => {
+      const boat = this.boats.get(id);
+      const p = this.players.get(id);
+      if (!boat || !p) return;
+      const s = dropLayer
+        ? (this.drop.stationOf(id) || this.drop.stationSpawn(i, ids.length))
+        : this.#startLayerSpawn(i, layer);
+      // 客机可能还在等自己的爬升结算，这里直接把"人在本层"写死，
+      // 保证 #updateFoot 同一帧就能把角色摘下来（和房主 #startRound 同步）
+      p.layer = layer;
+      boat.pos.set(s.x, layerY(layer) + 0.4, s.z);
+      boat.heading = s.heading;
+      boat.vel.set(0, 0, 0);
+      boat.vy = 0;
+      boat.speed = 0;
+      p.footY = 0;
+      p.footVy = 0;
+      p.footStun = 0;
+      p.footFalling = false;
+      p.footFall = null;
+      p.footAirborne = false;
+      const rig = this.characterRigs.get(id);
+      if (rig?.root) { rig.root.rotation.x = 0; rig.root.rotation.z = 0; }
+    });
   }
 
   #driveOne(boat, id, dt, rawInput) {
@@ -720,6 +1264,12 @@ export class SkyTowerMode {
     // 第 10 层：持冠者极速 ×0.78、且不能冲刺
     if (this.crown && p.layer === R.CROWN.LAYER) {
       boat.speedMul = this.crown.isHolder(id) ? R.CROWN.HOLD_SPEED : 1;
+    }
+    // 第 3 层：持弹者小幅提速 —— 否则 1v1 时速度相同，拿弹的人永远追不上对手，
+    // 只能站着等引信烧完扣分。
+    if (this.itemRush && p.layer === R.ITEMRUSH.LAYER) {
+      const holding = this.itemRush.bomb.state === 'held' && this.itemRush.bomb.holder === id;
+      boat.speedMul = holding ? R.ITEMRUSH.HOLD_SPEED : 1;
     }
     const holdCrown = !!this.crown && p.layer === R.CROWN.LAYER && this.crown.isHolder(id);
 
@@ -765,7 +1315,9 @@ export class SkyTowerMode {
       if (!boat.liftRide) boat.diveTargetY = layerY(p.layer) + 0.4;
       return idle;
     }
-    this.#driveOne(boat, id, dt, { throttle: 1, steer: 0, drift: false, nitro: false });
+    if (!this.#isFootLayer(p.layer)) {
+      this.#driveOne(boat, id, dt, { throttle: 1, steer: 0, drift: false, nitro: false });
+    }
     // 简单 AI：逐层赛制下，只有本层正在比赛才去抢目标；比赛结束（travel）先开进升降门。
     let tx = 0, tz = 0;
     if (this.layerPhase === 'travel') {
@@ -779,6 +1331,8 @@ export class SkyTowerMode {
       }
     } else if (this.layerPhase !== 'round') {
       return idle;
+    } else if (this.#isFootLayer(p.layer)) {
+      return this.#footAiInput(id, boat, dt);
     } else if (this.football && p.layer === 0) {
       // 站到球的"自家一侧"再往前顶：比直接朝球开会少很多"把球顶进自家门"的乌龙
       const t = this.football.aiTarget(id, this.ids.indexOf(id));
@@ -788,9 +1342,9 @@ export class SkyTowerMode {
       tx = plan.x; tz = plan.z;
       if (plan.fire && this.phase === 'fight') this.deliver.fire(id, boat, this.ids.indexOf(id));
     } else if (this.itemRush && p.layer === R.ITEMRUSH.LAYER) {
-      // 道具箱大乱斗：AI 朝最近的箱子开（道具由 ItemManager 的 #aiPickItem 自己放）
-      const box = this.#nearestBox(boat);
-      if (box) { tx = box.x; tz = box.z; }
+      // 烫手山芋：自己持弹追对手传出；对手持弹追他去接；队友持弹主动让开
+      const t = this.itemRush.aiTarget(boat, id);
+      if (t) { tx = t.x; tz = t.z; }
       else {
         const foe = this.#nearestFoe(id);
         if (foe) { tx = foe.boat.pos.x; tz = foe.boat.pos.z; }
@@ -814,14 +1368,6 @@ export class SkyTowerMode {
       const t = this.shrink.aiTarget(boat);
       if (t) { tx = t.x; tz = t.z; }
       else { const foe = this.#nearestFoe(id); if (foe) { tx = foe.boat.pos.x; tz = foe.boat.pos.z; } }
-    } else if (this.crystal && p.layer === R.CRYSTAL.LAYER) {
-      // 水晶层：先吃箱子攒泡泡，再压到对方水晶
-      const t = this.crystal.aiTarget(boat, id);
-      if (t) { tx = t.x; tz = t.z; }
-    } else if (this.paint && p.layer === R.PAINT.LAYER) {
-      // 涂地层：找最近一块不是自己颜色的地盘
-      const t = this.paint.aiTarget(boat, id);
-      if (t) { tx = t.x; tz = t.z; }
     } else if (this.crown && p.layer === R.CROWN.LAYER) {
       // 加冕层：空冠去抢、别人持冠去追、自己持冠回自家加冕区
       const t = this.crown.aiTarget(boat, id);
@@ -887,8 +1433,6 @@ export class SkyTowerMode {
         if (otherId === this.myId) this.onToast('💥 被撞飞了！稳住方向');
       }
       this.fx?.play?.('hit', ob.pos.x, ob.pos.y, ob.pos.z, 1.2);
-      if (id === this.myId) this.onToast(`💥 撞掉对手 ${dropN} 件货物`);
-      if (otherId === this.myId) this.onToast(`💥 被撞掉 ${dropN} 件货物！`);
       break;
     }
   }
@@ -917,7 +1461,7 @@ export class SkyTowerMode {
         // 开场动画一结束就播第 1 层规则卡，不再先锁定赛艇视角、空等倒计时。
         // 视角在 #startRound() 里规则卡收起时才 snapTo，保证「讲解 → 进入游戏」连贯。
         this.phase = 'fight';
-        if (this.isHost || this.solo) this.#beginLayer(0);
+        if (this.isHost || this.solo) this.#beginLayer(this.startLayer);
       }
       return;
     }
@@ -927,7 +1471,7 @@ export class SkyTowerMode {
         this.phase = 'fight';
         // 倒计时结束不直接开球：先播第 1 层的规则过场（镜头环绕），再开始 60 秒比赛。
         // 客机不自己推进阶段，等房主的 towerLayer 广播。
-        if (this.isHost || this.solo) this.#beginLayer(0);
+        if (this.isHost || this.solo) this.#beginLayer(this.startLayer);
       }
       // 倒计时期间货物/球的动画照常，但不做玩法结算
       this.#updateCargoVisual(dt, elapsed);
@@ -936,8 +1480,8 @@ export class SkyTowerMode {
       this.thunder?.update(dt, []);
       this.defense?.update(dt, []);
       this.shrink?.update(dt, []);
-      this.crystal?.update(dt, []);
-      this.paint?.update(dt, []);
+      this.drop?.update(dt, []);
+      this.bridge?.update(dt, []);
       this.crown?.update(dt, []);
       return;
     }
@@ -949,12 +1493,17 @@ export class SkyTowerMode {
       this.thunder?.update(dt, []);
       this.defense?.update(dt, []);
       this.shrink?.update(dt, []);
-      this.crystal?.update(dt, []);
-      this.paint?.update(dt, []);
+      this.drop?.update(dt, []);
+      this.bridge?.update(dt, []);
       this.crown?.update(dt, []);
+      // 终局金球飞行/悬停：end 阶段继续推进，结算页弹出前收尾
+      this.#updateGloryCut(dt, elapsed);
       if (this.endTimer <= 0 && !this.finished) {
-        this.finished = true;
-        this.#finish();
+        // 结算只由房主裁决：客机若先按本地表算完再发 towerEnd，会覆盖房主的权威分数
+        if (this.isHost || this.solo) {
+          this.finished = true;
+          this.#finish();
+        }
       }
       return;
     }
@@ -971,6 +1520,8 @@ export class SkyTowerMode {
     // 只有「本层正在比赛」时才把船喂给该层小游戏；过场/等上楼/上楼途中一律空表，
     // 这样不会在规则过场里偷偷计分，也不会在上一层结算后继续刷分。
     const live = this.layerPhase === 'round' ? this.layerIndex : -1;
+    this.#updateFloorArt(live, elapsed || 0);
+    this.#updateFoot(dt);
     this.#updateCargoVisual(dt, elapsed);
     this.#updateFootball(dt, live === 0);
     this.#updateDeliver(dt, live === 1);
@@ -979,16 +1530,20 @@ export class SkyTowerMode {
     this.#updateThunder(dt, live === 4);
     this.#updateDefense(dt, live === 5);
     this.#updateShrink(dt, live === 6);
-    this.#updateCrystal(dt, live === 7);
-    this.#updatePaint(dt, live === 8);
+    this.#updateDrop(dt, live === 7);
+    this.#updateBridge(dt, live === 8);
     this.#updateCrown(dt, live === 9);
     this.#updateRespawns(dt);
     this.#watchRemoteFalls();
     this.#checkPickups();
-    this.#checkDeposit();
     // 逐层状态机：等全员 → 过场 → 比赛 → 清场开门 → 上一层
     this.#updateLayerFlow(dt);
-    if (this.timeLeft <= 0) {
+    // 客机在 done 阶段先播金球过场（房主的 towerEnd 还没到）
+    this.#updateGloryCut(dt, elapsed);
+      // 已在 end 阶段（第 10 层的金球过场正在播）时不能再把结算窗口压回 3.5s
+    if ((this.isHost || this.solo) && this.timeLeft <= 0 && this.phase !== 'end') {
+      if (this.layerPhase === 'round') this.#settleLayer(this.layerIndex);
+      this.layerPhase = 'done';
       this.phase = 'end';
       this.endTimer = R.END_TIME;
       this.#syncHud();
@@ -1007,11 +1562,33 @@ export class SkyTowerMode {
       case 4: return this.thunder;
       case 5: return this.defense;
       case 6: return this.shrink;
-      case 7: return this.crystal;
-      case 8: return this.paint;
+      case 7: return this.drop;
+      case 8: return this.bridge;
       case 9: return this.crown;
       default: return null;
     }
+  }
+
+  #updateFloorArt(live, elapsed) {
+    this.floorArt.setViewLayer(this.layerPhase === 'travel'
+      ? (this.players.get(this.myId)?.layer ?? this.layerIndex) : this.layerIndex);
+    let urgency = live >= 0 && this.layerTimeLeft <= 10 ? .75 : 0;
+    let objective;
+    if (live === R.DELIVER.LAYER && this.deliver.carrierId === this.myId) {
+      const side = this.#sideOf(this.myId);
+      objective = { x: (side === 0 ? -1 : 1) * R.DELIVER.GATE_X,
+        z: 0, radius: R.DELIVER.GATE_R * .87, color: side === 0 ? 0x7cd8ff : 0xffae77 };
+    } else if (live === R.BOSSRUSH.LAYER && this.bossRush.boss
+      && (this.isHost || this.solo ? this.bossRush.boss.staggerTimer > 0 : this.bossRush.remoteVulnerable)) {
+      const boss = this.bossRush.boss;
+      objective = { x: boss.pos.x, z: boss.pos.z, radius: 5, color: 0xffc56b };
+      urgency = .9;
+    } else if (live === R.THUNDER.LAYER && this.thunder.warnT > 0) {
+      urgency = .9;
+    } else if (live === R.SHRINK.LAYER && this.shrink.myOut) {
+      urgency = 1;
+    }
+    this.floorArt.update(this.layerIndex, elapsed, urgency, objective);
   }
 
   /** 该层所有参战者（含 AI）是否都已在平台上、没有还在升降途中 */
@@ -1026,13 +1603,28 @@ export class SkyTowerMode {
     return true;
   }
 
+  #preloadLayers(layer) {
+    for (const upcoming of [layer, layer + 1]) {
+      this.floorArt.preload(upcoming)?.catch((error) => {
+        console.warn('[skytower] 外景素材加载失败', upcoming + 1, error);
+      });
+      this.#moduleForLayer(upcoming)?.preloadVisuals?.().catch((error) => {
+        console.warn('[skytower] 楼层素材加载失败', upcoming + 1, error);
+      });
+    }
+  }
+
   /** 开始一层的规则过场（镜头环绕 + 规则卡），过场结束再开 60 秒比赛 */
   #beginLayer(layer) {
     this.layerIndex = layer;
+    this.#preloadLayers(layer);
+    // 第 8/9 层切人物模式：摘角色、藏赛艇；退出在 #endRound / 换层时恢复
+    this.#setFootLayer(layer);
     // 第 9~10 层换终局曲，其余层保持攀爬循环；startMusic 内部会淡出旧曲，不会硬切。
     try { audio.startMusic(layer >= 8 ? 'towerFinal' : 'towerAscent'); } catch { /* 音频未解锁 */ }
     this.layerPhase = 'cutscene';
     this.cutsceneLeft = R.LAYER_CUTSCENE;
+    this.previewBeat = false;
     this.layerWaitLeft = R.LAYER_WAIT;
     this.layerTimeLeft = R.LAYER_ROUND;
     this.upliftOpen = false;
@@ -1060,7 +1652,10 @@ export class SkyTowerMode {
     // 新一层正式开赛：给本层小游戏一个干净的初始状态。足球必须重置，否则
     // 上一轮遗留的 dead / resetTimer=1e9 会让客机的本地预判永久失效。
     try { mod?.startRound?.(); } catch { /* 初始状态失败不阻断开赛 */ }
+    // 人物层：开赛前把所有人摆回固定出生点，避免上一层的落点导致不公平
+    if (this.#isFootLayer(layer)) this.#placeFootSpawns(layer);
     this.#hideLayerCard();
+    this.thunderFestival.update(null);
     // 镜头从环绕位直接切回船尾，别让玩家在开赛瞬间看着镜头慢慢飞回来
     this.onCinemaEnd?.();
     const info = R.LAYER_INFO[layer] || {};
@@ -1077,27 +1672,33 @@ export class SkyTowerMode {
       mod.timeLeft = 0;
       try { mod.update(0, []); } catch { /* 结算失败不阻断开层 */ }
     }
+    this.#settleLayer(layer);
+    // 人物层结束：先把赛艇和驾驶座恢复，再清场开升降门
+    if (this.#isFootLayer(layer) && this.footLayer === layer) {
+      this.#setFootLayer(-1);
+    }
     this.#clearLayer(layer);
     const last = layer >= layerCount() - 1;
     if (last) {
       // 第 10 层没有上一层：1 分钟到直接进结算
       this.layerPhase = 'done';
       this.phase = 'end';
-      this.endTimer = R.END_TIME;
-      this.onToast('👑 最后一层结束 · 正在结算');
+      // 等金球落位和冠军定格后再打开现有结算页。
+      this.endTimer = GLORY_END_TIME;
+      this.gloryIds = this.#gloryWinnerIds();
+      this.podiumIds = this.teamMode ? this.gloryIds : this.#rankedPlayers().slice(0, 3).map((p) => p.id);
       this.#syncHud();
+      // 终局演出：神像手上的金球本体脱手，缓慢飘向总分冠军
+      this.#startGloryCut(this.gloryIds);
       if (this.isHost && !this.solo) this.#netEvent({ t: 'towerLayer', ...this.#layerState() });
       return;
     }
-    try { audio.play('tower_layer_clear', { gap: 400 }); } catch { /* 音频未解锁 */ }
+    this.#playLayerClear(layer);
     this.layerPhase = 'travel';
     this.layerWaitLeft = R.LAYER_WAIT;
     this.upliftOpen = true;
-    try { audio.play('tower_uplift_open', { gap: 400 }); } catch { /* 音频未解锁 */ }
     this.arena.setUpliftOpen(true, layer);
     this.scenery.setUpliftOpen(true, layer);
-    const info = R.LAYER_INFO[layer + 1] || {};
-    this.onToast(`⏱ 第 ${layer + 1} 层结束 · 升降门开启，前往第 ${layer + 2} 层${info.name ? ` · ${info.name}` : ''}`);
     if (this.isHost && !this.solo) {
       this.#netEvent({ t: 'towerOpen', layer });
       this.#netEvent({ t: 'towerLayer', ...this.#layerState() });
@@ -1110,6 +1711,13 @@ export class SkyTowerMode {
     if (mod?.clearPickups) {
       try { mod.clearPickups(); } catch { /* 清场失败不影响流程 */ }
     }
+  }
+
+  #playLayerClear(layer) {
+    if (layer === this.lastClearCue) return;
+    this.lastClearCue = layer;
+    audio.play('tower_layer_clear', { gap: 400 });
+    audio.play('tower_uplift_open', { gap: 400, vol: .55 });
   }
 
   /** 逐层状态机（主机推进；客机只跟时间显示，状态由 towerLayer 驱动） */
@@ -1139,24 +1747,31 @@ export class SkyTowerMode {
         }
       }
     } else {
-      // 客机：本地平滑推进计时（真正的阶段切换看 towerLayer）
+      // 客机只平滑显示剩余时间，开赛和升降门由房主确认。
       if (this.layerPhase === 'cutscene') {
         this.cutsceneLeft = Math.max(0, this.cutsceneLeft - dt);
-        // 兜底：万一房主的 round 广播丢了，过场结束本地也要放开操作，别把人锁死
-        if (this.cutsceneLeft <= 0) { this.layerPhase = 'round'; this.#hideLayerCard(); }
       }
       if (this.layerPhase === 'round') {
         this.layerTimeLeft = Math.max(0, this.layerTimeLeft - dt);
-        // 倒计时归零就先把本层升降门亮起来。房主的 towerOpen 要走一趟网络，
-        // 以前客机要等到下一次 towerLayer 广播（最多 0.5s）才看见梯子 ——
-        // 表现就是"倒计时 0 了，上升梯还要过一会儿才出现"。这里只提前开视觉/判定，
-        // 不加分、不改层阶段，房主的权威状态随后照常覆盖。
-        if (this.layerTimeLeft <= 0) this.#applyRemoteUplift(this.layerIndex);
       }
       if (this.layerPhase === 'wait' || this.layerPhase === 'travel') {
         this.layerWaitLeft = Math.max(0, this.layerWaitLeft - dt);
       }
     }
+    if (this.layerPhase === 'cutscene') {
+      const sample = this.layerIndex === THUNDER_FLOOR;
+      if (this.cutsceneLeft <= (sample ? THUNDER_REVEAL_LEFT : TOWER_START_CUE)
+        && this._cardPreviewLayer !== null) this.#hideLayerCard();
+      if (sample && !this.previewBeat && this.cutsceneLeft <= R.LAYER_CUTSCENE - THUNDER_DRUM_HIT) {
+        this.previewBeat = true;
+        if (this.cutsceneLeft > .35) audio.play('tower_festival_drum', { vol: .8 });
+      }
+    }
+    const thunderPreview = this.layerPhase === 'cutscene' && this.layerIndex === THUNDER_FLOOR;
+    const thunderAscent = this.layerPhase === 'travel' && this.localBoat?.liftRide?.toLayer === THUNDER_FLOOR;
+    const thunderLive = this.layerPhase === 'round' && this.layerIndex === THUNDER_FLOOR;
+    this.thunderFestival.update(thunderPreview ? this.cutsceneLeft : null,
+      thunderAscent ? this.localBoat : null, thunderLive ? this.thunder : null);
     // 主机 2Hz 广播层状态，客机漂移会被拉回来
     if (host && !this.solo && this.net) {
       this.layerNetT -= dt;
@@ -1173,6 +1788,10 @@ export class SkyTowerMode {
       ph: this.layerPhase,
       left: +this.layerTimeLeft.toFixed(2),
       wait: +this.layerWaitLeft.toFixed(2),
+      ...(this.layerPhase === 'cutscene' ? { cut: Math.max(0, +this.cutsceneLeft.toFixed(2)) } : {}),
+      results: [...this.layerResults.values()],
+      ...(this.gloryIds ? { gloryIds: this.gloryIds } : {}),
+      ...(this.podiumIds ? { podiumIds: this.podiumIds } : {}),
     };
   }
 
@@ -1190,18 +1809,22 @@ export class SkyTowerMode {
     this.scenery.setUpliftOpen(false);
   }
 
-  /**
-   * 客机跟随房主的逐层状态。
-   *
-   * 关键：阶段切换只认「房主上一次广播的阶段」（hostLayerPhase），不认本地
-   * layerPhase。客机的过场兜底会提前把 layerPhase 改成 round（无头/低帧率下
-   * 本地游戏时间比房主快），如果拿它做判断，随后迟到的 cutscene 广播就会被
-   * 当成「本局结束」——提前清场（足球 dead + resetTimer=1e9 → 客机碰球 1 秒
-   * 才动）并把升降梯提前点亮。改成幂等处理后，同一条 cutscene 广播重复多少次
-   * 都只做同一件事，不会产生假的状态切换。
-   */
+  /** 忽略过期广播，同一阶段的重发只修正显示时间。 */
   #applyLayerState(e) {
-    const layer = Math.max(0, Math.min(layerCount() - 1, e.layer | 0));
+    if (this.isHost || this.solo || !Number.isInteger(e.layer)
+      || e.layer < 0 || e.layer >= layerCount()) return;
+    const layer = e.layer;
+    const phases = ['wait', 'cutscene', 'round', 'travel', 'done'];
+    const step = phases.indexOf(e.ph);
+    if (step < 0 || (this.hostLayer !== null && layer < this.hostLayer)
+      || (layer === this.hostLayer && step < phases.indexOf(this.hostLayerPhase))) return;
+    if (Array.isArray(e.results)) {
+      for (const result of e.results) {
+        if (!this.layerResults.has(result.layer)) {
+          this.#recordLayerResult(result, result.layer === layer || result.layer === layer - 1);
+        }
+      }
+    }
     const hostPrevLayer = this.hostLayer;
     const hostPrevPhase = this.hostLayerPhase;
     const prevLayer = this.layerIndex;
@@ -1210,9 +1833,9 @@ export class SkyTowerMode {
     this.hostLayer = layer;
     this.hostLayerPhase = e.ph || hostPrevPhase;
     this.layerIndex = layer;
+    if (changed) this.#preloadLayers(layer);
     if (Number.isFinite(e.left)) {
       this.layerTimeLeft = Math.max(0, e.left);
-      this.hostLeftSeen = this.layerTimeLeft;
     }
     if (Number.isFinite(e.wait)) this.layerWaitLeft = Math.max(0, e.wait);
     if (layer !== prevLayer) this.#applyLayerWeather(layer);
@@ -1223,19 +1846,33 @@ export class SkyTowerMode {
       (hostPrevLayer === layer && (e.ph === 'travel' || e.ph === 'done'))
       || hostPrevLayer !== layer
     );
-    if (roundEnded) this.#clearLayer(hostPrevLayer);
+    if (roundEnded) {
+      this.#clearLayer(hostPrevLayer);
+      // 人物层打完立刻把客机也恢复成赛艇，和房主 #endRound 同一时机；
+      // 否则客机停在人物模式里，走不上本层刚打开的升降门。
+      if (this.footLayer >= 0) this.#setFootLayer(-1);
+    }
 
     switch (e.ph) {
-      case 'cutscene':
+      case 'cutscene': {
+        const left = Number.isFinite(e.cut) ? THREE.MathUtils.clamp(e.cut, 0, R.LAYER_CUTSCENE) : null;
         if (changed) {
           this.layerPhase = 'cutscene';
-          this.cutsceneLeft = Math.max(this.cutsceneLeft, R.LAYER_CUTSCENE);
-          this.#showLayerCard(layer, false);
-          // 客机也等规则卡收起（#startRound）才锁视角，和房主保持一致
+          this.cutsceneLeft = left ?? R.LAYER_CUTSCENE;
+          this.previewBeat = false;
+          if (this.cutsceneLeft > (layer === THUNDER_FLOOR ? THUNDER_REVEAL_LEFT : TOWER_START_CUE)) {
+            this.#showLayerCard(layer, false);
+          }
+          // 客机也要跟着切人物模式（第 8/9 层）：否则加入房间的一方
+          // 一直留在赛艇视角，看不到第一人称射击台和断桥
+          this.#setFootLayer(layer);
+        } else if (left !== null) {
+          this.cutsceneLeft = Math.min(this.cutsceneLeft, left);
         }
         // 不论重复广播多少次都保持"本层还没开打"：升降梯一律关闭
         this.#closeAllUplifts();
         break;
+      }
       case 'round':
         if (changed) {
           // 新一层开赛：模块倒计时对齐房主，并给模块一个干净的初始状态
@@ -1248,28 +1885,48 @@ export class SkyTowerMode {
           this.#closeAllUplifts();
         }
         this.layerPhase = 'round';
-        this.#hideLayerCard();
+        // 人物层：客机同样切人物模式 + 摆回本层固定出生点
+        // （射击台 / 断桥起跑线）；footSpawnedLayer 保证每层只摆一次。
+        this.#setFootLayer(layer);
+        if (this.#isFootLayer(layer) && this.footSpawnedLayer !== layer) {
+          this.footSpawnedLayer = layer;
+          this.#placeFootSpawns(layer);
+        }
+        if (changed) {
+          this.#hideLayerCard();
+          this.#showLayerBanner(layer);
+          this.thunderFestival.update(null);
+          this.onCinemaEnd?.();
+        }
         break;
       case 'travel':
         this.layerPhase = 'travel';
+        if (changed) {
+          this.#hideLayerCard();
+          this.thunderFestival.update(null);
+          this.#playLayerClear(layer);
+        }
         // 幂等：这一层打完 → 房主已经开梯，客机保持同一状态
         this.#applyRemoteUplift(layer);
         break;
       case 'done':
         this.layerPhase = 'done';
         this.#closeAllUplifts();
+        // 客机也播终局金球过场：本地分数与房主同步，冠军口径一致；
+        // 真正的结算页仍等房主 towerEnd 到了再弹。
+        if (layer >= layerCount() - 1 && changed && !this.finished) {
+          this.phase = 'end';
+          this.#hideLayerCard();
+          this.thunderFestival.update(null);
+          this.podiumIds = e.podiumIds;
+          this.#startGloryCut(e.gloryIds);
+        }
         break;
       default:
         // wait（以及未知阶段）：保留房主口径，但不点亮任何升降梯
         if (e.ph) this.layerPhase = e.ph;
         this.#closeAllUplifts();
         break;
-    }
-    // 本地预测兜底：倒计时归零的当帧就可以开梯（房主下一次广播会覆盖）。
-    // 只允许在「房主上一次广播的剩余时间也已经快见底」时提前开，
-    // 避免低帧率下客机游戏时间偏快、提前十几秒把梯子点亮。
-    if (this.layerPhase === 'round' && this.layerTimeLeft <= 0 && this.hostLeftSeen <= 1.5) {
-      this.#applyRemoteUplift(this.layerIndex);
     }
   }
 
@@ -1281,6 +1938,9 @@ export class SkyTowerMode {
       const boat = this.boats.get(id);
       if (!p || !boat) continue;
       if ((p.layer | 0) === layer && !boat.liftRide) continue;
+      // 正在播落水演出的，先取消：否则动画播完的 towerFallEnd 会把刚拉上楼的
+      // 船又按回旧层安全点，客机/房主两边的楼层数从此对不上。
+      this.fall?.cancel?.(id);
       if (id === this.myId || p.ai) this.#teleportToLayer(id, p, boat, layer);
       else remote.push(id);
     }
@@ -1288,11 +1948,22 @@ export class SkyTowerMode {
   }
 
   #teleportToLayer(id, p, boat, layer) {
+    // 强拉必须打断本端所有"会把人往旧层拽"的演出：
+    // 落水（房主权威）与人物坠落（第 8/9 层）都由各自的模块在播完后回旧层安全点。
+    this.fall?.cancel?.(id);
+    if (p.footFall || p.footFalling) {
+      p.footFall = null;
+      p.footFalling = false;
+      p.footY = 0;
+      p.footVy = 0;
+    }
     const a = Math.atan2(boat.pos.z, boat.pos.x) || 0;
     const rad = layerRadius(layer) * 0.45;
     boat.pos.set(Math.cos(a) * rad, layerY(layer) + 0.4, Math.sin(a) * rad);
     boat.vel.set(0, 0, 0);
     boat.vy = 0;
+    boat.airborne = false;
+    boat.diveVel = 0;
     boat.speed = 0;
     boat.liftRide = null;
     boat.skyLayer = layer;
@@ -1357,23 +2028,6 @@ export class SkyTowerMode {
     return best;
   }
 
-  /**
-   * 第 3 层：找最近的可吃箱子。
-   * 箱子坐标由 `SkyTowerItemRush` 按同心圆布好，`active=false` 是刚被吃掉、
-   * 正在等补（`respawn`）的，不能当成目标，否则 AI 会围着一个空格子转。
-   */
-  #nearestBox(boat) {
-    const rush = this.itemRush;
-    if (!rush || !boat) return null;
-    let best = null, bd = Infinity;
-    for (const b of rush.items.boxes) {
-      if (!b.active) continue;
-      const d = (b.x - boat.pos.x) ** 2 + (b.z - boat.pos.z) ** 2;
-      if (d < bd) { bd = d; best = b; }
-    }
-    return best;
-  }
-
   #nearestFoe(id) {
     const boat = this.boats.get(id);
     if (!boat) return null;
@@ -1393,6 +2047,8 @@ export class SkyTowerMode {
     for (const [id, p] of this.players) {
       const boat = this.boats.get(id);
       if (!boat || !p.alive) continue;
+      // 第 8/9 层是人物小游戏，运货那套拾取完全关闭
+      if (this.#isFootLayer(p.layer)) continue;
       if (p.cargo.length >= R.CARGO_MAX) continue;
       for (const c of this.cargos) {
         if (!c.mesh.visible || c.layer !== p.layer) continue;
@@ -1462,47 +2118,6 @@ export class SkyTowerMode {
     });
   }
 
-  /** 顶层中央入账：身上有货 + 靠近中心 → 全部兑换成分数，回底层重开一轮 */
-  #checkDeposit() {
-    for (const [id, p] of this.players) {
-      const boat = this.boats.get(id);
-      if (!boat || !p.alive || p.layer !== layerCount() - 1) continue;
-      const d = Math.hypot(boat.pos.x, boat.pos.z);
-      if (d > 4.2) continue;
-      const list = this.cargoOnBoat.get(id) || [];
-      if (!list.length) continue;
-      const value = list.reduce((s, c) => s + c.type.value, 0);
-      p.score += value;
-      // 货物清空并送回"待重生"，下一轮场上还会刷
-      while (list.length) {
-        const c = list.pop();
-        c.mesh.visible = false;
-        c.respawnAt = performance.now() / 1000 + R.RESPAWN_CARGO;
-      }
-      p.cargo.length = 0;
-      p.layer = 0;
-      boat.skyLayer = 0;
-      const home = this.#spawnTransform(id, this.ids.indexOf(id));
-      boat.pos.set(home.x, layerY(0) + 0.4, home.z);
-      boat.diveTargetY = layerY(0) + 0.4;
-      boat.liftRide = null;
-      if (id === this.myId) {
-        this.fx?.play?.('ring', boat.pos.x, boat.pos.y, boat.pos.z, 2.2);
-        this.onToast(`🏆 入账 +${value} 分！返回底层，再来一轮`);
-      }
-      this.#netEvent({ t: 'towerScore', id, s: p.score });
-    }
-    // 船尾货物每帧跟随（掉货后也要更新）
-    for (const [id, list] of this.cargoOnBoat) {
-      const boat = this.boats.get(id);
-      if (!boat) continue;
-      list.forEach((c, i) => {
-        c.mesh.position.set(boat.pos.x - Math.sin(boat.heading) * (2 + i * 0.13),
-          boat.pos.y + 0.8 + (i % 2) * 0.35, boat.pos.z - Math.cos(boat.heading) * (2 + i * 0.13));
-      });
-    }
-  }
-
   #onClimb(boat, nextLayer) {
     // 有人上第 10 层就立刻让塔身让位（视觉 + 碰撞），不等规则过场/开赛。
     if (nextLayer === R.CROWN.LAYER) this.#hideTopLayerSpire();
@@ -1527,24 +2142,8 @@ export class SkyTowerMode {
     this.#broadcastLand(id, layer);
     if (id === this.myId) {
       this.fx?.play?.('ring', boat.pos.x, boat.pos.y, boat.pos.z, 1.2);
-      // 踩到第 3 层立刻把这一层怎么玩说清楚（1 分钟、1/2/3 放道具）
-      if (layer === R.ITEMRUSH.LAYER) {
-        this.onToast('🎁 第 3 层：道具箱大乱斗 · 撞碎箱子拿道具，按 1/2/3 放；吃箱子算主分');
-      } else if (layer === R.BOSSRUSH.LAYER) {
-        this.onToast('⚡ 第 4 层：雷霆龙骑士 · 按 1 发雷炮，K 冲刺撞 BOSS 伤害翻倍');
-      } else if (layer === R.THUNDER.LAYER) {
-        this.onToast('⚡ 第 5 层：棋盘落雷 · 红格预警 1.5 秒 · 躲开 +1 分，撞对手进红格');
-      } else if (layer === R.DEFENSE.LAYER) {
-        this.onToast('🗡 第 6 层：塔防 · J 键开炮清怪，打掉最多的队伍获胜');
-      } else if (layer === R.SHRINK.LAYER) {
-        this.onToast('🌀 第 7 层：缩圈 · 漂移/直线都算里程，跑得多的队伍获胜');
-      } else if (layer === R.CRYSTAL.LAYER) {
-        this.onToast('💎 第 8 层：水晶攻防 · 撞碎对方水晶 · 1 键丢泡泡炸弹');
-      } else if (layer === R.PAINT.LAYER) {
-        this.onToast('🎨 第 9 层：涂地竞速 · 船尾自动留色 · 撞人断笔 · 1 键清色');
-      } else if (layer === R.CROWN.LAYER) {
-        this.onToast('👑 第 10 层：加冕仪式 · 抢皇冠回自家加冕区站 3 秒');
-      }
+      const floor = R.LAYER_INFO[layer];
+      if (floor) this.onToast(`第 ${layer + 1} 层 · ${floor.name} · ${floor.rule}`);
     }
   }
 
@@ -1555,8 +2154,19 @@ export class SkyTowerMode {
     // 落水演出期间船仍在平台半径外：跳过，否则每帧都会再触发一次（重复扣分/重复动画）
     if (boat.towerFall) return;
     const L = layer | 0;
-    // 第 7 层缩圈有自己的"掉圈扣里程 + 抓回安全圈"口径，保持原样
-    if (L === R.SHRINK.LAYER) {
+    // 第 8/9 层：只有「人物小游戏正在跑」时才交给本层模块处理 -2 与复活点。
+    // 升降门开启（travel）或整局结束后 footLayer 已经退出、模块 running=false，
+    // 此时必须继续往下走通用的赛艇坠落/重置，否则这两层出界会直接悬空不掉。
+    if (this.#isFootLayer(L) && this.footLayer === L
+      && this.layerPhase === 'round' && this.phase === 'fight') {
+      if (L === R.DROP.LAYER) this.drop?.noteFall(id, boat);
+      else this.bridge?.noteFall(id, boat);
+      return;
+    }
+    // 第 7 层缩圈有自己的"掉圈扣里程 + 抓回安全圈"口径，保持原样；
+    // 但只在比赛进行中生效。升降门开启 / 整局结束后缩圈模块已停，
+    // 必须继续走下面的通用赛艇坠落或回场重置，不能在这里提前 return。
+    if (L === R.SHRINK.LAYER && this.layerPhase === 'round' && this.phase === 'fight') {
       this.shrink?.noteFall(id, boat);
       return;
     }
@@ -1606,29 +2216,26 @@ export class SkyTowerMode {
     }
   }
 
-  /**
-   * 入水那一刻扣分（2026-11-30 数值版）。
-   * 房主是唯一权威：他自己落水就直接扣，客机落水也由房主扣；客机本地预测只播动画，
-   * 不碰分数，等 towerScore 带绝对值回来覆盖。组队分就是队员个人分之和，
-   * 所以扣落水者 10 分 = 队伍总分 -10，不需要再单独记一份队伍分。
-   */
+  /** 比赛中入水由房主记录扣分，升降途中仍保留坠落与回场。 */
   #onWaterSplash(id, layer) {
     const p = this.players.get(id);
     if (!p || !p.alive) return;
     if (!this.isHost && !this.solo) return;
-    const penalty = R.FALL.SCORE_PENALTY;
+    if (this.phase !== 'fight' || this.layerPhase !== 'round' || layer !== this.layerIndex) return;
+    const penalty = R.SCORING.BOAT_FALL_COST;
     p.score -= penalty;
-    // 结算页的「各层得分明细」也要看得到这一笔，否则总分对不上明细
     const L = layer | 0;
-    p.layerPts.set(L, (p.layerPts.get(L) || 0) - penalty);
+    const penalties = this.fallPenalties.get(L) || new Map();
+    penalties.set(id, (penalties.get(id) || 0) + penalty);
+    this.fallPenalties.set(L, penalties);
     if (this.isHost && !this.solo) {
-      this.#netEvent({ t: 'towerScore', id, s: p.score, fallPenalty: 1 });
+      this.#netEvent({ t: 'towerScore', id, s: p.score, l: this.layerIndex, fallPenalty: 1 });
     }
     const me = this.players.get(this.myId);
     if (id === this.myId) {
-      this.onToast(`💦 落水 -${penalty} 分`);
+      this.onToast(`💦 落水 · 本层积分 -${penalty}`);
     } else if (this.teamMode && p.team && me?.team === p.team) {
-      this.onToast(`💦 队友落水 · 队伍 -${penalty} 分`);
+      this.onToast(`💦 队友落水 · 计入本层失误`);
     }
   }
 
@@ -1680,6 +2287,31 @@ export class SkyTowerMode {
   }
 
   /**
+   * 练习模式直达层的出生点：第 8 层落在中心安全圈，第 9 层落在环道起点，
+   * 其他层按平台内圈均匀铺开。不依赖第 1 层水球赛的站位。
+   */
+  #startLayerSpawn(i, layer) {
+    if (layer === this.drop?.layer) {
+      // 第 8 层：并排固定射击台，所有人面朝塔外（-z）
+      return this.drop.stationSpawn(i, this.ids.length);
+    }
+    if (layer === this.bridge?.layer) {
+      // 起跑线放在 0 号检查点之前 7~20m，避免开局就站在检查点圈里白送 1 分
+      const a = -0.32 - i * 0.14;
+      const R0 = R.BRIDGE.TRACK_R;
+      const x = Math.cos(a) * R0;
+      const z = Math.sin(a) * R0;
+      // 逆时针切线方向（检查点按角度递增排列）
+      return { x, z, heading: Math.atan2(-Math.sin(a), Math.cos(a)) };
+    }
+    const a = -Math.PI / 2 + (i / Math.max(1, this.ids.length)) * TWO_PI;
+    const r = layerRadius(layer) * 0.5;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    return { x, z, heading: Math.atan2(-x, -z) };
+  }
+
+  /**
    * 联机判定用的远端船位姿（2026-11-27 修复：客机撞球 / 捡道具房主不认）。
    *
    * 根因：boat.pos 是「延迟回放插值」的渲染位 —— 固定慢 REMOTE_SAMPLE_DELAY(66ms)
@@ -1718,6 +2350,11 @@ export class SkyTowerMode {
     view.vel = { x: vx, y: vz }; // Boat.vel 是 Vector2：x=X 平面速度，y=Z 平面速度
     view.heading = Number.isFinite(s.heading) ? s.heading : boat.heading;
     view.speed = Number.isFinite(s.speed) ? s.speed : boat.speed;
+    // 判定视图只该用来"读位姿"。真 Boat 的方法会访问 #私有字段，
+    // 在 Object.create 出来的伪实例上调用会直接抛 "Cannot access private method"
+    // （客机用护盾/加速/天使时，房主端处理 itemFx 就会踩到）。
+    // 需要落到状态上的调用（特效/可见性）一律转给真船。
+    view.applyFx = boat.applyFx.bind(boat);
     return view;
   }
 
@@ -1728,7 +2365,11 @@ export class SkyTowerMode {
       if (p.layer !== layer || !p.alive) continue;
       const boat = this.boats.get(id);
       if (!boat) continue;
-      out.push({ id, boat: this.#judgeBoat(id, boat), index: this.ids.indexOf(id) });
+      out.push({
+        id, boat: this.#judgeBoat(id, boat), index: this.ids.indexOf(id),
+        // 第 8/9 层：跳跃高度给本层判定用（跨缺口 / 扫杆命中高度）
+        footY: p.footY || 0,
+      });
     }
     return out;
   }
@@ -1754,22 +2395,13 @@ export class SkyTowerMode {
   #onFootballGoal(side, lastTouch = null) {
     this.#towerSfx('tower_football_goal', 300);
     if (!this.teamMode) {
-      let scorer = null;
-      for (const [id] of this.players) {
-        const idx = this.ids.indexOf(id);
-        if (idx < 0) continue;
-        if (this.football.attackDir(id, idx) !== side) continue;
-        const p = this.players.get(id);
-        p.score += 1;
-        this.#trackLayerPts(id, this.football.layer, 1);
-        this.football.addGoal(id);
-        scorer = p;
-      }
-      if (scorer) {
-        if (scorer.id === this.myId) this.onToast('⚽ 进球！+1 分');
-        else this.onToast(`⚽ ${scorer.name} 进球（${scorer.score} 分）`);
-        this.#netEvent({ t: 'footGoal', id: scorer.id, side, s: scorer.score });
-      }
+      const scorer = this.players.get(lastTouch);
+      if (!scorer || this.football.attackDir(scorer.id, this.ids.indexOf(scorer.id)) !== side) return;
+      scorer.score += 1;
+      this.#trackLayerPts(scorer.id, this.football.layer, 1);
+      this.football.addGoal(scorer.id);
+      this.onToast('⚽ ' + scorer.name + ' 进球');
+      this.#netEvent({ t: 'footGoal', id: scorer.id, side, s: scorer.score });
       this.#syncHud();
       return;
     }
@@ -1793,9 +2425,15 @@ export class SkyTowerMode {
     scorer.score += 1;
     this.#trackLayerPts(scorer.id, this.football.layer, 1);
     this.football.addGoal(scorer.id);
+    this.#contribute(scorer.id, 'goals');
+    const [scoringTouch, priorTouch] = this.football.recentTouches;
+    if (scoringTouch?.id === scorer.id && priorTouch
+      && this.players.get(priorTouch.id)?.team === team
+      && this.football.elapsed - priorTouch.at < 6
+      && scorer.id === lastTouch) this.#contribute(priorTouch.id, 'assists');
     const teamName = this.teamNames[team] || (team === 'blue' ? '蓝队' : '红队');
-    if (scorer.id === this.myId) this.onToast(`⚽ 进球！+1 分（${teamName}）`);
-    else this.onToast(`⚽ ${scorer.name} 为${teamName}进球（${scorer.score} 分）`);
+    if (scorer.id === this.myId) this.onToast(`⚽ 为${teamName}打进一球！`);
+    else this.onToast(`⚽ ${scorer.name} 为${teamName}打进一球`);
     this.#netEvent({ t: 'footGoal', id: scorer.id, side, s: scorer.score, team });
     this.#syncHud();
   }
@@ -1826,8 +2464,9 @@ export class SkyTowerMode {
     if (!p) return;
     p.score += pts;
     this.#trackLayerPts(id, R.DELIVER.LAYER, pts);
-    if (id === this.myId) this.onToast(`🥟 送达！+${pts} 分`);
-    else this.onToast(`🥟 ${p.name} 送达（${p.score} 分）`);
+    this.#contribute(id, 'deliveries');
+    if (id === this.myId) this.onToast('🥟 包子送达！');
+    else this.onToast(`🥟 ${p.name} 已送达包子`);
     this.#syncHud();
   }
 
@@ -1838,9 +2477,13 @@ export class SkyTowerMode {
     if (e.type === 'grab') this.#towerSfx('tower_bun_pickup', 160);
     else if (e.type === 'fire') this.#towerSfx('tower_bubble_launch', 120);
     else if (e.type === 'pop' || e.type === 'hit') this.#towerSfx('tower_bubble_pop', 160);
+    if (e.type === 'hit') this.#contribute(e.by, 'intercepts');
     if (e.type === 'grab') {
+      this.floorArt.nudgeSteamer();
       if (e.id === this.myId) this.onToast('🥟 抢到包子！冲向你那端的终点门（背着会变慢）');
-      else this.onToast(`🥟 ${name} 抢到包子了，按 K 放泡泡炸他`);
+      else if (this.teamMode && this.players.get(e.id)?.team === this.players.get(this.myId)?.team) {
+        this.onToast(`🥟 ${name} 抢到包子了，护送队友回本队终点`);
+      } else this.onToast(`🥟 ${name} 抢到包子了，按 K 放泡泡拦截`);
     } else if (e.type === 'hit' && e.id === this.myId) {
       this.onToast('💥 被泡泡炸中，包子掉在原地了！');
     } else if (e.type === 'drop' && e.id === this.myId) {
@@ -1848,7 +2491,7 @@ export class SkyTowerMode {
     }
   }
 
-  // ---------------------------------------------------------------- 第 3 层：道具箱大乱斗
+  // ---------------------------------------------------------------- 第 3 层：烫手山芋
 
   #updateItemRush(dt, live = false) {
     if (!this.itemRush) return;
@@ -1881,11 +2524,9 @@ export class SkyTowerMode {
         this.bossRush.fireCannon();
         this.#towerSfx('tower_boss_cannon', 120);
       }
-      // 第 8/9/10 层：1 键放泡泡（撞水晶 / 清色 / 炸皇冠）
-      else if (live && this.itemQueued === 0) {
-        if (layer === R.CRYSTAL.LAYER) this.crystal?.fireBubble();
-        else if (layer === R.PAINT.LAYER) this.paint?.fireBubble();
-        else if (layer === R.CROWN.LAYER) this.crown?.fireBubble();
+      // 第 10 层：1 键放泡泡炸皇冠；第 8/9 层是人物玩法，不吃 1 键
+      else if (live && this.itemQueued === 0 && layer === R.CROWN.LAYER) {
+        this.crown?.fireBubble();
         this.#towerSfx('tower_bubble_launch', 120);
       }
       if (layer !== R.ITEMRUSH.LAYER) this.itemQueued = -1;
@@ -1902,10 +2543,10 @@ export class SkyTowerMode {
   #onBossRushScore(id, dmg, kind) {
     const p = this.players.get(id);
     if (!p) return;
+    if (kind !== 'rank') this.#trackLayerPts(id, R.BOSSRUSH.LAYER, dmg);
     if (kind === 'rank') {
       // 层末排名分：dmg 位直接是分数
       p.score += dmg;
-      this.#trackLayerPts(id, R.BOSSRUSH.LAYER, dmg);
     } else {
       const total = this.bossRush?.damageBy.get(id) ?? dmg;
       const per = Math.max(1, R.BOSSRUSH.DMG_PER_POINT | 0);
@@ -1915,11 +2556,10 @@ export class SkyTowerMode {
         const pts = want - awarded;
         this.bossAwarded.set(id, want);
         p.score += pts;
-        this.#trackLayerPts(id, R.BOSSRUSH.LAYER, pts);
       }
     }
     // 客机打 BOSS 的伤害只走 towerBossHit；不广播的话客机总分会一直落后。
-    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score });
+    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score, l: this.layerIndex });
     // 伤害数字本身已经飘在 BOSS 头上了，这里不再弹 toast 刷屏
     this.#syncHud();
   }
@@ -1947,7 +2587,7 @@ export class SkyTowerMode {
     const p = this.players.get(id);
     if (!p) return null;
     p.score += pts;
-    this.#trackLayerPts(id, R.THUNDER.LAYER, pts);
+    if (kind !== 'rank') this.#trackLayerPts(id, R.THUNDER.LAYER, pts);
     if (kind === 'rank' && id === this.myId) {
       const order = this.thunder?.order || [];
       const rank = order.findIndex((r) => r.id === this.myId);
@@ -1962,7 +2602,10 @@ export class SkyTowerMode {
   #onThunderEvent(e) {
     if (!e) return;
     const me = this.players.get(this.myId);
-    if (e.type === 'wave') this.#towerSfx('tower_thunder_warning', 200);
+    if (e.type === 'wave') {
+      this.#towerSfx('tower_thunder_warning', 200);
+      if (me?.layer === THUNDER_FLOOR) audio.play('tower_festival_drum', { gap: 400, vol: .58 });
+    }
     if (e.type === 'start' && me?.layer === R.THUNDER.LAYER) {
       this.onToast('⚡ 第 5 层：棋盘落雷 · 红格预警 1.5 秒后落雷，躲到暗格，把对手撞进红格');
     } else if (e.type === 'hit' && e.id === this.myId) {
@@ -1996,9 +2639,9 @@ export class SkyTowerMode {
     const p = this.players.get(id);
     if (!p) return null;
     p.score += pts;
-    this.#trackLayerPts(id, R.DEFENSE.LAYER, pts);
+    if (kind !== 'rank') this.#trackLayerPts(id, R.DEFENSE.LAYER, pts);
     // 击杀分原本只在房主本地加，客机只同步 kills Map；总分必须显式下发。
-    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score });
+    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score, l: this.layerIndex });
     if (kind === 'rank' && id === this.myId) {
       const teams = this.defense?.teamTotals || [];
       const idx = teams.findIndex((t) => t.ids.includes(this.myId));
@@ -2013,6 +2656,7 @@ export class SkyTowerMode {
 
   #onDefenseEvent(e) {
     if (!e) return;
+    if (e.type === 'assist') this.#contribute(e.id, 'defenseAssists');
     const me = this.players.get(this.myId);
     if (e.type === 'start' && me?.layer === R.DEFENSE.LAYER) {
       this.onToast('🗡 第 6 层：塔防 · J 键开炮清怪，打掉最多的队伍获胜');
@@ -2044,7 +2688,6 @@ export class SkyTowerMode {
     const p = this.players.get(id);
     if (!p) return null;
     p.score += pts;
-    this.#trackLayerPts(id, R.SHRINK.LAYER, pts);
     if (kind === 'rank' && id === this.myId) {
       const teams = this.shrink?.teams || [];
       const idx = teams.findIndex((t) => t.ids.includes(this.myId));
@@ -2078,72 +2721,99 @@ export class SkyTowerMode {
     }
   }
 
-  // ---------------------------------------------------------------- 第 8 层：水晶攻防
+  // ---------------------------------------------------------------- 第 8 层：云端射击馆
 
-  #updateCrystal(dt, live = false) {
-    if (!this.crystal) return;
-    this.crystal.update(dt, live ? this.#layerEntries(R.CRYSTAL.LAYER) : []);
+  #updateDrop(dt, live = false) {
+    if (!this.drop) return;
+    this.drop.update(dt, live ? this.#layerEntries(R.DROP.LAYER) : []);
   }
 
-  #onCrystalScore(id, pts, kind) {
+  #onDropScore(id, pts, kind) {
     const p = this.players.get(id);
     if (!p) return null;
+    // 和赛艇落水同口径：扣分可以扣成负数，结算明细也记负数
     p.score += pts;
-    this.#trackLayerPts(id, R.CRYSTAL.LAYER, pts);
+    if (kind !== 'rank') this.#trackLayerPts(id, R.DROP.LAYER, pts);
     if (kind === 'rank' && id === this.myId) {
-      const st = this.crystal?.hudState();
-      if (st) this.onToast(`💎 水晶层结算：我方剩 ${st.mine}/3 段 · 对方剩 ${st.foe}/3 段 · +${pts} 分`);
+      const st = this.drop?.hudState();
+      if (st) {
+        this.onToast(`🎯 云端射击馆结算：命中 ${st.hits} · 命中率 ${Math.round((st.acc || 0) * 100)}% · 本层名次分 +${pts}`);
+      }
     }
     this.#syncHud();
     return p.score;
   }
 
-  #onCrystalEvent(e) {
+  #onDropEvent(e) {
     if (!e) return;
     const me = this.players.get(this.myId);
-    if (e.type === 'start' && me?.layer === R.CRYSTAL.LAYER) {
-      this.onToast('💎 第 8 层：水晶攻防 · 撞碎对方水晶 · 1 键丢泡泡炸弹');
-    } else if (e.type === 'hit' && e.by === this.myId) {
-      this.onToast(`💎 对方水晶受损 · 还剩 ${this.crystal?.segsOf(e.side)}/3 段`);
-    } else if (e.type === 'destroy') {
-      const mine = this.#sideOf(this.myId);
-      if (mine === e.winnerSide) this.onToast('🏆 对方水晶碎了！本层直接获胜');
-      else this.onToast('💥 我方水晶被击碎 · 本层落败');
-    }
-  }
-
-  // ---------------------------------------------------------------- 第 9 层：涂地竞速
-
-  #updatePaint(dt, live = false) {
-    if (!this.paint) return;
-    this.paint.update(dt, live ? this.#layerEntries(R.PAINT.LAYER) : []);
-  }
-
-  #onPaintScore(id, pts, kind) {
-    const p = this.players.get(id);
-    if (!p) return null;
-    p.score += pts;
-    this.#trackLayerPts(id, R.PAINT.LAYER, pts);
-    if (kind === 'rank' && id === this.myId) {
-      const st = this.paint?.hudState();
-      if (st) this.onToast(`🎨 涂地层结算：我方 ${st.mine}% · 对方 ${st.foe}% · +${pts} 分`);
-    }
-    this.#syncHud();
-    return p.score;
-  }
-
-  #onPaintEvent(e) {
-    if (!e) return;
-    const me = this.players.get(this.myId);
-    if (e.type === 'start' && me?.layer === R.PAINT.LAYER) {
-      this.onToast('🎨 第 9 层：涂地竞速 · 船尾自动留色 · 撞人让对手断笔 · 1 键清色');
-    } else if (e.type === 'break' && e.id === this.myId) {
-      this.hitStop = Math.max(this.hitStop || 0, 0.05);
-      this.#towerSfx('tower_paint_splash', 180);
-      this.onToast('🎨 被撞断笔！1.5 秒内涂不了色');
+    if (e.type === 'start' && me?.layer === R.DROP.LAYER) {
+      this.onToast('🎯 第 8 层：云端射击馆 · 鼠标瞄准 / 左键或 J 射击 · 星星1 / 金桃2 / 星核3 · 打中炸弹 -1 并被震退');
+    } else if (e.type === 'swing') {
+      if (e.id !== this.myId) this.#playFootAction(e.id, 'attack');
+    } else if (e.type === 'hit') {
+      if (e.id !== this.myId) this.#playFootAction(e.id, 'attack');
+      if (e.id === this.myId) {
+        this.hitStop = Math.max(this.hitStop || 0, 0.035);
+        if (e.kind === 'bomb') this.onToast('💥 打中炸弹 -1 · 被震退！');
+      }
+    } else if (e.type === 'fall') {
+      if (e.id === this.myId) {
+        // 复活锁由 #finishFootFall 在坠落动画播完后统一加
+        this.onToast(`💧 掉下射击台 -${R.DROP.FALL_PENALTY} · 坠落动画后回自己的射击台`);
+      } else if (e.respawn) {
+        // 其他端也能看到这个人掉下去（否则只有他自己在掉，画面不一致）
+        this.#beginFootFall(e.id, this.boats.get(e.id), e.respawn);
+      }
     } else if (e.type === 'finish') {
-      const st = this.paint?.hudState();
-      if (st && st.mine >= st.foe) this.onToast(`🏆 涂地层：我方 ${st.mine}% 领先`);
+      const st = this.drop?.hudState();
+      if (st) {
+        this.onToast(`🎯 云端射击馆结束：命中 ${st.hits} · 命中率 ${Math.round((st.acc || 0) * 100)}%（本层排名已结算）`);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- 第 9 层：断桥环跑
+
+  #updateBridge(dt, live = false) {
+    if (!this.bridge) return;
+    this.bridge.update(dt, live ? this.#layerEntries(R.BRIDGE.LAYER) : []);
+  }
+
+  #onBridgeScore(id, pts, kind) {
+    const p = this.players.get(id);
+    if (!p) return null;
+    // 和赛艇落水同口径：扣分可以扣成负数，结算明细也记负数
+    p.score += pts;
+    if (kind !== 'rank') this.#trackLayerPts(id, R.BRIDGE.LAYER, pts);
+    if (kind === 'rank' && id === this.myId) {
+      const st = this.bridge?.hudState();
+      if (st) this.onToast(`🏁 断桥环跑结算：${st.laps} 圈 · 本层名次分 +${pts}`);
+    }
+    this.#syncHud();
+    return p.score;
+  }
+
+  #onBridgeEvent(e) {
+    if (!e) return;
+    const me = this.players.get(this.myId);
+    if (e.type === 'start' && me?.layer === R.BRIDGE.LAYER) {
+      this.onToast('🏁 第 9 层：每 1/4 圈 +1 · 整圈 +2 · 掉下去 -10 回检查点');
+    } else if (e.type === 'cp' && e.id === this.myId && e.lap) {
+      this.onToast(`🏁 完成第 ${e.laps} 圈 · 跑动分 +${e.pts}`);
+    } else if (e.type === 'sweep' && e.id === this.myId) {
+      this.onToast('🌀 被风车扇叶打飞！');
+    } else if (e.type === 'fall') {
+      if (e.id === this.myId) {
+        // 复活锁由 #finishFootFall 在坠落动画播完后统一加
+        this.onToast(`💧 掉下跑道 -${R.BRIDGE.FALL_PENALTY} · 坠落动画后回上一检查点`);
+      } else if (e.respawn) {
+        // 其他端也能看到这个人掉下去（否则只有他自己在掉，画面不一致）
+        this.#beginFootFall(e.id, this.boats.get(e.id), e.respawn);
+      }
+    } else if (e.type === 'finish') {
+      const st = this.bridge?.hudState();
+      if (st) this.onToast(`🏁 断桥环跑结束：${st.laps} 圈 · ${st.passed} 个检查点`);
     }
   }
 
@@ -2158,7 +2828,10 @@ export class SkyTowerMode {
     const p = this.players.get(id);
     if (!p) return null;
     p.score += pts;
-    this.#trackLayerPts(id, R.CROWN.LAYER, pts);
+    if (kind === 'crown') {
+      this.#trackLayerPts(id, R.CROWN.LAYER, 1);
+      this.#contribute(id, 'crowns');
+    }
     this.#syncHud();
     return p.score;
   }
@@ -2167,7 +2840,7 @@ export class SkyTowerMode {
     if (!e) return;
     const me = this.players.get(this.myId);
     if (e.type === 'start' && me?.layer === R.CROWN.LAYER) {
-      this.onToast('👑 第 10 层：加冕仪式 · 抢皇冠回自家加冕区站 3 秒');
+      this.onToast(this.teamMode ? '👑 护送持冠队友加冕 · 敌人进圈会暂停进度' : '👑 抢皇冠回自己的加冕区 · 累计站满 3 秒');
     } else if (e.type === 'grab' && e.id === this.myId) {
       this.onToast('👑 抢到皇冠！冲回自家加冕区（持冠变慢、不能冲刺）');
     } else if (e.type === 'drop' && e.id === this.myId) {
@@ -2189,16 +2862,14 @@ export class SkyTowerMode {
     if (!p) return;
     p.score += pts;
     this.#trackLayerPts(id, R.ITEMRUSH.LAYER, pts);
-    // 客机吃箱 / 打中对手的分数由房主 tally；必须把绝对值同步回去，
-    // 否则客机 HUD 只涨 bx/hit，总分不涨。
-    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score });
+    if (kind === 'pass') this.#contribute(id, 'passes');
+    // 客机传球 / 被炸的分数由房主 tally；必须把绝对值同步回去，
+    // 否则客机 HUD 只涨/掉本层次数，总分不动。
+    if (this.isHost && !this.solo) this.#netEvent({ t: 'towerScore', id, s: p.score, l: this.layerIndex });
     // 只有本地玩家和"值得播报"的事件才弹 toast，否则一局下来满屏都是 +1
-    if (kind === 'box' && id === this.myId) {
-      const n = this.itemRush.bx.get(id) || 0;
-      if (n === 10 || n === 20 || n === 30) this.onToast(`📦 已吃 ${n} 个道具箱`);
-    } else if (kind === 'hit' && id === this.myId) {
-      const boat = this.boats.get(id);
-      if (boat) this.fx?.play?.('hit', boat.pos.x, boat.pos.y, boat.pos.z, 1.1);
+    if (kind === 'pass' && id === this.myId) {
+      const n = this.itemRush.pass.get(id) || 0;
+      if (n === 5 || n === 10 || n === 15 || n === 20) this.onToast(`🔥 已成功传球 ${n} 次`);
     }
     this.#syncHud();
   }
@@ -2206,93 +2877,323 @@ export class SkyTowerMode {
   #onItemRushEvent(e) {
     if (!e) return;
     if (e.type === 'start' && this.players.get(this.myId)?.layer === R.ITEMRUSH.LAYER) {
-      this.onToast('📦 道具箱大乱斗：吃箱子 +1 · 打中对手 +1 · 限时 60 秒');
+      this.onToast('💣 撞对手传弹 · 每人每颗炸弹首传 +1 · 引信 6 秒');
     } else if (e.type === 'finish') {
-      const mine = this.itemRush.bx.get(this.myId) || 0;
-      this.onToast(`⏱ 本层结束：你吃到 ${mine} 个道具箱`);
+      const n = this.itemRush.pass.get(this.myId) || 0;
+      const b = this.itemRush.boom.get(this.myId) || 0;
+      this.onToast(`⏱ 本层结束：成功传球 ${n} 次 · 被炸 ${b} 次`);
+    } else if (e.type === 'assign') {
+      const name = this.players.get(e.id)?.name || '对手';
+      this.onToast(e.id === this.myId
+        ? '💣 这轮由你持弹 · 引信 6 秒，快撞对手传出去！'
+        : `💣 这轮由 ${name} 持弹`);
+    } else if (e.type === 'pass' && e.from === this.myId) {
+      this.onToast(e.scored === false ? '🔥 已传出 · 这颗炸弹的传弹分已拿到' : '🔥 传弹成功 +1');
+    } else if (e.type === 'pass' && e.to === this.myId) {
+      this.onToast('💣 炸弹传到你手上了 · 快撞别人传出去！');
+    } else if (e.type === 'boom' && e.id === this.myId) {
+      this.onToast(e.shielded ? '🛡 护盾挡住了爆炸' : '💥 被炸了 -2 · 下次早点传出去');
     }
   }
 
-  /** 记录每个玩家在各层拿到的分数（同层内可比），用于同分时的「单层第一」次数 */
+  /** 记录小游戏的原始表现，层末统一换算。 */
   #trackLayerPts(id, layer, pts) {
     const p = this.players.get(id);
-    if (!p || !Number.isFinite(pts) || pts <= 0) return;
+    if ((!this.isHost && !this.solo) || this.layerResults.has(layer)
+      || !p || !Number.isFinite(pts) || pts === 0) return;
     p.layerPts.set(layer, (p.layerPts.get(layer) || 0) + pts);
   }
 
-  /** 每层得分第一的次数：同分时先比它，再比最高层，基本不会走到加赛 */
-  #layerWinCounts() {
-    const best = new Map();
-    for (const p of this.players.values()) {
-      for (const [layer, v] of p.layerPts) {
-        if (v > (best.get(layer) || 0)) best.set(layer, v);
+  #contribute(id, key) {
+    if (!this.teamMode || (!this.isHost && !this.solo) || !this.players.has(id)) return;
+    const counts = this.contributions.get(id) || {};
+    counts[key] = (counts[key] || 0) + 1;
+    this.contributions.set(id, counts);
+  }
+
+  #settleLayer(layer) {
+    if (this.layerResults.has(layer)) return;
+    const players = this.ids.map((id) => {
+      const p = this.players.get(id);
+      return {
+        id, team: p.team,
+        raw: layer === R.SHRINK.LAYER ? this.shrink.metersOf(id) : (p.layerPts.get(layer) || 0),
+        penalty: this.fallPenalties.get(layer)?.get(id) || 0,
+        contributions: { ...this.contributions.get(id) },
+      };
+    });
+    this.#recordLayerResult(scoreTowerLayer(layer, players, this.teamMode));
+  }
+
+  #recordLayerResult(result, present = true) {
+    const me = this.players.get(this.myId);
+    const id = this.teamMode ? me?.team : this.myId;
+    const group = this.teamMode ? 'teams' : 'individuals';
+    const row = result[group].find((entry) => entry.id === id);
+    const previousTotal = this.#standing(id, group).score;
+    this.layerResults.set(result.layer, result);
+    this.#updateStandings(this.individualStandings, result.individuals, result.layer);
+    this.#updateStandings(this.teamStandings, result.teams, result.layer);
+    if (row && present) {
+      this.layerReceipt = {
+        layer: result.layer, gain: row.score, previousTotal,
+        total: this.#standing(id, group).score, at: this.fightTime,
+      };
+    }
+  }
+
+  #updateStandings(table, rows, layer) {
+    for (const row of rows) {
+      const standing = table.get(row.id) || { score: 0, wins: 0, layerPts: {}, contributions: {} };
+      standing.score += row.score;
+      if (row.place === 1) standing.wins++;
+      standing.layerPts[layer] = row.score;
+      if (row.contributions) standing.contributions = row.contributions;
+      table.set(row.id, standing);
+    }
+  }
+
+  #standing(id, group = 'individuals') {
+    const table = group === 'teams' ? this.teamStandings : this.individualStandings;
+    return table.get(id) || { score: 0, wins: 0, layerPts: {}, contributions: {} };
+  }
+
+  #rankedPlayers() {
+    return [...this.players.values()].map((p) => ({ ...p, ...this.#standing(p.id) }))
+      .sort((a, b) => b.score - a.score || b.wins - a.wins || b.layer - a.layer);
+  }
+
+  #rankedTeams(players) {
+    return ['blue', 'red'].flatMap((team) => {
+      const members = players.filter((p) => p.team === team);
+      if (!members.length) return [];
+      return [{
+        team, name: this.teamNames[team] || (team === 'blue' ? '蓝队' : '红队'),
+        ...this.#standing(team, 'teams'),
+        ids: members.map((p) => p.id),
+        topLayer: Math.max(...members.map((p) => p.layer)),
+        falls: members.reduce((total, p) => total + p.falls, 0),
+        members,
+        topPlayer: members[0],
+      }];
+    }).sort((a, b) => b.score - a.score || b.wins - a.wins || b.topLayer - a.topLayer);
+  }
+
+  #gloryWinnerIds() {
+    const players = this.#rankedPlayers();
+    if (this.teamMode) return this.#rankedTeams(players)[0]?.ids || [];
+    return players[0] ? [players[0].id] : [];
+  }
+
+  /**
+   * 保底金球外观：神像实体球还没建好时（极早退出/加载失败）才用。
+   * 正常路径是神像手里那颗球本体脱手，不再另造一颗。
+   */
+  #buildGloryOrbMesh() {
+    const group = new THREE.Group();
+    group.name = 'crown-glory-fly-orb';
+    group.add(
+      new THREE.Mesh(
+        new THREE.SphereGeometry(0.22, 20, 14),
+        new THREE.MeshBasicMaterial({ color: 0xffefb0, transparent: true, opacity: 0.95 }),
+      ),
+      new THREE.Mesh(
+        new THREE.SphereGeometry(0.4, 20, 14),
+        new THREE.MeshBasicMaterial({
+          color: 0xffd05a, transparent: true, opacity: 0.18,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }),
+      ),
+      new THREE.Mesh(
+        new THREE.SphereGeometry(0.62, 20, 14),
+        new THREE.MeshBasicMaterial({
+          color: 0xffb52e, transparent: true, opacity: 0.06,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }),
+      ),
+    );
+    this.scene.add(group);
+    return group;
+  }
+
+  /**
+   * 组队时多出来的金球：按神像手里那颗的造型复制一份。
+   * 几何体/材质单独 clone，收场时可安全 dispose，不牵连真球的共享资源。
+   */
+  #cloneGloryOrbMesh(src) {
+    if (!src) return this.#buildGloryOrbMesh();
+    const group = src.clone(true);
+    group.traverse((o) => {
+      if (o.geometry) o.geometry = o.geometry.clone();
+      if (o.material) {
+        const wasArray = Array.isArray(o.material);
+        const list = wasArray ? o.material : [o.material];
+        const copies = list.map((m) => m?.clone?.() || m);
+        o.material = wasArray ? copies : copies[0];
+      }
+    });
+    this.scene.add(group);
+    return group;
+  }
+
+  /**
+   * 第 10 层结束：神像手里的金球本体脱手，缓慢飘向本场冠军。
+   * 单人/房主/客机都走同一套本地演出，客机不额外发网络消息。
+   */
+  #startGloryCut(ids = this.#gloryWinnerIds()) {
+    // 一次性过场：客机的 done 广播可能重发，不能让球"回到手里"再飘一次
+    if (this.gloryCutStarted) return;
+    this.gloryCutStarted = true;
+    this.gloryCameraT = 0;
+    const winner = this.players.get(ids[0]);
+    const podiumIds = this.podiumIds || (this.teamMode ? ids : this.#rankedPlayers().slice(0, 3).map((p) => p.id));
+    const entries = podiumIds.flatMap((id) => {
+      const player = this.players.get(id);
+      if (!player) return [];
+      const standing = this.#standing(id);
+      let highlight = '';
+      if (this.teamMode) {
+        const contributions = standing.contributions;
+        const labels = { goals: '进球', deliveries: '送达', assists: '助攻', intercepts: '拦截',
+          defenseAssists: '塔防协攻', crowns: '加冕' };
+        const best = Object.entries(labels).filter(([key]) => (contributions[key] || 0) > 0)
+          .sort(([a], [b]) => contributions[b] - contributions[a])[0];
+        if (best) highlight = `${best[1]} ${contributions[best[0]]}`;
+      } else if (id === winner?.id) {
+        const top = Object.entries(standing.layerPts).filter(([, score]) => score > 0)
+          .sort(([, a], [, b]) => b - a)[0];
+        if (top) highlight = `第 ${Number(top[0]) + 1} 层 · +${top[1]}`;
+      }
+      return [{ id, name: player.name, highlight }];
+    });
+    if (this.onTowerPodium && winner && entries.length) {
+      const group = this.teamMode ? 'teams' : 'individuals';
+      const standing = this.#standing(this.teamMode ? winner.team : winner.id, group);
+      this.onTowerPodium(entries, {
+        team: this.teamMode, teamName: this.teamNames[winner.team], score: standing.score,
+      });
+      const podiumY = towerPodiumAnchor.y + (this.teamMode ? 2 : 2.7);
+      this.gloryLanding = new THREE.Vector3(towerPodiumAnchor.x, podiumY + 3.65, towerPodiumAnchor.z - .8);
+    }
+    const hand = this.crown?.releaseGloryOrb?.();
+    if (!hand?.pos || !ids.length) {
+      this.gloryCutT = 0;
+      // 没有冠军时把已脱手的球收掉，别留在场景里
+      if (hand?.mesh) {
+        hand.mesh.parent?.remove(hand.mesh);
+        this.crown?.disposeGloryOrbMesh?.();
+      }
+      return;
+    }
+    // 比结算窗口多留 1s 兜底：正常由 #finish / towerEnd 收场；
+    // 万一网络消息丢了，也不会把球留在半空不动。
+    this.gloryCutT = GLORY_END_TIME + 1;
+    (this.gloryLanding ? ids.slice(0, 1) : ids).forEach((id, i) => {
+      // 第一颗就是神像手里那颗本体，后续队员依次复制同款"脱手"
+      const mesh = i === 0 && hand.mesh ? hand.mesh : this.#cloneGloryOrbMesh(hand.mesh);
+      const f = {
+        id,
+        t: -i * 0.12,             // 组队时错开 0.12s 依次飘落
+        dur: GLORY_FLY_DUR,
+        from: hand.pos.clone(),
+        pos: hand.pos.clone(),
+        phase: i * 1.7,           // 悬停上下浮动的相位，避免同步摆动
+        mesh,
+        owned: mesh !== hand.mesh, // 真球由 CrownRun 统一清理，克隆球这里自收
+      };
+      mesh.position.copy(f.from);
+      mesh.scale.setScalar(1);
+      this.gloryFlights.push(f);
+      this.fx?.playAttached?.(`crown-glory-fly-${id}`, 'fxBenediction',
+        () => f.pos, { loop: true, scale: this.teamMode ? 0.4 : 0.55, pool: 2 });
+    });
+  }
+
+  /** 金球缓慢飘落 + 头顶悬停；过场期间把船钉死，读起来像结算前的短仪式 */
+  #updateGloryCut(dt, elapsed) {
+    if (!this.gloryCutStarted) return;
+    // 冻结所有船（含 AI）：输入已被 canControl 挡住，这里再清掉残余速度
+    for (const b of this.boats.values()) {
+      if (!b) continue;
+      if (b.vel) { b.vel.x = 0; b.vel.y = 0; }
+      b.vy = 0;
+    }
+    this.gloryCutT -= dt;
+    this.gloryCameraT += dt;
+    for (const f of this.gloryFlights) {
+      const arrived = f.t >= f.dur;
+      f.t += dt;
+      const k = THREE.MathUtils.clamp(f.t / f.dur, 0, 1);
+      // smoothstep：慢起慢停，像被托着飘过去；不再叠加高抛物线（低机位会出画）
+      const e = k * k * (3 - 2 * k);
+      const b = this.boats.get(f.id);
+      const tx = this.gloryLanding?.x ?? (Number(b?.pos?.x) || 0);
+      const ty = this.gloryLanding?.y ?? ((Number(b?.pos?.y) || 0) + 2.4);
+      const tz = this.gloryLanding?.z ?? (Number(b?.pos?.z) || 0);
+      // 小幅抛弧和落位弹跳，让金球看起来像接住后的实物。
+      const bounceT = Math.max(0, f.t - f.dur);
+      const bounce = bounceT < .42 ? Math.abs(Math.sin(bounceT * 16)) * (1 - bounceT / .42) * .48 : 0;
+      const bob = k >= 1
+        ? bounce + Math.sin(bounceT * 4 + f.phase) * .08 * Math.min(1, bounceT * 4)
+        : Math.sin(k * Math.PI) * 1.45;
+      f.pos.set(
+        THREE.MathUtils.lerp(f.from.x, tx, e),
+        THREE.MathUtils.lerp(f.from.y, ty, e) + bob,
+        THREE.MathUtils.lerp(f.from.z, tz, e),
+      );
+      if (!arrived && k >= 1) {
+        this.crown?.showCoronation(tx, ty - (this.crown?.deckY ?? ty), tz);
+      }
+      if (f.mesh) {
+        f.mesh.position.copy(f.pos);
+        // 慢速自转 + 轻微呼吸，飞行和悬停都保留
+        f.mesh.rotation.y += dt * 0.5;
+        f.mesh.scale.set(1 + bounce * .2, 1 - bounce * .27, 1 + bounce * .2);
       }
     }
-    const out = new Map();
-    for (const p of this.players.values()) {
-      let n = 0;
-      for (const [layer, v] of p.layerPts) {
-        if (v > 0 && v === best.get(layer)) n++;
+    if (this.gloryCutT <= 0) this.#stopGloryFlights();
+  }
+
+  #stopGloryFlights() {
+    for (const f of this.gloryFlights) {
+      this.fx?.stopAttached?.(`crown-glory-fly-${f.id}`);
+      if (!f.mesh) continue;
+      f.mesh.parent?.remove(f.mesh);
+      // 神像手里那颗本体归 CrownRun 清理，这里只收组队复制出来的球
+      if (f.owned) {
+        f.mesh.traverse((o) => {
+          o.geometry?.dispose();
+          o.material?.dispose?.();
+        });
       }
-      out.set(p.id, n);
+      f.mesh = null;
     }
-    return out;
+    this.gloryFlights.length = 0;
+    // 不重置 gloryCutStarted：一场比赛只演一次，done 广播重发不能让球回手重播
+    this.gloryCutT = 0;
   }
 
   #finish(sendNet = true) {
     this.#hideLayerCard();
     this.#hideLayerBanner();
-    // 计分：累计总分优先；同分依次比「单层得分第一的次数」和「最高到达层」，
-    // 仍然完全相同才算并列（此时按名单顺序取第一个，避免出现两个冠军结算）。
-    const layerWins = this.#layerWinCounts();
-    const sorted = [...this.players.values()].sort((a, b) =>
-      (b.score - a.score)
-      || ((layerWins.get(b.id) || 0) - (layerWins.get(a.id) || 0))
-      || ((b.layer || 0) - (a.layer || 0)));
-    this.winner = sorted[0]?.id ?? null;
-    const me = this.players.get(this.myId);
-    // 结算消息带上到达层：服务器按「最高层优先」记天梯榜 + 发积分
-    // 结算页需要每人：各层得分 / 层第一次数 / 掉层+落水次数。
-    // 缩圈层（第 7 层）的掉圈走 SkyTowerShrinkRun 自己的计数，不在 SkyTowerFall 里，单独并入。
-    const scores = sorted.map((p) => ({
-      id: p.id, name: p.name, score: p.score, ai: p.ai,
-      layer: (p.layer || 0) + 1, team: p.team || '',
-      layerPts: Object.fromEntries(p.layerPts),
-      layerWins: layerWins.get(p.id) || 0,
-      falls: (p.falls || 0) + (this.shrink?.fallsOf(p.id) || 0),
+    // 结算页接管画面：终局金球演出到此为止
+    this.#stopGloryFlights();
+    const scores = this.#rankedPlayers().map((p) => ({
+      id: p.id, name: p.name, score: p.score, ai: p.ai, team: p.team,
+      layer: p.layer + 1, layerPts: p.layerPts, layerWins: p.wins,
+      falls: p.falls + (this.shrink?.fallsOf(p.id) || 0),
+      contributions: p.contributions,
     }));
-    const layer = scores.reduce((m, s) => Math.max(m, s.layer || 1), 1);
-
-    // 组队模式：按队伍总分排名（队友个人分相加），个人分只作队内贡献展示。
-    let teams = null;
-    let winnerTeam = null;
-    let won = this.winner === this.myId;
-    if (this.teamMode) {
-      const rows = ['blue', 'red'].map((team) => {
-        const list = sorted.filter((p) => p.team === team);
-        const top = [...list].sort((a, b) => b.score - a.score)[0];
-        return {
-          team,
-          name: this.teamNames[team] || (team === 'blue' ? '蓝队' : '红队'),
-          score: list.reduce((s, p) => s + p.score, 0),
-          wins: list.reduce((s, p) => s + (layerWins.get(p.id) || 0), 0),
-          topLayer: list.reduce((m, p) => Math.max(m, p.layer || 0), 0),
-          ids: list.map((p) => p.id),
-          // 队伍面板：成员明细 + 全队掉落 + 队内积分最高者（房主/客机拿到的是同一份）
-          falls: list.reduce((s, p) => s + (p.falls || 0) + (this.shrink?.fallsOf(p.id) || 0), 0),
-          members: list.map((p) => ({ id: p.id, name: p.name, score: p.score, ai: !!p.ai })),
-          topPlayer: top ? { id: top.id, name: top.name, score: top.score } : null,
-        };
-      }).filter((t) => t.ids.length);
-      rows.sort((a, b) => (b.score - a.score) || (b.wins - a.wins) || (b.topLayer - a.topLayer));
-      teams = rows;
-      winnerTeam = rows[0]?.team || null;
-      won = !!me?.team && me.team === winnerTeam;
-      this.winner = rows[0]?.ids?.[0] || this.winner;
-    }
+    const me = scores.find((p) => p.id === this.myId);
+    const layer = Math.max(1, ...scores.map((p) => p.layer));
+    const teams = this.teamMode ? this.#rankedTeams(scores) : null;
+    const winnerTeam = teams?.[0]?.team || null;
+    this.winner = this.gloryIds?.[0] || teams?.[0]?.ids[0] || scores[0]?.id || null;
+    const won = this.teamMode ? !!me?.team && me.team === winnerTeam : this.winner === this.myId;
 
     const data = {
       won,
+      winner: this.winner,
       score: me?.score ?? 0,
       scores,
       layer,
@@ -2347,34 +3248,89 @@ export class SkyTowerMode {
       camera.lookAt(this.camLook);
       return true;
     }
-    // 逐层规则过场：镜头缓慢环绕本层平台（让玩家先看清楚这一层长什么样）
+    // 每层预览围绕本层目标，开赛后由原有镜头接管。
     if (this.phase === 'fight' && this.layerPhase === 'cutscene') {
-      const layer = this.layerIndex;
-      const y = layerY(layer);
-      const rad = layerRadius(layer) + 14;
-      const t = 1 - Math.max(0, this.cutsceneLeft) / Math.max(0.01, R.LAYER_CUTSCENE);
-      const a = 0.6 + t * Math.PI * 0.9;
-      const camY = y + 13 + Math.sin(t * Math.PI) * 3;
-      camera.position.set(Math.cos(a) * rad, camY, Math.sin(a) * rad);
-      this.camLook.set(0, y + 1.5, 0);
-      camera.lookAt(this.camLook);
+      setTowerPreviewCamera(camera, this.layerIndex, this.cutsceneLeft, this.camLook);
       return true;
     }
+    if (this.phase === 'end' && this.gloryFlights.length) {
+      if (this.gloryLanding) {
+        if (this.gloryCameraT >= GLORY_FLY_DUR + .24) return false;
+        const t = THREE.MathUtils.smoothstep(this.gloryCameraT, 0, GLORY_FLY_DUR);
+        const flight = this.gloryFlights[0];
+        this.camLook.copy(flight.pos).lerp(this.gloryLanding, t * .36);
+        camera.up.set(0, 1, 0);
+        camera.position.set(this.camLook.x + 12 * (1 - t), this.camLook.y + 4 + t * 1.5,
+          this.camLook.z - 15 - t * 3);
+        camera.lookAt(this.camLook);
+        return true;
+      }
+      this.camLook.set(0, 0, 0);
+      let count = 0;
+      for (const flight of this.gloryFlights) {
+        const boat = this.boats.get(flight.id);
+        if (!boat) continue;
+        this.camLook.add(boat.pos);
+        count++;
+      }
+      if (count) {
+        this.camLook.divideScalar(count);
+        let spread = 0;
+        for (const flight of this.gloryFlights) {
+          const boat = this.boats.get(flight.id);
+          if (boat) spread = Math.max(spread, boat.pos.distanceTo(this.camLook));
+        }
+        const t = THREE.MathUtils.smoothstep(this.gloryCameraT, 0, GLORY_END_TIME);
+        const angle = .90 - t * .75;
+        const distance = 12 + spread * 2.5 + (1 - t) * 5;
+        this.camLook.y += 2.4 + (1 - t) * 2;
+        camera.up.set(0, 1, 0);
+        camera.position.set(this.camLook.x + Math.cos(angle) * distance,
+          this.camLook.y + 5 + (1 - t) * 5, this.camLook.z + Math.sin(angle) * distance);
+        camera.lookAt(this.camLook);
+        return true;
+      }
+    }
+    // 第 8 层：第一人称固定射击台。
+    // 相机放在角色眼睛高度，朝向塔外 + 固定仰角；本地角色已被隐藏。
+    if (this.phase === 'fight' && this.layerPhase === 'round'
+      && this.footLayer === R.DROP.LAYER && this.drop) {
+      const me = this.players.get(this.myId);
+      if (me?.layer === R.DROP.LAYER && me.footOn) {
+        // 坠落演出：切到第三人称俯视，拍自己的角色掉下去
+        if (me.footFall) {
+          const f = me.footFall;
+          const roll = Math.sin(f.t * 3.4) * 0.12;
+          camera.up.set(Math.sin(roll), Math.cos(roll), 0);
+          camera.position.set(f.x, f.y + 3.0, f.z + 3.2);
+          camera.lookAt(f.x, f.y + 0.4, f.z);
+          return true;
+        }
+        const b = this.boats.get(this.myId);
+        if (b) {
+          const pose = this.drop.cameraPose(this.myId, b);
+          camera.up.set(0, 1, 0);
+          camera.position.set(pose.x, pose.y, pose.z);
+          camera.lookAt(pose.lx, pose.ly, pose.lz);
+          return true;
+        }
+      }
+    }
+    // 第 8/9 层沿用普通追尾镜头（和赛艇其他层一致）：
+    // 这里不再接管 updateCamera，交给 Game 的 CameraRig 跟人物/船体。
     return false;
   }
-
-  applyCameraShake() { /* 撞击顿挫由 Game.hitStop 统一处理 */ }
 
   /** 竞技场看台比分牌：天梯用「累计分 + 当前层 + 背包载重」代替 1v1 血量 */
   getScoreboard() {
     const me = this.players.get(this.myId);
     if (!me) return null;
-    const foe = [...this.players.values()]
-      .filter((p) => p.id !== this.myId)
-      .sort((a, b) => b.score - a.score)[0];
+    const foe = this.#rankedPlayers().find((p) => p.id !== this.myId && (!this.teamMode || p.team !== me.team));
     return {
-      myName: me.name, foeName: foe?.name || '对手',
-      myScore: me.score, foeScore: foe?.score ?? 0,
+      myName: this.teamMode ? (this.teamNames[me.team] || me.name) : me.name,
+      foeName: this.teamMode ? (this.teamNames[foe?.team] || '对手') : (foe?.name || '对手'),
+      myScore: this.teamMode ? this.#standing(me.team, 'teams').score : this.#standing(me.id).score,
+      foeScore: this.teamMode ? this.#standing(foe?.team, 'teams').score : (foe?.score ?? 0),
       myHp: me.cargo.length / R.CARGO_MAX,
       foeHp: (foe?.cargo.length ?? 0) / R.CARGO_MAX,
       round: (me.layer ?? 0) + 1,
@@ -2399,11 +3355,21 @@ export class SkyTowerMode {
       towerLayerPhase: this.layerPhase,
       towerLayerName: R.LAYER_INFO[this.layerIndex]?.name || `第 ${this.layerIndex + 1} 层`,
       towerLayerRule: R.LAYER_INFO[this.layerIndex]?.rule || '',
+      towerLayerTip: towerFloorTips[this.layerIndex] || '',
+      towerNextLayerName: R.LAYER_INFO[this.layerIndex + 1]?.name || '',
+      towerLayerAscending: this.layerPhase === 'travel' && !!this.localBoat?.liftRide,
+      towerReceiptTeamMode: this.teamMode,
+      towerLayerReceipt: this.layerReceipt && this.layerReceipt.layer >= this.layerIndex - 1
+        ? { ...this.layerReceipt, age: this.fightTime - this.layerReceipt.at + (this.gloryCameraT || 0) } : null,
+      towerStartTip: this.layerPhase === 'round' && this.layerTimeLeft >= R.LAYER_ROUND - 3.5,
+      towerSettledLayers: (this.teamMode ? this.#standing(me?.team, 'teams') : this.#standing(this.myId)).layerPts,
       towerWaitLeft: Math.max(0, this.layerWaitLeft),
       towerCutsceneLeft: Math.max(0, this.cutsceneLeft),
       // 组队赛制（暂未开放）时 HUD 右上角的队伍对抗条读这两个字段
       towerTeamNames: this.teamNames,
-      towerScore: me?.score ?? 0,
+      towerScore: this.#standing(this.myId).score,
+      towerTeamScores: Object.fromEntries(['blue', 'red'].map((team) =>
+        [team, this.#standing(team, 'teams').score])),
       towerCargo: me?.cargo.length ?? 0,
       towerCargoValue: cargoValue,
       towerLayer: this.layerIndex + 1,
@@ -2414,12 +3380,12 @@ export class SkyTowerMode {
         id: p.id, name: p.name, ai: p.ai, me: p.id === this.myId,
         team: p.team || '',
         style: p.style || null,
-        score: p.score, layer: p.layer + 1, cargo: p.cargo.length,
+        score: this.#standing(p.id).score, layer: p.layer + 1, cargo: p.cargo.length,
         goals: this.football?.goals.get(p.id) || 0,
         deliver: this.deliver?.scores.get(p.id) || 0,
-        // 第 3 层：主分是箱子、B 分是命中（客机这两个 Map 由 itemPick/itemHit 增量维护）
-        boxes: this.itemRush?.bx.get(p.id) || 0,
-        hits: this.itemRush?.hit.get(p.id) || 0,
+        // 第 3 层：成功传球 / 被炸次数（客机这两个 Map 由 towerBombPass/towerBombBoom 增量维护）
+        passes: this.itemRush?.pass.get(p.id) || 0,
+        booms: this.itemRush?.boom.get(p.id) || 0,
         dmg: Math.round(this.bossRush?.damageBy.get(p.id) || 0),
         // 第 5 层：被劈中次数（越少越好，榜单直接读它）；dnf = 掉出平台
         struck: this.thunder?.struckOf(p.id) || 0,
@@ -2428,7 +3394,13 @@ export class SkyTowerMode {
         kills: this.defense?.killsOf(p.id) || 0,
         // 第 7 层：累计里程（米）与掉圈次数
         meters: this.shrink?.metersOf(p.id) || 0,
-        falls: this.shrink?.fallsOf(p.id) || 0,
+        // 第 8 层：命中数；第 9 层：完成圈数
+        goods: this.drop?.hitsOf(p.id) || 0,
+        dropPts: this.drop?.pointsOf(p.id) || 0,
+        laps: this.bridge?.lapsOf(p.id) || 0,
+        falls: p.layer === R.BRIDGE.LAYER ? (this.bridge?.fallsOf(p.id) || 0)
+          : p.layer === R.DROP.LAYER ? (this.drop?.fallsOf(p.id) || 0)
+            : (this.shrink?.fallsOf(p.id) || 0),
         // 第 10 层：个人加冕次数
         crowns: this.crown?.playerCounts.get(p.id) || 0,
       })).sort((a, b) => b.score - a.score),
@@ -2446,7 +3418,7 @@ export class SkyTowerMode {
         ? (this.players.get(this.deliver.carrierId)?.name || '对手') : '',
       towerICarry: this.deliver?.carrierId === this.myId,
       towerDeliverScore: this.deliver?.scores.get(this.myId) || 0,
-      // 第 3 层道具箱大乱斗：道具栏沿用道具赛那三条槽（键位 1/2/3），
+      // 第 3 层烫手山芋：道具栏沿用道具赛那三条槽（键位 1/2/3），
       // 本层战绩单独给「箱子 / 命中」两项，主分是箱子
       // 第 4 层：双船打 BOSS（HUD 换成伤害口径，顶部第三格 = 本层伤害）
       towerBoss: (me?.layer ?? 0) === R.BOSSRUSH.LAYER && !!this.bossRush,
@@ -2457,8 +3429,13 @@ export class SkyTowerMode {
       towerBossEnraged: !!this.bossRush?.enraged,
       towerRush: (me?.layer ?? 0) === R.ITEMRUSH.LAYER && !!this.itemRush,
       towerRushLeft: Math.ceil(Math.max(0, this.itemRush?.timeLeft ?? 0)),
-      towerRushBoxes: this.itemRush?.bx.get(this.myId) || 0,
-      towerRushHits: this.itemRush?.hit.get(this.myId) || 0,
+      towerRushPass: this.itemRush?.pass.get(this.myId) || 0,
+      towerRushBoom: this.itemRush?.boom.get(this.myId) || 0,
+      towerRushCarry: !!this.itemRush && this.itemRush.bomb.holder === this.myId,
+      towerRushHolder: this.itemRush?.bomb.holder || null,
+      towerRushHolderName: this.itemRush?.bomb.holder
+        ? (this.players.get(this.itemRush.bomb.holder)?.name || '对手') : '',
+      towerRushFuse: Math.max(0, this.itemRush?.bomb.fuse ?? 0),
       // 第 5 层落雷竞技：本层口径 = 被劈次数（越少越好）+ 下一波倒计时
       towerThunder: (me?.layer ?? 0) === R.THUNDER.LAYER && !!this.thunder,
       towerThunderLeft: Math.ceil(Math.max(0, this.thunder?.timeLeft ?? 0)),
@@ -2480,22 +3457,22 @@ export class SkyTowerMode {
       towerShrinkRing: +(this.shrink?.ringR ?? 0).toFixed(1),
       towerShrinkFalls: this.shrink?.fallsOf(this.myId) || 0,
       towerShrinkLeader: this.shrink?.leaderId?.() || null,
-      // 第 8 层水晶攻防：双方剩余段数 / 护罩 / 泡泡弹药
-      towerCrystal: (me?.layer ?? 0) === R.CRYSTAL.LAYER && !!this.crystal,
-      towerCrystalMine: this.crystal?.segsOf(this.#sideOf(this.myId)) ?? 0,
-      towerCrystalFoe: this.crystal?.segsOf(1 - this.#sideOf(this.myId)) ?? 0,
-      towerCrystalMineHp: this.crystal?.hpRatio(this.#sideOf(this.myId)) ?? 0,
-      towerCrystalFoeHp: this.crystal?.hpRatio(1 - this.#sideOf(this.myId)) ?? 0,
-      towerCrystalShield: Math.max(0, this.crystal?.shieldLeft ?? 0),
-      towerCrystalCharges: this.crystal?.charges.get(this.myId) || 0,
-      towerCrystalLeft: Math.ceil(Math.max(0, this.crystal?.timeLeft ?? 0)),
-      // 第 9 层涂地竞速：双方覆盖率（%）
-      towerPaint: (me?.layer ?? 0) === R.PAINT.LAYER && !!this.paint,
-      towerPaintMine: this.paint ? Math.round(this.paint.ratioOf(this.#sideOf(this.myId)) * 100) : 0,
-      towerPaintFoe: this.paint ? Math.round(this.paint.ratioOf(1 - this.#sideOf(this.myId)) * 100) : 0,
-      towerPaintLeft: Math.ceil(Math.max(0, this.paint?.timeLeft ?? 0)),
-      towerPaintBreak: Math.max(0, this.paint?.inkBreak.get(this.myId) || 0),
-      towerPaintRush: !!this.paint && this.paint.timeLeft <= R.PAINT.FINAL_RUSH,
+      // 第 8 层云端射击馆：命中数 / 得分 / 命中率 / 掉落次数
+      towerDrop: (me?.layer ?? 0) === R.DROP.LAYER && !!this.drop,
+      towerDropLeft: Math.ceil(Math.max(0, this.drop?.timeLeft ?? 0)),
+      towerDropHits: this.drop?.hitsOf(this.myId) || 0,
+      towerDropPts: this.drop?.pointsOf(this.myId) || 0,
+      towerDropShots: this.drop?.shotsOf(this.myId) || 0,
+      towerDropAcc: this.drop?.accuracyOf(this.myId) || 0,
+      towerDropFalls: this.drop?.fallsOf(this.myId) || 0,
+      // 第 9 层断桥环跑：圈数 / 下一个检查点 / 跑动分
+      towerBridge: (me?.layer ?? 0) === R.BRIDGE.LAYER && !!this.bridge,
+      towerBridgeLeft: Math.ceil(Math.max(0, this.bridge?.timeLeft ?? 0)),
+      towerBridgeLaps: this.bridge?.lapsOf(this.myId) || 0,
+      towerBridgeCp: this.bridge?.cpOf(this.myId) || 0,
+      towerBridgePassed: this.bridge?.cpCountOf(this.myId) || 0,
+      towerBridgePts: this.bridge?.pointsOf(this.myId) || 0,
+      towerBridgeFalls: this.bridge?.fallsOf(this.myId) || 0,
       // 第 10 层加冕仪式：双方次数 / 持冠者 / 加冕读条
       towerCrown: (me?.layer ?? 0) === R.CROWN.LAYER && !!this.crown,
       towerCrownMine: this.crown?.counts[this.#sideOf(this.myId)] || 0,
@@ -2505,6 +3482,9 @@ export class SkyTowerMode {
         ? (this.players.get(this.crown.holder)?.name || '对手') : '',
       towerCrownCarry: !!this.crown && this.crown.isHolder(this.myId),
       towerCrownCharge: this.crown?.chargeRatio() ?? 0,
+      towerCrownContested: this.crown?.contested ?? false,
+      towerCrownAlly: !!(this.teamMode && this.crown?.holder
+        && this.#sideOf(this.crown.holder) === this.#sideOf(this.myId)),
       towerCrownLeft: Math.ceil(Math.max(0, this.crown?.timeLeft ?? 0)),
       towerCrownLock: Math.max(0, (this.crown?.crownLock.get(this.myId) || 0) - (this.crown?.elapsed ?? 0)),
       // UI 只在天梯第 3 层才显示这三格（见 ui.js 的 d.towerRush 判断）
@@ -2530,41 +3510,60 @@ export class SkyTowerMode {
   }
 
   handleNet(e) {
-    if (!e) return;
+    if (!e || this.finished) return;
+    const eventLayer = towerEventLayer(e.t);
+    if (eventLayer !== null && eventLayer < this.layerIndex) return;
+    if (this.isHost && eventLayer !== null
+      && (eventLayer !== this.layerIndex || this.layerPhase !== 'round')) return;
     if (e.t === 'towerDash') {
       const p = this.players.get(e.id);
       if (p) { p.energy = e.e; p.overheat = e.oh; }
     } else if (e.t === 'towerScore') {
+      if (this.isHost || (Number.isInteger(e.l) && e.l !== this.layerIndex)) return;
       const p = this.players.get(e.id);
       if (p) p.score = e.s;
     } else if (e.t === 'towerCrownScore') {
+      if (this.isHost || this.layerIndex !== R.CROWN.LAYER || this.layerPhase !== 'round') return;
       // 客机：加冕 +8 分跟着房主的总分走（先同步分数，再交给 crown 处理次数/事件）
       const p = this.players.get(e.id);
       if (p && Number.isFinite(e.s)) p.score = e.s;
       this.crown?.applyNet(e);
     } else if (e.t === 'towerOpen') {
+      if (this.isHost || e.layer !== this.layerIndex || this.layerPhase === 'done') return;
       this.#applyRemoteUplift(e.layer);
     } else if (e.t === 'towerLayer') {
       // 客机：房主权威的逐层状态（等待 / 过场 / 比赛 / 上楼 / 结算）
       this.#applyLayerState(e);
     } else if (e.t === 'towerPull') {
+      if (this.isHost || !Number.isInteger(e.layer)
+        || e.layer < this.layerIndex || e.layer > Math.min(layerCount() - 1, this.layerIndex + 1)) return;
       // 超时没上楼：房主点名强拉，每个客户端只挪自己的船
       if (Array.isArray(e.ids) && e.ids.includes(this.myId)) {
         const p = this.players.get(this.myId);
         const boat = this.boats.get(this.myId);
-        if (p && boat && (p.layer | 0) !== (e.layer | 0)) {
-          this.#teleportToLayer(this.myId, p, boat, e.layer);
+        if (p && boat) {
+          if ((p.layer | 0) !== (e.layer | 0)) {
+            this.#teleportToLayer(this.myId, p, boat, e.layer);
+          } else {
+            // 本地已经在这层（只是房主没收到落地包）：必须补一条确认，
+            // 否则房主那边的楼层记录永远停在上层，双方层号对不上。
+            this.#broadcastLand(this.myId, e.layer | 0);
+          }
         }
       }
     } else if (e.t === 'towerLand') {
       // 别人落地：只同步逻辑层，位置由各端自己的物理/状态同步负责
       const p = this.players.get(e.id);
       const layer = Math.max(0, Math.min(layerCount() - 1, e.layer | 0));
+      if (!p || layer < p.layer || layer > this.layerIndex + 1) return;
+      if (layer > p.layer) this.fall.cancel(e.id);
       if (layer === R.CROWN.LAYER) this.#hideTopLayerSpire();
       if (p) p.layer = layer;
       const b = this.boats.get(e.id);
       if (b && e.id !== this.myId) b.skyLayer = layer;
     } else if (e.t === 'towerEnd') {
+      // towerEnd 是房主的结算广播；房主自己不接受别人发来的结算（避免客机抢先定分）
+      if (this.isHost && !this.solo) return;
       // 房主结算完成：客机也必须停表、收卡并弹出同一份结算页。
       this.winner = e.winner;
       if (this.finished) return;
@@ -2574,22 +3573,23 @@ export class SkyTowerMode {
       this.endTimer = 0;
       this.#hideLayerCard();
       this.#hideLayerBanner();
+      // 房主的结算页已经弹出：客机的金球过场同步收掉
+      this.#stopGloryFlights();
       if (e.data) {
         const me = this.players.get(this.myId);
         const d = { ...e.data };
         // 胜负与自己的分数要按本端玩家重算，不能照抄房主的 won/score。
         d.won = d.teamMode
           ? (!!me?.team && me.team === d.winnerTeam)
-          : this.myId === d.winner;
+          : this.myId === (d.winner ?? e.winner);
         if (me) {
           // 分数与各层明细一律以房主那份为准：客机本地可能有同步延迟，
           // 不能让两端结算页出现不同分数 / 不同掉落次数。
           const mine = (d.scores || []).find((s) => s.id === this.myId);
           if (mine) {
-            me.score = mine.score;
             d.score = mine.score;
           } else {
-            d.score = me.score;
+            d.score = this.#standing(me.id).score;
           }
           d.myTeam = me.team || '';
         }
@@ -2603,7 +3603,8 @@ export class SkyTowerMode {
       // f 保持一致，客机收到后只确认、不重播（见 SkyTowerFall.applyStart）。
       if (!this.isHost || this.solo) return;
       const p = this.players.get(e.id);
-      if (!p || !p.alive || (p.layer | 0) !== (e.layer | 0)) return;
+      if (!p || !p.alive || p.layer !== e.layer
+        || this.layerIndex !== e.layer || this.phase !== 'fight') return;
       if (this.fall.has(e.id)) return;
       this.fall.announceStart(this.fall.start({
         id: e.id, f: e.f, layer: e.layer | 0,
@@ -2612,10 +3613,10 @@ export class SkyTowerMode {
       }, false));
     } else if (e.t === 'towerFallStart') {
       // 房主是唯一权威，自己不接收别处的 Start
-      if (!this.isHost) this.fall.applyStart(e);
+      if (!this.isHost && this.players.get(e.id)?.layer === e.layer) this.fall.applyStart(e);
     } else if (e.t === 'towerFallEnd') {
       // 回场只认房主 End：客机绝不自己决定落点
-      this.fall.applyEnd(e);
+      if (!this.isHost && this.players.get(e.id)?.layer === e.layer) this.fall.applyEnd(e);
     } else if (e.t === 'footBall') {
       if (e.hit) {
         // 客机的"我撞到球了"补报：只让房主接受，其他客机忽略（否则会把球画乱）。
@@ -2628,7 +3629,7 @@ export class SkyTowerMode {
         return;
       }
       // 客机：不跑物理，只跟房主快照（球是全场唯一的动态刚体）
-      this.football?.applyRemote(e);
+      if (this.layerIndex === 0 && this.layerPhase === 'round') this.football?.applyRemote(e);
     } else if (e.t === 'deliverGrab' && e.req) {
       // 客机的"我抢到包子了"补报：房主用即时上报位置复核后发权威 deliverGrab
       const p = this.players.get(e.id);
@@ -2637,22 +3638,25 @@ export class SkyTowerMode {
       if (this.isHost) this.deliver?.applyGrabRequest(e, this.boats.get(e.id));
       return;
     } else if (e.t === 'deliverGrab' || e.t === 'deliverDrop' || e.t === 'bubbleSpawn' || e.t === 'bubblePop') {
-      this.deliver?.applyNet(e);
+      if (this.layerIndex === R.DELIVER.LAYER && this.layerPhase === 'round') this.deliver?.applyNet(e);
     } else if (e.t === 'deliverScore') {
-      this.deliver?.applyNet(e);
+      if (this.isHost || this.layerIndex !== R.DELIVER.LAYER || this.layerPhase !== 'round') return;
+      if (!this.deliver?.applyNet(e)) return;
       const p = this.players.get(e.id);
       if (p) p.score += R.DELIVER.SCORE;
     } else if (e.t === 'footGoal') {
+      if (this.layerIndex !== 0 || this.layerPhase !== 'round') return;
       const p = this.players.get(e.id);
       if (p) {
         p.score = e.s ?? (p.score + 1);
         this.football?.addGoal(e.id);
-        if (e.id !== this.myId) this.onToast(`⚽ ${p.name} 进球（${p.score} 分）`);
+        this.onToast(`⚽ ${e.id === this.myId ? '你' : p.name} 打进一球`);
       }
     } else if (this.itemRush
       && (e.t === 'itemPick' || e.t === 'itemUse' || e.t === 'itemHeld'
-        || e.t === 'itemHit' || e.t === 'itemFx' || e.t === 'itemRushEnd')) {
-      // 第 3 层：整套道具消息直接交给本层的 ItemManager（它就是道具赛那一份）
+        || e.t === 'itemHit' || e.t === 'itemFx' || e.t === 'itemRushEnd'
+        || e.t === 'towerBombState' || e.t === 'towerBombPass' || e.t === 'towerBombBoom')) {
+      // 第 3 层：道具箱消息交给本层 ItemManager，炸弹消息由本层自己处理
       this.itemRush.applyNet(e);
     } else if (this.bossRush && (e.t === 'towerBossState' || e.t === 'towerBossCast'
       || e.t === 'towerBossHit' || e.t === 'towerBossHurt' || e.t === 'towerBossEnd')) {
@@ -2670,12 +3674,12 @@ export class SkyTowerMode {
       || e.t === 'towerShrinkEnd')) {
       // 第 7 层：圈半径/里程快照 / 别人掉圈 / 本层结算
       this.shrink.applyNet(e);
-    } else if (this.crystal && typeof e.t === 'string' && e.t.startsWith('towerCrystal')) {
-      // 第 8 层：水晶血量 / 箱子 / 泡泡 / 破碎 / 结算
-      this.crystal.applyNet(e);
-    } else if (this.paint && typeof e.t === 'string' && e.t.startsWith('towerPaint')) {
-      // 第 9 层：归属快照 / 断笔 / 泡泡清色 / 结算
-      this.paint.applyNet(e);
+    } else if (this.drop && typeof e.t === 'string' && e.t.startsWith('towerDrop')) {
+      // 第 8 层：目标快照 / 射击上报 / 炸弹命中 / 掉落 / 结算
+      this.drop.applyNet(e);
+    } else if (this.bridge && typeof e.t === 'string' && e.t.startsWith('towerBridge')) {
+      // 第 9 层：跑圈快照 / 检查点 / 掉落 / 结算
+      this.bridge.applyNet(e);
     } else if (this.crown && typeof e.t === 'string' && e.t.startsWith('towerCrown')) {
       // 第 10 层：皇冠状态 / 抢冠 / 掉冠 / 加冕 / 结算
       this.crown.applyNet(e);
@@ -2694,6 +3698,8 @@ export class SkyTowerMode {
     this.#hideLayerCard();
     this.#hideLayerBanner();
     this.#endIntro();
+    // 退出天梯时金球过场可能还在播，先收球再让 CrownRun 释放资源
+    this.#stopGloryFlights();
     this.football?.dispose();
     this.deliver?.dispose();
     this.itemRush?.dispose();
@@ -2701,11 +3707,13 @@ export class SkyTowerMode {
     this.thunder?.dispose();
     this.defense?.dispose();
     this.shrink?.dispose();
-    this.crystal?.dispose();
-    this.paint?.dispose();
+    this.drop?.dispose();
+    this.bridge?.dispose();
     this.crown?.dispose();
     this.fall?.dispose();
     this.scenery?.dispose();
+    this.floorArt?.dispose();
+    this.thunderFestival?.dispose();
     this.arena?.dispose();
     if (this.cargoGroup) {
       this.cargoGroup.traverse((o) => {
@@ -2738,10 +3746,11 @@ export const SKY_TOWER_NET_TYPES = [
   'footBall', 'footGoal',
   // 第 2 层泡泡送包子：抢货 / 掉货 / 送达 / 泡泡生成与爆炸
   'deliverGrab', 'deliverDrop', 'deliverScore', 'bubbleSpawn', 'bubblePop',
-  // 第 3 层道具箱大乱斗：开箱 / 放道具 / 持有列表 / 命中 / 特效 + 本层结束。
+  // 第 3 层烫手山芋：道具箱五条 + 炸弹状态 / 传球 / 爆炸 + 本层结束。
   // 前五个就是道具赛那套（服务器白名单里本来就有），天梯这边必须同样订阅，
   // 否则第 3 层在联机里"自己吃得到、看不见别人动"。
   'itemPick', 'itemUse', 'itemHeld', 'itemHit', 'itemFx', 'itemRushEnd',
+  'towerBombState', 'towerBombPass', 'towerBombBoom',
   // 第 4 层雷霆龙骑士：位姿/血量/读条/输出上报/玩家受击/结算
   // 注意不要写成怪物模式的 bossState/bossHit —— 那两套消息语义完全不同
   'towerBossState', 'towerBossCast', 'towerBossHit', 'towerBossHurt', 'towerBossEnd',
@@ -2752,12 +3761,11 @@ export const SKY_TOWER_NET_TYPES = [
   'towerDefSpawn', 'towerDefState', 'towerDefHit', 'towerDefHurt', 'towerDefEnd',
   // 第 7 层缩圈：圈半径+里程快照 / 掉圈上报 / 本层结算
   'towerShrinkState', 'towerShrinkFall', 'towerShrinkEnd',
-  // 第 8 层水晶攻防：血量/箱子/弹药快照、泡泡请求与生成、撞击上报、爆炸推人、破碎、结算
-  'towerCrystalState', 'towerCrystalBox', 'towerCrystalFire', 'towerCrystalBubble',
-  'towerCrystalHit', 'towerCrystalHp', 'towerCrystalPopPush',
-  'towerCrystalDown', 'towerCrystalEnd',
-  // 第 9 层涂地竞速：归属快照、断笔、泡泡请求/爆点、结算
-  'towerPaintState', 'towerPaintBreak', 'towerPaintFire', 'towerPaintPop', 'towerPaintEnd',
+  // 第 8 层云端射击馆：目标快照 / 射击上报 / 炸弹命中 / 掉落 / 结算
+  'towerDropState', 'towerDropPick', 'towerDropSwing', 'towerDropHit',
+  'towerDropFall', 'towerDropEnd',
+  // 第 9 层断桥环跑：跑圈快照 / 检查点 / 掉落 / 结算
+  'towerBridgeState', 'towerBridgeCp', 'towerBridgeFall', 'towerBridgeEnd',
   // 第 10 层加冕仪式：皇冠状态、抢冠、掉冠、加冕、泡泡、击退、掉落、结算
   'towerCrownState', 'towerCrownGrab', 'towerCrownDrop', 'towerCrownScore',
   'towerCrownFire', 'towerCrownBubble', 'towerCrownPop', 'towerCrownKnock',

@@ -4,7 +4,9 @@
 //   { key, name, color, glyph, img, imgSm }
 // - img  ：商店大图（1536²，1~2MB），只给商品卡用；
 // - imgSm：96² 的小图（约 10KB），名次栏/名单里一律用它，否则三名玩家各戴 3 枚就是 6MB 贴图。
-// 老徽章没有 PNG 时退回「色块 + 一个字」的内联样式，不会出现空框。
+// 老徽章没有 PNG 时退回「色块 + 一个字」；占位真图到位后自动改用图片（清单只含已落盘文件）。
+import { BADGE_PLACEHOLDER } from './glyphIconManifest.js';
+
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -24,7 +26,9 @@ export function badgeChips(badges, { cls = 'p-badge', max = MAX_BADGES } = {}) {
     const src = b.imgSm || b.img || '';
     return src
       ? `<img class="${cls}" src="${esc(src)}" alt="" title="${esc(name)}" aria-label="${esc(name)}">`
-      : `<i class="${cls}" style="--c:${esc(b.color || '#FFD166')}" title="${esc(name)}" aria-label="${esc(name)}">${esc(b.glyph || '★')}</i>`;
+      : BADGE_PLACEHOLDER
+        ? `<img class="${cls}" src="${BADGE_PLACEHOLDER}" alt="" title="${esc(name)}" aria-label="${esc(name)}">`
+        : `<i class="${cls}" style="--c:${esc(b.color || '#FFD166')}" title="${esc(name)}" aria-label="${esc(name)}">${esc(b.glyph || '★')}</i>`;
   }).join('');
   return `<span class="badge-row">${chips}</span>`;
 }

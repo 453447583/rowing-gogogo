@@ -405,6 +405,8 @@ export class ArenaMode {
     const input = this.opts.input;
     if (input) {
       input.bossItemMode = true;
+      // 与 BossMode 同口径：全局 input 可能还残留上一局的「下车技能」状态
+      input.skillMode = false;
       input.onItem = (slot) => this.useItemSlot(slot);
     }
 
@@ -2974,6 +2976,7 @@ export class ArenaMode {
     if (input) {
       input.bossItemMode = false;
       input.onItem = null;
+      input.skillMode = false;
     }
   }
 }

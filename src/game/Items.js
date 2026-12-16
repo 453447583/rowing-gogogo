@@ -6,6 +6,7 @@ import { makeContactShadowTexture } from './Textures.js';
 import { loadEffectTexture } from './effectTextures.js';
 import { homingConfig, steerHoming, segmentDistance } from './Homing.js';
 import { audio, itemSfxName } from '../audio/AudioEngine.js';
+import { settings } from '../settings.js';
 
 // 道具系统：道具箱拾取 + 6 种道具 + 闪电（暴风雨）
 // 联机：道具箱拾取/道具使用/命中结果/闪电 通过服务器转发同步；
@@ -34,7 +35,9 @@ export const ITEM_DEFS = {
   gate: { name: '逆流之门', icon: '🚪', color: 0xb07bff, desc: '瞬移到前一名身后10米' },
   bladestorm: { name: '剑刃风暴', icon: '⚔️', color: 0x9fe8ff, desc: '12米内剑刃回旋3秒，撞上被弹开并减速' },
   sanctuary: { name: '圣域', icon: '✨', color: 0xfff2c0, desc: '身后落一片圣域6秒，进入者减速并被推开' },
-  barrier: { name: '护盾墙', icon: '🧱', color: 0x4fd0ff, desc: '身后展开14米护盾墙4秒，挡下所有来袭弹' },
+  barrier: { name: '水幕护墙', icon: '🌊', color: 0xa8c6b2, desc: '身后展开水幕护墙4秒，拦截来袭弹道' },
+  synergy: { name: '协同信标', icon: '⚓', color: 0xd6ae62, desc: '为队友提供短暂氮气与护盾；单人时强化自身' },
+  icecage: { name: '冰封弹', icon: '❄️', color: 0xc7e1d7, desc: '追踪前方对手，命中后减速并附着短暂冰霜' },
 };
 
 // 怪物模式（打 BOSS）的独立道具池：只保留对 BOSS 有明确结算的道具。
@@ -124,16 +127,16 @@ const ZONE_KINDS = ['holystorm', 'sanctuary', 'barrier', 'bladestorm'];
 // 「纯攻击」道具：领先者（t < 0.25）抽不到。
 // 第一名还能炸人既没道理、也会让领先方滚雪球，把反超空间留给后面的人。
 const LEAD_BLOCK_ITEMS = [
-  'bomb', 'missile', 'octopus', 'bubblefly', 'torpedo', 'rvortex', 'fish',
+  'bomb', 'missile', 'icecage', 'octopus', 'bubblefly', 'torpedo', 'rvortex', 'fish',
   'bloodlance', 'holystorm', 'gate',
 ];
 // 保底池：连续两次攻击白给后，下一个箱子强制从这里出
 const COMEBACK_POOL = [
-  'bloodlance', 'holystorm', 'gate', 'torpedo', 'bomb', 'missile', 'fish', 'rvortex',
+  'bloodlance', 'holystorm', 'gate', 'torpedo', 'bomb', 'missile', 'icecage', 'fish', 'rvortex',
 ];
 // 计入「攻击是否落空」的道具（区域/防御型不进统计）
 const ATTACK_ITEMS = [
-  'bomb', 'missile', 'octopus', 'bubblefly', 'torpedo', 'rvortex', 'fish',
+  'bomb', 'missile', 'icecage', 'octopus', 'bubblefly', 'torpedo', 'rvortex', 'fish',
   'bloodlance', 'holystorm', 'gate', 'ink', 'tide', 'slowboat', 'waterfall',
 ];
 
@@ -213,6 +216,7 @@ const WARN_SFX = {
   octopus: 'item_warn_octopus',
   bubblefly: 'item_warn_bubblefly',
   torpedo: 'item_warn_torpedo',
+  icecage: 'item_warn_missile',
   bloodlance: 'item_warn_bloodlance',
   vortex: 'item_warn_vortex',
   holystorm: 'item_warn_holystorm',
@@ -224,7 +228,7 @@ const WARN_SFX = {
 const HIT_SFX_BY_ITEM = {
   bomb: 'item_hit_bomb', missile: 'item_hit_missile', octopus: 'item_hit_octopus',
   bubblefly: 'item_hit_bubblefly', torpedo: 'item_hit_torpedo',
-  bloodlance: 'item_hit_bloodlance', vortex: 'item_hit_vortex',
+  bloodlance: 'item_hit_bloodlance', vortex: 'item_hit_vortex', icecage: 'item_hit_missile',
   ink: 'item_hit_ink', slowboat: 'item_hit_slowboat', tide: 'item_hit_tide',
   fish: 'item_hit_fish', rvortex: 'item_hit_rvortex', waterfall: 'item_hit_waterfall',
   holystorm: 'item_hit_holystorm', sanctuary: 'item_hit_sanctuary',
@@ -275,6 +279,8 @@ function rollItem(rank, total, pool = null) {
     bladestorm: 0.9 - t * 0.2,
     sanctuary: 1.6 - t * 0.9,
     barrier: 1.4 - t * 0.8,
+    synergy: 1.0,
+    icecage: 0.4 + t * 1.2,
     // 纯翻盘型：只随落后程度上升
     bloodlance: 0.3 + t * 1.6,
     holystorm: 0.4 + t * 1.7,
@@ -639,6 +645,20 @@ export class ItemBoxField {
   }
 
   /**
+   * 整场显隐。道具箱是 6 个独立的 InstancedMesh / Points 直接挂在 scene 上（没有统一
+   * group 节点），所以隐藏必须逐个关。BOSS 战「角色下车单挑」要把场地清干净、只留 BOSS
+   * 与角色，给 BossMode 一个一次性开关，避免在外面散着改 visible 漏掉某一层。
+   */
+  setVisible(v) {
+    const on = v !== false;
+    for (const o of [this.panels, this.frames, this.marks, this.rivets,
+      this.shadows, this.points, this.debris]) {
+      if (o) o.visible = on;
+    }
+    this.visible = on;
+  }
+
+  /**
    * 在某点炸开一堆碎片。x/y/z 是箱体中心的世界坐标。
    * 供 update 内部的"箱子被吃掉"自动调用，也可以外部手动触发。
    */
@@ -888,6 +908,9 @@ export class ItemManager {
     // 天梯第 3 层的计分钩子：开箱 / 命中各回调一次
     this.onTakeBox = typeof opts.onTakeBox === 'function' ? opts.onTakeBox : null;
     this.onHit = typeof opts.onHit === 'function' ? opts.onHit : null;
+    // 道具赛分项统计：id -> { hit, defend, taken }。
+    // 只在本端权威处记一次（发射 itemHit / 拦截成功），避免联机两端各记一遍。
+    this.itemStats = new Map();
     // 拾取的高度过滤。默认 Infinity = 关闭，所有老玩法（竞速/竞技场）行为一字不变。
     // 天梯必须开：10 层玻璃盘在 xz 上是完全重叠的，只按平面距离判的话，
     // 第 1 层的船会把第 3 层头顶 36m 处的箱子隔空吃掉。
@@ -1093,7 +1116,7 @@ export class ItemManager {
     // 音效绝不能影响玩法：任何异常（音频节点/浏览器策略/脏坐标）都只让这一声不响，
     // 不能冒出去中断 useItem 或 handleNet —— 那样道具会整个失效。
     try {
-    const sfx = WARN_SFX[item];
+    const sfx = settings.get('itemWarningsAudio') ? WARN_SFX[item] : null;
     if (ownerId === this.myId || !sfx) return;
     const me = this.getBoats()?.get(this.myId);
     if (!me) return;
@@ -1127,11 +1150,15 @@ export class ItemManager {
    */
   #float(id, main, sub, tone = 'blue', life = FLOAT_LIFE) {
     if (id !== this.myId) return;
+    if (!settings.get('itemTextHints')) return;
     this.onFloat?.(main, sub, tone, life);
   }
 
   /** 被护盾挡下时告诉受害者一声：否则 shield_break 永远播不到（命中消息根本没发出去） */
   #reportBlocked(targetId, ownerId, x, z, item = '', src = 'shield') {
+    // 防御成功只在权威端（拦截发生的那一端）记一次；
+    // 远端 handleNet('itemFx'/'blocked') 只播演出，不再计数，避免翻倍。
+    this.#statBump(targetId, 'defend');
     try {
     const skill = ITEM_DEFS[item]?.name || FX_ITEM_NAME[item] || '';
     if (targetId === this.myId) {
@@ -1292,10 +1319,11 @@ export class ItemManager {
         add('fxSwordStorm', orbitAt(R * 0.26, 5.4, (i / 4) * Math.PI * 2, 1.3), 0.75, 1.3, `storm${i}`);
       }
     } else if (kind === 'barrier') {
-      // 护盾墙：3 个青色半球罩沿墙向排开、互相压叠成一道连续力场墙
+      // 用库存水流特效标出横向拦截带。
       for (let i = 0; i < 3; i++) {
-        const u = (i - 1) * r * 0.5;
-        add('shield', at(x + hx * u, z + hz * u, 0.15), 1.9, 0.15, `seg${i}`);
+        const u = (i - 1) * r * 0.72;
+        add('toonWater', at(x + hx * u, z + hz * u, this.groundAt(x, z, this.clock) + 0.2),
+          0.55, 0.2, `seg${i}`);
       }
     }
     return zone;
@@ -1590,6 +1618,33 @@ export class ItemManager {
     return rollItem(rank, total, pool);
   }
 
+  /** 道具赛分项 +1：命中 / 防御成功 / 被击 */
+  #statBump(id, key) {
+    if (!id) return;
+    let s = this.itemStats.get(id);
+    if (!s) { s = { hit: 0, defend: 0, taken: 0 }; this.itemStats.set(id, s); }
+    s[key] = (s[key] || 0) + 1;
+  }
+
+  /** 结算数据快照（单人练习 / 房主本地结算读它） */
+  getItemStats() {
+    const out = {};
+    for (const [id, s] of this.itemStats) out[id] = { ...s };
+    return out;
+  }
+
+  /**
+   * 所有 itemHit 的唯一发射口：顺手记命中者的命中、受击者的被击。
+   * 之前十几处直接 net.send，结算想统计却没有统一入口。
+   */
+  #emitHit(msg) {
+    if (msg.id && (msg.by || this.myId)) {
+      this.#statBump(msg.by || this.myId, 'hit');
+      this.#statBump(msg.id, 'taken');
+    }
+    this.net?.send?.(msg);
+  }
+
   /** 记一次攻击出手，等待结算是否命中 */
   #noteAttackUse(id, item) {
     if (!ATTACK_ITEMS.includes(item)) return;
@@ -1707,6 +1762,11 @@ export class ItemManager {
     const boats = this.getBoats();
     const boat = boats.get(id);
     if (!boat) return false;
+    const iceTarget = item === 'icecage' ? this.#findChaseTarget(id) : null;
+    if (item === 'icecage' && !iceTarget) {
+      this.#float(id, '暂无对手可锁定', '冰封弹', 'red');
+      return false;
+    }
 
     // 道具音效：只给本地艇播。这个函数同时给 AI 和客机回放用（Items 的 AI
     // 自动放道具、联机 itemUse 回放都走这里），全播就变成一堆非定位音叠在一起，
@@ -1766,6 +1826,20 @@ export class ItemManager {
         this.#playFx('missile', boat.pos.x, boat.pos.z, 1.4, boat.heading);
         this.net.send({ t: 'itemUse', id, item, x: boat.pos.x, z: boat.pos.z, vx: vx0, vz: vz0, target, life: +proj.life.toFixed(2) });
         this.#float(id, '已发射', '追踪导弹', 'blue');
+        break;
+      }
+      case 'icecage': {
+        const target = iceTarget;
+        const launch = homingConfig('icecage').launch;
+        const vx0 = Math.sin(boat.heading) * launch;
+        const vz0 = Math.cos(boat.heading) * launch;
+        const proj = this.#addProjectile({
+          type: 'icecage', owner: id, x: boat.pos.x, z: boat.pos.z,
+          vx: vx0, vz: vz0, target, mesh: this.#makeMissile(true),
+        });
+        this.#playFx('fxIceMist', boat.pos.x, boat.pos.z, 0.9, boat.heading);
+        this.net.send({ t: 'itemUse', id, item, x: boat.pos.x, z: boat.pos.z, vx: vx0, vz: vz0, target, life: +proj.life.toFixed(2) });
+        this.#float(id, '冰封弹发射', '追踪前方对手', 'green');
         break;
       }
       case 'octopus': {
@@ -1845,7 +1919,7 @@ export class ItemManager {
           this.#playFx('fxMonsterRoar', ob.pos.x, ob.pos.z, 1.0);
           this.#spawnBurst(ob.pos.x, ob.pos.z, 4);
           this.#playFx('hit', ob.pos.x, ob.pos.z, 1);
-          this.net.send({ t: 'itemHit', id: oid, by: id, fx: 'inkStun', dur: 1, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
+          this.#emitHit({ t: 'itemHit', id: oid, by: id, fx: 'inkStun', dur: 1, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
           // 本地副本立即生效：自己是受害者时真实生效，否则仅远程视觉
           ob.applyFx('inkStun', 1);
           if (oid === this.myId) {
@@ -1870,7 +1944,7 @@ export class ItemManager {
           if (Math.hypot(ob.pos.x - boat.pos.x, ob.pos.z - boat.pos.z) > WATERFALL_RADIUS) continue;
           hitCount++;
           this.#spawnGeyser(ob.pos.x, ob.pos.z, 1);
-          this.net.send({ t: 'itemHit', id: oid, by: id, fx: 'geyserLift', dur: WATERFALL_LIFT, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
+          this.#emitHit({ t: 'itemHit', id: oid, by: id, fx: 'geyserLift', dur: WATERFALL_LIFT, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
           ob.applyFx('geyserLift', WATERFALL_LIFT);
           if (oid === this.myId) this.#float(this.myId, '被冲上天', '深海瀑布', 'purple', 1.4);
         }
@@ -1896,7 +1970,7 @@ export class ItemManager {
           ob.applyFx('halfSpeed', SLOWBOAT_DURATION);
           // 以前受害者端只有一个头顶小图标，被打的人常常“不知道为什么突然变慢”
           this.#playFx('fxIceMist', ob.pos.x, ob.pos.z, 0.6);
-          this.net.send({ t: 'itemHit', id: oid, by: id, fx: 'halfSpeed', dur: SLOWBOAT_DURATION, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
+          this.#emitHit({ t: 'itemHit', id: oid, by: id, fx: 'halfSpeed', dur: SLOWBOAT_DURATION, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
           if (oid === this.myId) this.#float(this.myId, '速度减半', '减速艇', 'purple', 1.4);
         }
         this.#playFx('fxIceMist', boat.pos.x, boat.pos.z, 1.0, boat.heading);
@@ -2018,7 +2092,7 @@ export class ItemManager {
           this.#spawnFishBite(ob);
           // item 字段让受击端能把“飞鱼”和同样走 fx:'slow' 的血枪区分开，
           // 各播各的命中爆点（老客户端会忽略这个多出来的字段）。
-          this.net.send({ t: 'itemHit', id: oid, by: id, item: 'fish', fx: 'slow', dur: 1.6, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
+          this.#emitHit({ t: 'itemHit', id: oid, by: id, item: 'fish', fx: 'slow', dur: 1.6, x: +ob.pos.x.toFixed(1), z: +ob.pos.z.toFixed(1) });
           ob.applyFx('slow', 1.6);
           if (oid === this.myId) this.#float(this.myId, '被咬住', '飞鱼群', 'purple', 1.4);
         }
@@ -2043,7 +2117,7 @@ export class ItemManager {
             this.#fxVortex(tb.pos.x, tb.pos.z, 2);
             this.#playFx('fxMagic1Water', tb.pos.x, tb.pos.z, 0.3); // 蓝色水环铺底
             this.#spawnBurst(tb.pos.x, tb.pos.z, 5);
-            this.net.send({ t: 'itemHit', id: target, by: id, fx: 'spin', dur: 2, x: +tb.pos.x.toFixed(1), z: +tb.pos.z.toFixed(1) });
+            this.#emitHit({ t: 'itemHit', id: target, by: id, fx: 'spin', dur: 2, x: +tb.pos.x.toFixed(1), z: +tb.pos.z.toFixed(1) });
             if (target === this.myId) this.#float(this.myId, '被打转', '海洋之怒', 'purple', 1.4);
             tb.applyFx('spin', 2);
             this.#noteHit(id);
@@ -2218,7 +2292,7 @@ export class ItemManager {
         break;
       }
       case 'barrier': {
-        // 护盾墙：身后 8 米立一道横向墙，所有来袭弹撞墙即灭
+        // 水幕护墙沿用经过联机验证的横向拦截区与弹道碰撞判定。
         const fx = Math.sin(boat.heading), fz = Math.cos(boat.heading);
         const cx = boat.pos.x - fx * 8;
         const cz = boat.pos.z - fz * 8;
@@ -2229,7 +2303,22 @@ export class ItemManager {
           t: 'itemUse', id, item, x: +cx.toFixed(1), z: +cz.toFixed(1),
           hx: +hx.toFixed(3), hz: +hz.toFixed(3), r: BARRIER_HALF_W, dur: BARRIER_DUR,
         });
-        if (id === this.myId) this.#float(id, '护盾墙展开', '4s', 'blue');
+        if (id === this.myId) this.#float(id, '水幕护墙展开', '拦截来袭弹道', 'green');
+        break;
+      }
+      case 'synergy': {
+        const boats = this.getBoats();
+        const recipients = [...boats].filter(([bid]) => bid === id || this.isTeammate(id, bid));
+        const teammates = recipients.filter(([bid]) => bid !== id);
+        const targets = teammates.length ? recipients : [[id, boat]];
+        for (const [bid, targetBoat] of targets) {
+          targetBoat?.applyFx('nitro');
+          if (targetBoat && targetBoat.shieldTimer < 2.2) targetBoat.applyFx('shield', 2.2);
+          if (targetBoat) this.#fxShield(targetBoat, bid, 2.2);
+        }
+        this.net.send({ t: 'itemUse', id, item, x: boat.pos.x, z: boat.pos.z, targets: targets.map(([bid]) => bid) });
+        this.#playFx('fxMagic2Holy', boat.pos.x, boat.pos.z, 0.9);
+        this.#float(id, teammates.length ? '协同信标响应' : '信标强化自身', teammates.length ? `队友 ${teammates.length} 人` : '氮气与护盾', 'gold', 1.5);
         break;
       }
     }
@@ -2407,7 +2496,7 @@ export class ItemManager {
       // 听觉防守的关键：在视觉实体生成之前先给一声带方向的"来袭"提示。
       // 弹道类随后 #addProjectile 还会调一次，500ms 去重保证只响一声。
       this.#maybeWarn(msg.item, msg.id, msg.x, msg.z, msg.vx, msg.vz, msg.target);
-      if (msg.item === 'bomb' || msg.item === 'missile' || msg.item === 'torpedo') {
+      if (msg.item === 'bomb' || msg.item === 'missile' || msg.item === 'icecage' || msg.item === 'torpedo') {
         const heading = Math.atan2(msg.vx || 0, msg.vz || 1);
         this.#addProjectile({
           type: msg.item, owner: msg.id, x: msg.x, z: msg.z,
@@ -2417,13 +2506,14 @@ export class ItemManager {
           life: Number.isFinite(msg.life) ? msg.life
             : (msg.item === 'torpedo' ? TORPEDO_LIFE : null),
           mesh: msg.item === 'bomb' ? this.#makeBomb()
-            : msg.item === 'missile' ? this.#makeMissile()
+            : (msg.item === 'missile' || msg.item === 'icecage') ? this.#makeMissile(msg.item === 'icecage')
               : this.#makeTorpedo(),
           // 远程副本一律 ghost：命中结算只在施放者端，副本碰到目标就消散。
           // 以前炸弹/导弹漏了这个标记，会一直飞到 life 结束才消失。
           ghost: true,
         });
         if (msg.item === 'missile') this.#playFx('missile', msg.x, msg.z, 1.4, heading);
+        if (msg.item === 'icecage') this.#playFx('fxIceMist', msg.x, msg.z, 0.9, heading);
         if (msg.item === 'torpedo') this.#playFx('muzzleLight', msg.x, msg.z, 0.9, heading);
       } else if (msg.item === 'octopus' || msg.item === 'bubblefly') {
         // 追踪型弹道：接收端只复制飞行视觉，命中结算在施放者端（ghost 弹道不结算）
@@ -2467,6 +2557,17 @@ export class ItemManager {
         // 逆流之门：两端各补一个门框，位移本身由施放者自己完成
         this.#playFx('fxGateOfCalve', msg.x, msg.z, 1.1);
         this.#playFx('fxGateOfCalve', msg.gx ?? msg.x, msg.gz ?? msg.z, 1.1);
+      } else if (msg.item === 'synergy') {
+        this.#playFx('fxMagic2Holy', msg.x, msg.z, 0.9);
+        for (const bid of Array.isArray(msg.targets) ? msg.targets : [msg.id]) {
+          if (bid !== msg.id && !this.isTeammate(msg.id, bid)) continue;
+          const targetBoat = this.getBoats().get(bid);
+          if (!targetBoat) continue;
+          targetBoat.applyFx('nitro');
+          if (targetBoat.shieldTimer < 2.2) targetBoat.applyFx('shield', 2.2);
+          this.#fxShield(targetBoat, bid, 2.2);
+          this.#float(bid, '收到协同支援', '氮气与护盾', 'gold');
+        }
       }
       // nitro/shield 由 itemFx / state 同步
     } else if (msg.t === 'itemFx') {
@@ -2543,11 +2644,12 @@ export class ItemManager {
         this.#spawnWaterCrown(msg.x, msg.z, performance.now() * 0.001);
       }
       // 飞鱼已经有水柱当爆点，不再叠通用白色 burst，避免三层粒子糊成一片
-      if (msg.item !== 'fish') this.#spawnBurst(msg.x, msg.z, 9);
+      if (msg.item !== 'fish' && msg.item !== 'icecage') this.#spawnBurst(msg.x, msg.z, 9);
       // 每次命中只放「一层」Effekseer：按道具类型挑，别一律套同一个 hit 环，
       // 玩家才会一眼分辨是被炸弹、导弹、鱼雷还是减速艇打中的。
       // item 字段优先：飞鱼和血枪都走 fx:'slow'，只看 fx 会分不清。
-      const hitVisual = msg.item === 'bloodlance' ? 'fxHarpoonHit'
+      const hitVisual = msg.item === 'icecage' ? 'fxIceShards'
+        : msg.item === 'bloodlance' ? 'fxHarpoonHit'
         // 飞鱼的水环由 #spawnFishBite 负责，这里不再叠第二层水花
         : msg.item === 'fish' ? null
           : msg.fx === 'sink' ? 'explosion'
@@ -2578,6 +2680,7 @@ export class ItemManager {
           );
         } else if (me) {
           me.applyFx(msg.fx, msg.dur);
+          if (msg.item === 'icecage') me.applyFx('frost', msg.dur || 2.4);
           // 受击音：以前只覆盖 4 种 fx，其余 9 种（墨汁/漩涡/瀑布/飞鱼/血枪…）
           // 打中你时是完全静音的。现在查表 + 通用 hit 兜底，保证任何命中都有声音。
           // item 优先：飞鱼和血枪都是 fx:'slow'，只有按道具名才能各响各的；
@@ -2761,11 +2864,11 @@ export class ItemManager {
     return m;
   }
 
-  #makeMissile() {
+  #makeMissile(ice = false) {
     const g = new THREE.Group();
     const body = new THREE.Mesh(
       new THREE.ConeGeometry(0.35, 1.6, 10),
-      new THREE.MeshStandardMaterial({ color: 0xd8503a, emissive: 0x551208, roughness: 0.4 }),
+      new THREE.MeshStandardMaterial({ color: ice ? 0xc7e1d7 : 0xd8503a, emissive: ice ? 0x447b72 : 0x551208, roughness: 0.4 }),
     );
     body.rotation.x = Math.PI / 2;
     g.add(body);
@@ -3328,7 +3431,7 @@ export class ItemManager {
           if (p.type === 'torpedo') {
             // 掀翻：船体侧翻半圈再翻回来，期间失控（1.2s）。不减速 —— 船已经停了。
             boat.applyFx('capsize', CAPSIZE_DURATION);
-            this.net.send({ t: 'itemHit', id, by: p.owner, fx: 'capsize', dur: CAPSIZE_DURATION, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
+            this.#emitHit({ t: 'itemHit', id, by: p.owner, fx: 'capsize', dur: CAPSIZE_DURATION, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
             this.#spawnBurst(p.x, p.z, 7);
             this.#playFx('toonWater', boat.pos.x, boat.pos.z, 1.0);
             this.#float(p.owner, '掀翻了', '鱼雷齐射', 'gold', 1.4);
@@ -3341,7 +3444,7 @@ export class ItemManager {
           if (p.type === 'octopus') {
             // 缠住：转向锁死 + 偏航拖拽 + 速度 -30%，2 秒后松手沉海
             boat.applyFx('octoGrab', OCTOPUS_GRAB);
-            this.net.send({ t: 'itemHit', id, by: p.owner, fx: 'octoGrab', dur: OCTOPUS_GRAB, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
+            this.#emitHit({ t: 'itemHit', id, by: p.owner, fx: 'octoGrab', dur: OCTOPUS_GRAB, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
             this.#playFx('fxMagicDark', boat.pos.x, boat.pos.z, 1.2);
             this.#spawnBurst(p.x, p.z, 4);
             this.#float(p.owner, '缠住了', '章鱼', 'gold', 1.4);
@@ -3356,7 +3459,7 @@ export class ItemManager {
           if (p.type === 'bubblefly') {
             // 异世界：3 秒内在赛道消失，3 秒后回到消失处继续前行
             boat.applyFx('void', VOID_DURATION);
-            this.net.send({ t: 'itemHit', id, by: p.owner, fx: 'void', dur: VOID_DURATION, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
+            this.#emitHit({ t: 'itemHit', id, by: p.owner, fx: 'void', dur: VOID_DURATION, x: +boat.pos.x.toFixed(1), z: +boat.pos.z.toFixed(1) });
             this.#playFx('fxMagic2Holy', boat.pos.x, boat.pos.z, 1.1);
             this.#playFx('bubble', boat.pos.x, boat.pos.z, 1.2);
             this.#spawnBurst(p.x, p.z, 4.5);
@@ -3366,15 +3469,16 @@ export class ItemManager {
             p.life = 0;
             break;
           }
-          const fx = p.type === 'bomb' ? 'sink' : p.type === 'missile' ? 'missileHit' : 'slow';
-          const dur = p.type === 'bomb' ? 2 : p.type === 'missile' ? 1.8 : 1.5;
-          this.net.send({ t: 'itemHit', id, by: p.owner, fx, dur, x: +p.x.toFixed(1), z: +p.z.toFixed(1) });
+          const fx = p.type === 'bomb' ? 'sink' : p.type === 'missile' ? 'missileHit' : p.type === 'icecage' ? 'halfSpeed' : 'slow';
+          const dur = p.type === 'bomb' ? 2 : p.type === 'missile' ? 1.8 : p.type === 'icecage' ? 2.4 : 1.5;
+          this.#emitHit({ t: 'itemHit', id, by: p.owner, item: p.type, fx, dur, x: +p.x.toFixed(1), z: +p.z.toFixed(1) });
           // 无条件本地生效：id === myId 时 boat 就是本机对象，必须真实沉没/减速。
           boat.applyFx(fx, dur);
-          this.#spawnBurst(p.x, p.z, 6);
+          if (p.type === 'icecage') boat.applyFx('frost', dur);
+          if (p.type !== 'icecage') this.#spawnBurst(p.x, p.z, 6);
           // 命中只保留「一层」Effekseer 特效（本项目历史教训：白球+白环叠两层被删过两次，
           // 且 Effekseer 直改 viewport，同屏层数过多会黑屏）。三类弹各用一种，靠材质区分辨识度。
-          this.#playFx(p.type === 'bomb' ? 'explosion' : p.type === 'missile' ? 'hanmadoHit' : 'hit', p.x, p.z, 1);
+          this.#playFx(p.type === 'bomb' ? 'explosion' : p.type === 'missile' ? 'hanmadoHit' : p.type === 'icecage' ? 'fxIceShards' : 'hit', p.x, p.z, 1);
           this.#float(p.owner, '命中', ITEM_DEFS[p.type]?.name || FX_ITEM_NAME[fx] || '', 'gold', 1.4);
           if (id === this.myId) {
             this.#float(this.myId, HIT_FLOAT_MAIN[fx] || '受到攻击', ITEM_DEFS[p.type]?.name || '', 'purple', 1.4);
@@ -3558,11 +3662,11 @@ export class ItemManager {
 
     // 攻击型需前方有目标；防御/通用型赛道中有人即可
     // 章鱼怪/泡泡蜻蜓都锁定“名次前一位”，落后时才放；减速艇/深海瀑布打全场，随时可放
-    const AHEAD = ['bomb', 'missile', 'fish', 'rvortex', 'magnet', 'octopus', 'bubblefly', 'torpedo',
+    const AHEAD = ['bomb', 'missile', 'icecage', 'fish', 'rvortex', 'magnet', 'octopus', 'bubblefly', 'torpedo',
       'bloodlance', 'holystorm', 'gate'];
     // 区域/防御型：场上有人就放（圣域/护盾墙/剑刃风暴都是「守住身后」）
     const ANY = ['ink', 'tide', 'slowboat', 'waterfall', 'vortex', 'shield', 'angel',
-      'bladestorm', 'sanctuary', 'barrier'];
+      'bladestorm', 'sanctuary', 'barrier', 'synergy'];
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];

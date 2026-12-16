@@ -4,6 +4,8 @@ import { makeRockMaterial } from './Textures.js';
 import { boatCollisionRadius } from './boatContact.js';
 import { boatCollisionMass } from '../data/boats.js';
 import { createBallState, resetBall, stepBall, BALL_PHYS, applyBoatImpulse } from './skyTowerBall.js';
+import { loadProp } from './propLoader.js';
+import { SakuraProps, SakuraActionFx } from './skyTowerSakuraVisuals.js';
 
 /**
  * 第 1 层：水球赛（球 + 球门 + 障碍）。
@@ -56,6 +58,7 @@ export class SkyTowerFootball {
     scene.add(this.group);
 
     this.ball = createBallState(0, 0);
+    this.recentTouches = [];
     this.resetTimer = 0;
     this.kickoffLock = 0;
     this.remote = null;
@@ -78,6 +81,37 @@ export class SkyTowerFootball {
     this.#buildGoals();
     this.#buildObstacles(opts.colliders);
     this.#buildBall();
+    this.sakura = new SakuraProps(this.group);
+    this.actionFx = new SakuraActionFx(this.group);
+    this.lastShotAt = -1;
+    this.artReady = this.#loadSakuraArt();
+  }
+
+  async #loadSakuraArt() {
+    await Promise.allSettled([
+      loadProp('/models/props/skytower_sakura_goal.glb').then(({ scene }) => {
+        for (const [i, goal] of this.goalNets.entries()) {
+          const side = i === 0 ? -1 : 1;
+          const model = this.sakura.add(scene.getObjectByName('sakura_goal'), side * C.HALF_L,
+            this.deckY, 0, side < 0 ? Math.PI : 0, 1, side > 0 ? 'blue' : 'red');
+          if (model) for (const part of goal.userData.frameParts) part.visible = false;
+        }
+      }),
+      this.sakura.festival().then((source) => {
+        const stand = source.getObjectByName('stone_stand');
+        const flag = source.getObjectByName('festival_banner');
+        const tree = source.getObjectByName('sakura_tree');
+        for (const side of [-1, 1]) {
+          const team = side > 0 ? 'blue' : 'red';
+          for (const flank of [-1, 1]) {
+            const yaw = -flank * Math.PI / 2;
+            this.sakura.add(stand, side * 32, this.deckY, flank * 45, yaw, 1.08, team);
+            this.sakura.add(flag, side * 46, this.deckY, flank * 43, yaw, 1.18, team);
+            this.sakura.add(tree, side * 57, this.deckY, flank * 45, side * flank, 1.65);
+          }
+        }
+      }),
+    ]);
   }
 
   // ---------------------------------------------------------------- 场地
@@ -97,7 +131,7 @@ export class SkyTowerFootball {
     const turf = new THREE.Mesh(
       new THREE.PlaneGeometry(C.HALF_L * 2 - 0.4, C.HALF_W * 2 - 0.4),
       new THREE.MeshBasicMaterial({
-        color: 0x7fd8e8, transparent: true, opacity: 0.075, depthWrite: false,
+        color: 0x55a5b9, transparent: true, opacity: 0.24, depthWrite: false,
       }),
     );
     turf.rotation.x = -Math.PI / 2;
@@ -207,6 +241,7 @@ export class SkyTowerFootball {
         side.position.set(x + s * depth / 2, this.deckY + C.GOAL_H / 2, zs * C.GOAL_W / 2);
         g.add(side);
       }
+      g.userData.frameParts = g.children.slice();
       // 门线发光条：进球判定就发生在这一条上
       const gl = new THREE.Mesh(
         new THREE.BoxGeometry(0.5, 0.03, C.GOAL_W),
@@ -473,6 +508,7 @@ export class SkyTowerFootball {
       this.resetTimer -= dt;
       if (this.resetTimer <= 0) {
         resetBall(this.ball, 0, 0);
+        this.recentTouches.length = 0;
         this.kickoffLock = 0.55;
         this.fx?.play?.('ring', 0, this.deckY + 1, 0, 1.6);
       }
@@ -497,6 +533,7 @@ export class SkyTowerFootball {
     this.#syncBallMesh(dt);
     this.#animateObstacles();
     this.#animateGoals();
+    this.actionFx.update(dt);
   }
 
   #makeWorld(entries) {
@@ -548,12 +585,15 @@ export class SkyTowerFootball {
         this.ball.dead = true;
         this.resetTimer = C.RESET_DELAY;
         this.kickoffLock = 0;
-        this.fx?.play?.('explosion', e.x, this.deckY + 2, e.z, 1.6);
-        this.fx?.play?.('ring', e.x, this.deckY + 2, e.z, 2.4);
+        this.actionFx.goal(e.x, this.deckY + .25, e.z, e.side);
         // lastTouch 由球的物理层记录：组队局用它把进球算到最后触球的进攻方球员身上
         this.onGoal(e.side, this.ball.lastTouch || null);
         this.onEvent(e);
       } else if (e.type === 'boat') {
+        if (this.authority) {
+          const touch = { id: e.id, at: this.elapsed };
+          this.recentTouches = [touch, ...this.recentTouches.filter((entry) => entry.id !== e.id)].slice(0, 2);
+        }
         const en = byId.get(e.id);
         if (en?.boat) {
           en.boat.vel.x += e.ix;
@@ -565,6 +605,7 @@ export class SkyTowerFootball {
           this.fx?.play?.('hit', boat?.pos.x ?? 0, boat?.pos.y ?? 0, boat?.pos.z ?? 0, 1 + Math.min(1.2, e.speed / 30));
           this.onEvent(e);
         }
+        if (e.speed >= 12) this.#showShot(this.ball);
       } else if (e.type === 'obstacle' || e.type === 'post') {
         if (e.speed > 6 && this.fxCd[e.type] <= 0) {
           this.fxCd[e.type] = 0.16;
@@ -579,6 +620,12 @@ export class SkyTowerFootball {
         }
       }
     }
+  }
+
+  #showShot({ x, z, vx, vz }) {
+    if (this.elapsed - this.lastShotAt < .24 || Math.hypot(vx, vz) < 12) return;
+    this.lastShotAt = this.elapsed;
+    this.actionFx.shot(x, this.deckY + .34, z, vx, vz);
   }
 
   /** 房主快照是否已经反映出那一脚预判（方向和速度对得上，或球明显离开了起脚点） */
@@ -790,6 +837,7 @@ export class SkyTowerFootball {
    */
   startRound() {
     resetBall(this.ball, 0, 0);
+    this.recentTouches.length = 0;
     this.resetTimer = 0;
     this.kickoffLock = 0.6;
     this.remote = null;
@@ -803,6 +851,7 @@ export class SkyTowerFootball {
 
   /** 本层 1 分钟结束：球直接消失（不重置、不再判定进球），场线/球门/障碍保留 */
   clearPickups() {
+    this.actionFx.clear();
     this.ball.dead = true;
     this.resetTimer = 1e9;
     this.kickoffLock = 0;
@@ -820,7 +869,13 @@ export class SkyTowerFootball {
   }
 
   applyRemote(s) {
+    const previous = this.remote;
     this.remote = s;
+    if (!this.authority && s?.dead && !previous?.dead && Math.abs(s.x) >= C.HALF_L - 2) {
+      this.actionFx.goal(s.x, this.deckY + .25, s.z, Math.sign(s.x));
+    } else if (!this.authority && s && !s.dead && Math.hypot(s.vx - (previous?.vx || 0), s.vz - (previous?.vz || 0)) >= 12) {
+      this.#showShot(s);
+    }
     if (s?.dead) {
       // 进球是权威事件：哪怕正在预判保留窗口，也要立刻认。
       this.pred.hold = 0;
@@ -840,6 +895,8 @@ export class SkyTowerFootball {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.sakura.dispose();
+    this.actionFx.dispose();
     this.group.traverse((o) => {
       if (o.geometry) o.geometry.dispose();
       if (o.material) {

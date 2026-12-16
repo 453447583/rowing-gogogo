@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
+import { cloneProp } from './propLoader.js';
 
 /**
  * 云端天梯场景：一座中央水晶塔 + 10 层玻璃浮空平台 + 浮空升降光柱 + 程序化天空。
@@ -382,6 +383,13 @@ export class SkyTowerScenery {
       this.layerRings.push(ring);
     }
     // 塔顶 gigantic 水晶尖，直入云霄
+    // 2026-12-14：换成混元3D「水晶塔冠」（0.38MB / 1.5 万面，高 21.8m）。
+    // 用一层 wrap 承接 #update 里的自转与上下浮动 —— 直接把 GLB 赋给 this.tip 的话，
+    // 每帧 `this.tip.position.y = SPIRE_H + 6 + sin(...)` 会把"榫头插入塔身"的偏移顶掉。
+    // 原八面体不删，降级为加载完成前的占位（GLB 到货后只隐藏）。
+    const tipWrap = new THREE.Group();
+    tipWrap.position.y = H + 6;
+    g.add(tipWrap);
     const tip = new THREE.Mesh(
       new THREE.OctahedronGeometry(4.2, 0),
       new THREE.MeshStandardMaterial({
@@ -389,10 +397,39 @@ export class SkyTowerScenery {
         emissive: 0x74e9ff, emissiveIntensity: 1.35, flatShading: true,
       }),
     );
-    tip.position.y = H + 6;
     tip.scale.set(1, 2.6, 1);
-    g.add(tip);
-    this.tip = tip;
+    tipWrap.add(tip);
+    this.tip = tipWrap;
+
+    cloneProp('/models/props/skytower_crystal_tip.glb', 21.8, { by: 'height' })
+      .then((m) => {
+        if (this.disposed) return;
+        // GLB 原点在榫头尖（底面），下移 11m 让榫头插进塔身顶、可视晶体接管原八面体位置
+        m.position.y = -11.0;
+        m.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          const mats = Array.isArray(o.material) ? o.material : [o.material];
+          for (const mt of mats) {
+            if (!mt) continue;
+            // 原八面体靠 emissive 1.35 在云海里"亮"，GLB 是半透明玻璃，补一档低强度青光
+            if (mt.emissive) {
+              mt.emissive.setHex(0x4fc8ff);
+              mt.emissiveIntensity = 0.55;
+            }
+            mt.roughness = Math.min(mt.roughness ?? 0.5, 0.25);
+            mt.metalness = Math.max(mt.metalness ?? 0, 0.35);
+            // 同上：塔冠是半透明玻璃质感，双面才不会看到"只有半边晶体"
+            if (mt.side !== undefined) mt.side = THREE.DoubleSide;
+            mt.needsUpdate = true;
+          }
+        });
+        tip.visible = false;
+        m.name = 'sky-tip-model';
+        m.userData.glb = 'skytower_crystal_tip';
+        tipWrap.add(m);
+      })
+      .catch(() => {});
     this.group.add(g);
   }
 
@@ -438,6 +475,12 @@ export class SkyTowerScenery {
     disk.position.y = 0.30;
     disk.renderOrder = 2;
     g.add(disk);
+    // 断桥的木板就是可站立区域，跳跃缺口下面直接露出下一层。
+    if (idx === SKY_TOWER.BRIDGE.LAYER) {
+      disk.visible = false;
+      g.userData.glassMat = glassMat;
+      return g;
+    }
 
     const edgeGeo = new THREE.CylinderGeometry(radius, radius, 0.56, 96, 1, true);
     const edge = new THREE.Mesh(edgeGeo, glassMat);
@@ -594,6 +637,7 @@ export class SkyTowerScenery {
     });
     let seed = 20261124;
     const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    const spots = [];
     for (let i = 0; i < 26; i++) {
       const a = rand() * Math.PI * 2;
       const r = 170 + rand() * 160;
@@ -610,6 +654,54 @@ export class SkyTowerScenery {
       rock.position.set(Math.cos(a) * r, y, Math.sin(a) * r);
       rock.rotation.set(rand() * 3, rand() * 3, rand() * 3);
       this.group.add(rock);
+      spots.push({
+        rock, size,
+        x: rock.position.x, y, z: rock.position.z,
+        rx: rock.rotation.x, ry: rock.rotation.y, rz: rock.rotation.z,
+      });
+    }
+
+    // 2026-12-14：混元3D「浮空岛礁」到货 → 逐块替换程序化二十面体（几何/材质共享，
+    // 26 次 clone 只下载一份 0.48MB）。程序化那 26 块不删、只隐藏：加载失败时云海里
+    // 仍有碎石，不会出现"塔周围突然空一圈"。
+    // 尺寸口径：原二十面体水平直径 ≈ size×2，这里按最大边 size×2.2 再压扁 y×0.75，
+    // 读起来仍是"扁平的云中浮岛"，比等比缩放更贴近原来那批的手感。
+    for (const s of spots) {
+      cloneProp('/models/props/skytower_floating_rock.glb', s.size * 2.2, { by: 'max' })
+        .then((m) => {
+          if (this.disposed) return;
+          m.scale.y *= 0.75;
+          const off = m.position.clone();
+          m.position.set(s.x + off.x, s.y + off.y, s.z + off.z);
+          m.rotation.set(s.rx, s.ry, s.rz);
+          m.traverse((o) => {
+            if (!o.isMesh) return;
+            // 170~330m 外的远景，不参与阴影，省一次阴影 pass
+            o.castShadow = false;
+            o.receiveShadow = false;
+            const mats = Array.isArray(o.material) ? o.material : [o.material];
+            for (const mt of mats) {
+              if (!mt || mt.userData.__skyRockTuned) continue;
+              mt.userData.__skyRockTuned = true;
+              // 云海是冷蓝环境，纯白贴图会被夕阳染成橙色；压一点自发光把色温拉回蓝调
+              if (mt.emissive) {
+                mt.emissive.setHex(0x16335c);
+                mt.emissiveIntensity = 0.28;
+              }
+              mt.roughness = Math.max(mt.roughness ?? 0.5, 0.85);
+              mt.metalness = Math.min(mt.metalness ?? 0, 0.05);
+              // 混元3D 输出的壳层法线方向不可靠（顶面朝内 → 从上看是"透明"，
+              // 会透过它看到下面那层场景）。远景石头双面渲染最省事，光照自动按背面翻转。
+              if (mt.side !== undefined) mt.side = THREE.DoubleSide;
+              mt.needsUpdate = true;
+            }
+          });
+          s.rock.visible = false;
+          m.name = 'sky-rock-model';
+          m.userData.glb = 'skytower_floating_rock';
+          this.group.add(m);
+        })
+        .catch(() => {});
     }
   }
 

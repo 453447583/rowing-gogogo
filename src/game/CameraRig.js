@@ -41,24 +41,37 @@ export class CameraRig {
     if (relaxing) this.relaxT = Math.max(0, this.relaxT - dt);
     const speed = boat.speed || 0;
     const heading = boat.heading;
+    // 人物模式（天梯第 8/9 层）：转向更慢、注视点跟得更柔，减轻晕 3D。
+    // 依然是角色背后的普通追尾视角，不是俯视。
+    const foot = !!boat.camFoot;
+    // 鼠标操控镜头（竞技场 LOL 式）：boat.camYaw 存在时直接采用，
+    // 跳过 10° 死区并按更高的角速度跟上，镜头不再被角色朝向拖着走。
+    const manualYaw = Number.isFinite(boat.camYaw);
     // The chase camera is always a forward-facing camera. Do not derive its
     // heading from lateral velocity: during a drift that would swing the view
     // toward the slip vector, and in reverse it would look over the stern.
-    const targetHeading = heading;
+    const targetHeading = manualYaw ? boat.camYaw : heading;
     let cameraDelta = targetHeading - this.cameraHeading;
     while (cameraDelta > Math.PI) cameraDelta -= Math.PI * 2;
     while (cameraDelta < -Math.PI) cameraDelta += Math.PI * 2;
-    // 漂移中相机故意跟得慢一点，甩尾才看得出来；但切换要滑过去，不能一帧跳档
-    const clampTarget = relaxing ? 1.6 : (boat.drifting ? 1.8 : 3.6);
-    this.yawClamp += (clampTarget - this.yawClamp) * (1 - Math.exp(-9 * dt));
+    // 人物模式加 10° 死区：小幅转身/左右微调时镜头不跟着摆，
+    // 只在大幅转向（超过 10°）时才追过去，持续晃动感会明显降低。
+    if (foot && !manualYaw && Math.abs(cameraDelta) < 0.18) cameraDelta = 0;
+    // 漂移中相机故意跟得慢一点，甩尾才看得出来；但切换要滑过去，不能一帧跳档。
+    // 人物模式再压到 1.7 rad/s（赛艇 3.6），镜头不会跟着角色猛甩。
+    const clampTarget = relaxing ? 1.5
+      : (manualYaw ? 14 : (foot ? 1.7 : (boat.drifting ? 1.8 : 3.6)));
+    this.yawClamp += (clampTarget - this.yawClamp)
+      * (1 - Math.exp(-(manualYaw ? 20 : (foot ? 4.5 : 9)) * dt));
     const maxTurn = this.yawClamp * dt;
     this.cameraHeading += THREE.MathUtils.clamp(cameraDelta, -maxTurn, maxTurn);
     const fx = Math.sin(this.cameraHeading);
     const fz = Math.cos(this.cameraHeading);
-    const speedT = Math.min(1, speed / 44);
+    // 人物跑动速度只有 7~8 m/s，用船的速度感公式会把 FOV 和镜头距离拉得乱跳
+    const speedT = foot ? Math.min(0.28, speed / 44) : Math.min(1, speed / 44);
 
-    const dist = 9.5 + speedT * 2.5 + (boat.def?.camera?.dist || 0);
-    const height = 4.2 + speedT * 0.8 + (boat.def?.camera?.height || 0);
+    const dist = (foot ? 10.2 : 9.5) + speedT * (foot ? 0.9 : 2.5) + (boat.def?.camera?.dist || 0);
+    const height = (foot ? 4.0 : 4.2) + speedT * (foot ? 0.3 : 0.8) + (boat.def?.camera?.height || 0);
 
     // 艇的波起伏再做一层低通（比船体本身更平缓）→ 相机稳、不晕
     //
@@ -67,7 +80,7 @@ export class CameraRig {
     // 用户反馈"瀑布上的镜头根本看不见"就是这个。落差超过 4m 时把跟随速率提到 12/s，
     // 正常巡航仍是原来的平滑度，只有真出现大落差时才"咬住"。
     const dyBoat = boat.pos.y - this.heightSmooth;
-    const heightRate = Math.abs(dyBoat) > 4 ? 12 : 2.2;
+    const heightRate = Math.abs(dyBoat) > 4 || Math.abs(boat.riverPitch || 0) > .1 ? 12 : 2.2;
     this.heightSmooth = THREE.MathUtils.lerp(this.heightSmooth, boat.pos.y, 1 - Math.exp(-heightRate * dt));
 
     // 浪峰遮挡：同时采样机位、机位与船的中点、船位三处水面，
@@ -89,7 +102,7 @@ export class CameraRig {
     // 把水面下限平滑让回船的高度，相机才会跟着艇一起没入水面。
     const uw = THREE.MathUtils.clamp((0.3 - this.heightSmooth) / 1.8, 0, 1);
     const camY = this.heightSmooth + height;
-    const lookY = this.heightSmooth + 1.2;
+    const lookY = this.heightSmooth + 1.2 - 7 * Math.tan(boat.riverPitch || 0);
     const surfaceFloor = THREE.MathUtils.lerp(this.crestLift + 3.0, camY, uw);
     const surfaceLook = THREE.MathUtils.lerp(this.crestLift + 0.4, lookY, uw);
 
@@ -105,28 +118,30 @@ export class CameraRig {
     let camFloor = -Infinity;
     if (this.groundSampler) {
       const gy = this.groundSampler(this.tmpPos.x, this.tmpPos.z);
-      if (gy != null && Number.isFinite(gy) && Math.abs(gy - boat.pos.y) < 8) camFloor = gy + 2.0;
+      if (gy != null && Number.isFinite(gy) && Math.abs(gy - boat.pos.y) < (boat.riverPitch != null ? 22 : 8))
+        camFloor = gy + (boat.riverPitch != null ? 4 : 2);
     }
     if (this.tmpPos.y < camFloor) this.tmpPos.y = camFloor;
     this.tmpLook.set(
-      boat.pos.x + fx * 8,
+      boat.pos.x + fx * (foot ? 5.0 : 8),
       Math.max(lookY, surfaceLook),
-      boat.pos.z + fz * 8,
+      boat.pos.z + fz * (foot ? 5.0 : 8),
     );
 
-    const k = 1 - Math.exp(-(relaxing ? 2.2 : 6) * dt);
+    const k = 1 - Math.exp(-(relaxing ? 2.2 : (foot ? 4.2 : 6)) * dt);
     this.pos.lerp(this.tmpPos, k);
     // 视线方向的跟随同样放慢，避免注视点在船与尸体之间快速扫过
-    this.look.lerp(this.tmpLook, 1 - Math.exp(-(relaxing ? 2.6 : 6) * dt));
+    this.look.lerp(this.tmpLook, 1 - Math.exp(-(relaxing ? 2.6 : (foot ? 3.4 : 6)) * dt));
     // 低通之后的真实机位也要夹一次，否则过渡期里仍会短暂穿到赛道面下
     if (this.pos.y < camFloor) this.pos.y = camFloor;
 
     this.camera.position.copy(this.pos);
     this.camera.lookAt(this.look);
 
-    // 速度感：FOV 微增；氮气/加速中额外拉宽（冲刺感）
-    const boosting = boat.boostTimer > 0 ? 1 : 0;
-    const targetFov = this.fovBase + speedT * 6 + boosting * 3;
+    // 速度感：FOV 微增；氮气/加速中额外拉宽（冲刺感）。
+    // 人物模式不拉 FOV：视野变化本身也是晕 3D 的来源之一。
+    const boosting = foot ? 0 : (boat.boostTimer > 0 ? 1 : 0);
+    const targetFov = this.fovBase + speedT * (foot ? 2 : 6) + boosting * 3;
     this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, k);
     this.camera.updateProjectionMatrix();
   }
@@ -135,8 +150,12 @@ export class CameraRig {
    * 打 BOSS 专用：保留追尾镜头的低机位（不是俯视），但镜头始终对准怪物。
    * 机位放在「怪物 → 船」方向的延长线上，所以玩家左右绕行时镜头只平移，
    * 不会跟着船头摆来摆去；船一直在画面下方，BOSS 始终在正前方。
+   *
+   * playerBias：注视点从 BOSS 往玩家方向偏移的比例。下车角色比赛艇矮一大截，
+   * 完全锁 BOSS 会被压到画面最底 / 被 HUD 挡住；偏 0.2 左右能让角色留在下 1/3，
+   * BOSS 仍在画面中上方，同时「W 向 BOSS、A/D 横移」的屏幕方向映射保持不变。
    */
-  followLookAt(boat, target, dt) {
+  followLookAt(boat, target, dt, playerBias = 0) {
     const dx = boat.pos.x - target.x;
     const dz = boat.pos.z - target.z;
     const len = Math.hypot(dx, dz) || 1;
@@ -147,17 +166,32 @@ export class CameraRig {
 
     // 巨物/BOSS 模式：同一套追尾机位，可以按艇型退后抬高（竖着站的角色赛艇
     // 比平放的船高一大截，不拉开一点会糊住半个画面）
-    const dist = 10.5 + speedT * 2.5 + (boat.def?.camera?.dist || 0);
-    const height = 4.6 + speedT * 0.8 + (boat.def?.camera?.height || 0);
+    //
+    // 下车角色战会在这条线上再挂一个 cam 档位（BossMode 按与 BOSS 的距离写入）：
+    // 贴脸近战时把机位收近、抬高、并绕角色侧偏一点，避免巨物糊满整屏。
+    const prof = boat.cam;
+    const dist = prof ? prof.dist : 10.5 + speedT * 2.5 + (boat.def?.camera?.dist || 0);
+    const height = prof ? prof.height : 4.6 + speedT * 0.8 + (boat.def?.camera?.height || 0);
+    // 侧偏：把「BOSS→角色」方向绕 Y 轴转 side，机位落到斜后方；
+    // 注视点不变（仍锁 BOSS），所以按键方向映射与不侧偏时一致。
+    const side = prof?.side || 0;
+    const ca = Math.cos(side), sa = Math.sin(side);
+    const ox = fx * ca + fz * sa;
+    const oz = fz * ca - fx * sa;
 
     this.heightSmooth = THREE.MathUtils.lerp(this.heightSmooth, boat.pos.y, 1 - Math.exp(-2.2 * dt));
 
     this.tmpPos.set(
-      boat.pos.x + fx * dist,
+      boat.pos.x + ox * dist,
       this.heightSmooth + height,
-      boat.pos.z + fz * dist,
+      boat.pos.z + oz * dist,
     );
-    this.tmpLook.set(target.x, target.y, target.z);
+    const bias = THREE.MathUtils.clamp(playerBias, 0, 0.45);
+    this.tmpLook.set(
+      THREE.MathUtils.lerp(target.x, boat.pos.x, bias),
+      target.y,
+      THREE.MathUtils.lerp(target.z, boat.pos.z, bias),
+    );
 
     const k = 1 - Math.exp(-6 * dt);
     this.pos.lerp(this.tmpPos, k);
@@ -185,12 +219,14 @@ export class CameraRig {
     const fx = Math.sin(heading);
     const fz = Math.cos(heading);
     const center = group.position;
+    // 2026-12-09 舞台升级：完整舞台含顶部灯牌/飞艇/背景墙，取景从旧版
+    // 14m/6.2m/1.35m 后撤抬高到 18m/9m/3.8m，否则上半部分会被切出画面。
     const targetPos = this.tmpPos.set(
-      center.x - fx * 14,
-      center.y + 6.2,
-      center.z - fz * 14,
+      center.x - fx * 18,
+      center.y + 9,
+      center.z - fz * 18,
     );
-    const targetLook = this.tmpLook.set(center.x, center.y + 1.35, center.z);
+    const targetLook = this.tmpLook.set(center.x, center.y + 3.8, center.z);
     const k = 1 - Math.exp(-4.5 * dt);
     // 颁奖台在地图另一端的仪式海域：距离太远直接切机位，
     // 避免低帧率下镜头横穿整张地图拖出一条很长的飞行过程
@@ -245,6 +281,31 @@ export class CameraRig {
     this.camera.position.copy(this.pos);
     this.camera.lookAt(this.look);
     this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, this.fovBase - 6, k);
+    this.camera.updateProjectionMatrix();
+  }
+
+  /**
+   * 未完赛过场：低机位侧后慢环绕本地艇，尾段轻微拉远，给 DNF 小卡留出空间。
+   * 和 focusFinish 完全分开 —— 已完赛玩家不进这个分支，继续原环绕镜头 + 结算板。
+   */
+  focusDnf(boat, dt, t = 0) {
+    const kPull = THREE.MathUtils.smoothstep(t / 4.5, 0.55, 1);
+    const radius = 6.6 + kPull * 2.4;
+    const ang = boat.heading + Math.PI + 0.75 + t * 0.42;
+    const cx = boat.pos.x;
+    const cz = boat.pos.z;
+    const cy = Number.isFinite(boat.pos.y) ? boat.pos.y : 0;
+    const x = cx + Math.sin(ang) * radius;
+    const z = cz + Math.cos(ang) * radius;
+    const surface = waveHeight(x, z, t);
+    const targetPos = this.tmpPos.set(x, Math.max(cy + 1.55, surface + 1.5), z);
+    const targetLook = this.tmpLook.set(cx, cy + 0.85, cz);
+    const k = 1 - Math.exp(-2.6 * dt);
+    this.pos.lerp(targetPos, k);
+    this.look.lerp(targetLook, 1 - Math.exp(-4.5 * dt));
+    this.camera.position.copy(this.pos);
+    this.camera.lookAt(this.look);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, this.fovBase - 3, k);
     this.camera.updateProjectionMatrix();
   }
 

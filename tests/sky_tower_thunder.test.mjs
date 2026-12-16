@@ -89,7 +89,7 @@ while (run.running && guard < 20000) {
   if (warning) {
     if (run.wave !== recordedWave) {
       recordedWave = run.wave;
-      waves.push({ wave: run.wave, n: run.cells.size });
+      waves.push({ wave: run.wave, n: run.cells.size, hazards: new Set(run.cells) });
     }
     // b 永远躲在安全格
     keepSafe(b);
@@ -116,6 +116,12 @@ assert.ok(waves.length >= 1, '应该看到过至少一波落雷');
 const half = Math.floor(run.validCells.length / 2);
 for (const w of waves) {
   assert.equal(w.n, half, `第 ${w.wave} 波应点亮 ${half} 格（实际 ${w.n}）`);
+  const blocks = new Map();
+  for (const { i } of run.validCells) {
+    const key = [Math.floor((i % run.cols) / 2), Math.floor(Math.floor(i / run.cols) / 2)].join('/');
+    blocks.set(key, (blocks.get(key) || false) || !w.hazards.has(i));
+  }
+  assert.ok([...blocks.values()].every(Boolean), '每个可参战区块至少保留一格避雷');
 }
 
 // ---- 2) 站亮格被劈，安全格不被劈 ----

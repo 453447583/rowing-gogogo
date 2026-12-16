@@ -192,7 +192,9 @@ try {
   host.send({ t: 'settings', settings: { aiCount: 1, laps: 1, rounds: 1 } });
   await host.waitWhere('roster', (r) => r.mode === 'race' && r.settings.aiCount === 1);
 
-  child = spawn(edge, ['--headless', '--no-sandbox', '--disable-gpu',
+  // 真 GPU 无头：项目硬规则（禁 --disable-gpu）。SwiftShader 下 rAF 被拖慢，
+  // raceEnd 后的结算过场走不完会误报「最终结算画面没出现」。
+  child = spawn(edge, ['--headless=new', '--no-sandbox', '--use-angle=d3d11',
     `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`,
     '--window-size=960,560', BASE], { stdio: 'ignore' });
 
@@ -415,7 +417,8 @@ try {
   host.clear();
   host.send({ t: 'settings', settings: { rounds: 1, laps: 1, aiCount: 0 } });
   host.send({ t: 'mode', modeId: 'item' });
-  await host.waitWhere('roster', (r) => r.mode === 'item', 8000);
+  host.send({ t: 'map', mapId: 'tide' });
+  await host.waitWhere('roster', (r) => r.mode === 'item' && r.mapId === 'tide', 8000);
   await lobbyPick('cow');
   await host.waitWhere('roster', (r) => r.players.some((p) => (p.name||'').endsWith('客机') && p.ready), 15000);
   host.clear();
@@ -423,6 +426,7 @@ try {
   const itemStart = await host.wait('start', 10000);
   ok(itemStart.mode === 'item', '切到道具模式后正常开局', itemStart.mode);
   await waitFor(`!!window.__game?.items`, '客机建起 ItemManager', 240);
+  await waitFor(`['generated/generated-01', 'generated/generated-04'].every(name => window.__game.scene.getObjectByName(name))`, '两件冰汐海峡 GLB 已挂到场景');
 
   const boxInfo = JSON.parse(await ev(`(function(){
     const it = window.__game.items;
@@ -466,6 +470,14 @@ try {
     if (!slowed) await sleep(150);
   }
   ok(slowed > 0, `I4 被别人减速命中 → 本地船 slowTimer = ${slowed}`);
+
+  host.send({ t: 'itemUse', id: host.id, item: 'icecage', x: 0, z: -60, vx: 0, vz: 32, target: myId, life: 7 });
+  await waitFor(`window.__game.items.projectiles.some(p => p.type === 'icecage' && p.ghost && p.cfg && Number.isFinite(p.life))`, '冰封弹联机追踪副本');
+  host.send({ t: 'itemHit', id: myId, by: host.id, item: 'icecage', fx: 'halfSpeed', dur: 2.4, x: 0, z: 0 });
+  await waitFor(`window.__game.localBoat.halfSpeedTimer > 0 && window.__game.localBoat.bodyTintKind === 'frost'`, '冰封弹受击端减速与染色');
+  host.send({ t: 'itemUse', id: host.id, item: 'synergy', x: 0, z: 0, targets: [host.id, myId] });
+  await waitFor(`window.__game.boats.get(${JSON.stringify(host.id)})?.shieldTimer > 0`, '协同信标同步施放者护盾');
+  ok(await ev(`!(window.__game.localBoat.shieldTimer > 0)`), '个人赛协同信标只强化施放者');
 
   // I5：方向转换器（受害者就是自己，必须在 myId 早退之前处理）
   host.send({ t: 'itemFx', id: myId, fx: 'reverse', dur: 5, by: host.id });

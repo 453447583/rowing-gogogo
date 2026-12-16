@@ -3,12 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>激流勇进 - 3D 赛艇竞速</title>
+  <title>狂澜竞渡 - 3D 赛艇竞速</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/ui/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/ui/favicon-192.png">
+  <link rel="apple-touch-icon" href="/ui/favicon-180.png">
   <link rel="preconnect" href="https://fonts.font.im">
   <link rel="stylesheet" href="https://fonts.font.im/css2?family=ZCOOL+KuaiLe&display=swap">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
-    html, body { width: 100%; height: 100%; overflow: hidden; background: #04121f; }
+    /* overscroll-behavior: none：禁用触控板/鼠标横向“滑动返回”手势，
+       避免竞技场右键操作被浏览器解释成后退（配合 ArenaPvpMode 的 popstate 守卫）。 */
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #04121f; overscroll-behavior: none; }
     #app { width: 100%; height: 100%; position: relative; }
 
     /* ---------- 开场背景（卡通插画） ---------- */
@@ -1201,7 +1206,7 @@
       font-size: 13px; font-weight: 900; letter-spacing: .26em; color: #ffd23c;
       margin-bottom: 16px;
     }
-    .lsd-head button {
+    .lsd-head > button {
       position: relative;
       width: 34px; height: 34px; cursor: pointer; border-radius: 8px;
       border: 2px solid #ffd23c; background: transparent; color: #ffd23c;
@@ -1210,14 +1215,40 @@
       font-size: 0; font-family: inherit; font-weight: 900;
       padding: 0; line-height: 0;
     }
-    .lsd-head button::before,
-    .lsd-head button::after {
+    .lsd-head > button::before,
+    .lsd-head > button::after {
       content: ''; position: absolute; left: 50%; top: 50%;
       width: 16px; height: 2.5px; margin: 0; border-radius: 2px;
       background: currentColor; transform: translate(-50%, -50%) rotate(45deg);
     }
-    .lsd-head button::after { transform: translate(-50%, -50%) rotate(-45deg); }
-    .lsd-head button:hover { background: rgba(255, 210, 60, .14); }
+    .lsd-head > button::after { transform: translate(-50%, -50%) rotate(-45deg); }
+    .lsd-head > button:hover { background: rgba(255, 210, 60, .14); }
+    /* 「选择赛艇」抽屉里的赛艇 / 角色页签：不新增大厅右侧按钮，避免按钮列溢出 */
+    .lp-tabs { display: flex; align-items: center; gap: 6px; margin-left: auto; margin-right: 10px; letter-spacing: .1em; }
+    .lp-tabs.hidden { display: none; }
+    .lp-tabs button {
+      padding: 5px 12px; cursor: pointer; border-radius: 7px;
+      border: 2px solid rgba(255, 210, 60, .55); background: rgba(80, 18, 14, .5);
+      color: #ffe6a2; font: inherit; font-size: 12px; font-weight: 900; letter-spacing: .1em;
+    }
+    .lp-tabs button.act { background: #ffd23c; color: #23110b; border-color: #170e10; }
+    /* 角色 3D 预览：固定节点，重绘卡片时 canvas 不被销毁 */
+    #lobby-char-preview { margin-bottom: 14px; }
+    #lobby-char-preview.hidden { display: none; }
+    /* 和选艇涂装预览同宽同比例，说明文字移到预览框下面 */
+    .lp-char-stage {
+      position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+      border-radius: 10px;
+      background: radial-gradient(ellipse at 50% 80%, rgba(255, 220, 120, .3), rgba(16, 44, 66, .74) 60%, rgba(8, 20, 32, .94));
+      border: 2px solid rgba(255, 210, 90, .26);
+      box-shadow: inset 0 0 26px rgba(0, 0, 0, .45);
+    }
+    .lp-char-stage canvas { width: 100% !important; height: 100% !important; display: block; }
+    .lp-char-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-top: 9px; }
+    .lp-char-info b { font-size: 18px; color: #ffe9b8; }
+    .lp-char-info p { margin: 0; font-size: 12px; color: #f0c69a; }
+    .lp-char-info small { font-size: 11px; color: rgba(255, 226, 170, .62); }
+    .lp-char-card small { display: block; margin-top: 4px; font-size: 11px; font-weight: 800; color: #9ff0b4; }
     /* 大厅顶部中央提示：只在"点开始但有人没选艇/掉线"时短暂出现，不占按钮文字 */
     .lobby-notice {
       position: absolute; top: 58px; left: 50%; z-index: 30;
@@ -1613,6 +1644,37 @@
     #hud-rank .rank-title-tag {
       flex: none; font-style: normal; font-size: 10px; color: #ffe0a6; white-space: nowrap;
     }
+    /* 2026-12-08 按图 3「彩虹镭射满底斜切标签」重构「已完成」牌：
+       78×33 设计基准（按图 3 的 1392×776 稿），渐变 9 段 + 白色斜光带 +
+       冰白边 + 青粉外发光，白字带深紫描边。 */
+    #hud-rank .rank-finished {
+      position: relative; flex: none; font-style: normal; white-space: nowrap;
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: clamp(38px, 4.6vw, 64px);
+      height: clamp(15px, 1.95vw, 27px);
+      padding: 0 clamp(3px, 0.4vw, 6px);
+      font-size: clamp(8px, 0.95vw, 13px); font-weight: 800; letter-spacing: 0.5px;
+      color: #fff;
+      background-image:
+        linear-gradient(115deg, transparent 34%, rgba(255, 255, 255, 0.72) 46%, rgba(255, 255, 255, 0.12) 54%, transparent 64%),
+        linear-gradient(115deg, #e63e3f 0%, #8f8b84 11%, #c88fff 22%, #ffb8c0 33%,
+          #ffc58a 44%, #fff8ca 55%, #7f8f8b 66%, #a3e3ff 78%, #a9a2ff 89%, #f58bd8 100%);
+      border: 0;
+      border-radius: 0;
+      clip-path: polygon(6% 0, 100% 0, 94% 100%, 0 100%);
+      box-shadow: inset 0 0 0 1.4px rgba(230, 248, 255, 0.95);
+      /* clip-path 会裁掉 box-shadow，外发光改用 filter 才会沿斜切边溢出 */
+      filter: drop-shadow(0 0 5px rgba(90, 220, 255, 0.6))
+        drop-shadow(0 0 9px rgba(255, 140, 220, 0.45));
+      -webkit-text-stroke: 1.2px rgba(92, 58, 152, 0.8);
+      paint-order: stroke fill;
+      text-shadow: 0 0 4px rgba(255, 255, 255, 0.9), 0 1px 0 rgba(92, 58, 152, 0.35);
+      animation: rankFinishedIn 0.25s ease-out;
+    }
+    @keyframes rankFinishedIn {
+      from { opacity: 0; transform: translateX(-6px) scale(0.85); }
+      to { opacity: 1; transform: none; }
+    }
     #hud-rank .rank-name .badge-row { flex: none; display: inline-flex; gap: 2px; margin-left: 3px; }
     #hud-rank .rank-name .badge-row img.p-badge { width: 15px; height: 15px; }
     #hud-rank .rank-name .badge-row .p-badge { width: 14px; height: 14px; font-size: 9px; }
@@ -1622,8 +1684,7 @@
       box-shadow: 0 0 16px rgba(255, 226, 128, 0.9), inset 0 -3px 6px rgba(120, 70, 10, 0.45);
     }
     /* 只有"自己"那一行名字标红；房主（别人）保持原来的浅蓝白。
-       以前这里还带了 .rank-row.host，客户端看到房主和自己都是红的，
-       分不清哪一行才是自己。 */
+       2026-12-08 用户澄清：左侧名次里的名字样式保持原样，糖果字只用于赛艇头顶名牌。 */
     .rank-row.me .rank-name {
       font-size: 20px; font-weight: 800; letter-spacing: 1.3px; color: #ff6a6a;
       text-shadow: 0 0 6px rgba(255, 86, 86, 0.55), 0 1px 2px rgba(0, 0, 0, 0.6);
@@ -1998,10 +2059,27 @@
       pointer-events: none;
     }
 
+    /* 起跑倒计时：全模式共用这一个节点（竞速 / 道具 / BOSS / 天梯）。
+       2026-12-08：从 130px 粗黑体改小、改圆润，避免开局数字把半屏挡住。
+       字号只在这里定义，ui.js 不再写 inline font-size。 */
     #countdown {
       position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      font-size: 130px; font-weight: bold; color: #4fd0ff;
-      text-shadow: 0 0 40px rgba(79, 208, 255, 0.7); pointer-events: none;
+      font-family: "Arial Rounded MT Bold", "Comic Sans MS", "YouYuan", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      font-size: 82px; font-weight: 800; letter-spacing: 3px;
+      color: #8fe6ff; transform: rotate(-3deg);
+      -webkit-text-stroke: 1.5px rgba(7, 42, 66, 0.85);
+      text-shadow: 0 5px 0 rgba(7, 58, 88, 0.9), 0 0 30px rgba(79, 208, 255, 0.6);
+      pointer-events: none;
+    }
+    #countdown.go {
+      font-size: 68px; color: #b7ffbf;
+      text-shadow: 0 5px 0 rgba(10, 74, 42, 0.9), 0 0 30px rgba(125, 255, 138, 0.65);
+    }
+    /* 每次 3→2→1→GO! 换字才重播一次弹跳，不会逐帧重置 */
+    #countdown.pop { animation: cdPop 0.32s cubic-bezier(0.2, 1.4, 0.4, 1); }
+    @keyframes cdPop {
+      from { opacity: 0.25; transform: rotate(-3deg) scale(1.4); }
+      to { opacity: 1; transform: rotate(-3deg) scale(1); }
     }
     #wrong-way {
       position: absolute; top: 26%; left: 50%; transform: translateX(-50%);
@@ -2016,232 +2094,165 @@
       text-shadow: 0 0 24px rgba(255, 200, 80, 0.55); pointer-events: none;
     }
 
-    /* ---------- 竞速 / 道具中央提示条（2026-11-18 二次重做：紫色霓虹斜切面板） ----------
-       所有比赛反馈（撞墙/撞石归因、完美起步、飞越断层、每圈评价）统一走这一条：
-       屏幕水平正中、距顶部 25vh —— 名次条之下、船头之上，既不压左侧小地图，
-       也不压右下速度表，中间只有远处的天空与海面。
-
-       版式照参考图：斜切平行四边形霓虹面板 + 极粗方头艺术字 + 字内 35° 反光带。
-       两类东西分开表达：
-         · 形状 / 边框 / 字效 = 固定一套（斜切、发光管边框、粗体斜字）；
-         · 颜色 = 按类别换（红=撞、绿=好、蓝=特技、金=纪录、紫=受击）。
-       所以 5 个 data-tone 只覆盖颜色变量，几何与字效一条都不重复写。
-
-       ⚠ 光晕为什么放在外层：面板是 clip-path 裁出来的，box-shadow 会被一起裁掉，
-       斜边外侧根本出不来光。外层容器不裁切、只挂 filter: drop-shadow()，
-       它取的是子元素裁剪后的 alpha 轮廓 —— 光晕就顺着斜边完整包一圈。 */
+    /* 比赛反馈与赛段状态 */
     #hud-assist {
-      position: absolute; left: 50%; top: 25vh; transform: translateX(-50%);
-      display: flex; justify-content: center;
-      pointer-events: none; width: min(760px, 92vw);
+      position: absolute;
+      inset: auto 0 max(25%, 156px);
+      justify-content: center;
+      display: flex;
+      pointer-events: none;
     }
     #assist-chip {
-      /* 默认（紫=受击）：霓虹线体 / 线芯 / 三层光 / 底板 / 字底渐变 / 副字渐变 */
-      --ac: #C77DFF;
-      --ac-core: #E8D6FF;
-      --g1: rgba(232, 214, 255, 0.95);
-      --g2: rgba(155, 93, 229, 0.80);
-      --g3: rgba(120, 60, 200, 0.50);
-      --plate-1: rgba(91, 46, 140, 0.90);
-      --plate-2: rgba(58, 27, 92, 0.86);
-      --fill-2: #E8D9FF;
-      --sub-1: #E8CEFF;
-      --sub-2: #B77BF0;
       position: relative;
-      display: inline-flex; align-items: center; gap: 12px;
-      padding: 13px 38px 13px 34px;
-      opacity: 0; will-change: opacity;
+      --trail-width: 45px;
+      font-size: clamp(21px, 2vw, 35px);
+      opacity: 0;
+      scale: var(--hs);
     }
-    /* 底色只换色相、不换明度：红绿蓝金紫在画面上是同一种"发光玻璃"的家族感 */
-    #assist-chip[data-tone="red"] {
-      --ac: #FF7B8A; --ac-core: #FFE1E5;
-      --g1: rgba(255, 225, 229, 0.95); --g2: rgba(226, 75, 90, 0.80); --g3: rgba(150, 30, 48, 0.50);
-      --plate-1: rgba(140, 46, 66, 0.90); --plate-2: rgba(92, 27, 44, 0.86);
-      --fill-2: #FFE3E6; --sub-1: #FFD3D8; --sub-2: #FF7C8A;
-    }
-    #assist-chip[data-tone="green"] {
-      --ac: #56E39A; --ac-core: #DDFBE8;
-      --g1: rgba(221, 251, 232, 0.95); --g2: rgba(47, 168, 106, 0.80); --g3: rgba(18, 110, 62, 0.50);
-      --plate-1: rgba(44, 140, 84, 0.90); --plate-2: rgba(27, 92, 53, 0.86);
-      --fill-2: #DEF7E6; --sub-1: #CFFBE0; --sub-2: #4FD08C;
-    }
-    #assist-chip[data-tone="blue"] {
-      --ac: #62B8FF; --ac-core: #DDEEFF;
-      --g1: rgba(221, 238, 255, 0.95); --g2: rgba(59, 135, 214, 0.80); --g3: rgba(28, 78, 160, 0.50);
-      --plate-1: rgba(44, 92, 140, 0.90); --plate-2: rgba(27, 58, 92, 0.86);
-      --fill-2: #DFEFFF; --sub-1: #D6ECFF; --sub-2: #6FB2EC;
-    }
-    #assist-chip[data-tone="gold"] {
-      --ac: #FFC963; --ac-core: #FFF3D8;
-      --g1: rgba(255, 243, 216, 0.95); --g2: rgba(199, 154, 46, 0.82); --g3: rgba(130, 92, 16, 0.50);
-      --plate-1: rgba(140, 111, 44, 0.90); --plate-2: rgba(92, 72, 27, 0.86);
-      --fill-2: #FFF3D8; --sub-1: #FFEFC9; --sub-2: #E5B84E;
-    }
-
-    /* ---- 面板：外层光晕（不裁切）→ 内层三层裁切（亮线 / 线芯 / 底板）---- */
-    #assist-chip .ac-glow {
-      position: absolute; inset: 0; z-index: 0; pointer-events: none;
-      filter: drop-shadow(0 0 2px var(--g1))
-              drop-shadow(0 0 8px var(--g2))
-              drop-shadow(0 0 16px var(--g3));
-    }
-    #assist-chip .ac-glow > i {
-      position: absolute; display: block;
-      /* 左右边各切 18px：面板高 44px 时 ≈ 22° 斜角，是真正的平行四边形。
-         用 px 而不是 %：百分比是「占自身高度的百分比」，条子一长角度就变浅，
-         实测 (0 22%,100% 0) 在 226×44 上只剩 2° 的斜，看着仍是圆角矩形。 */
-      clip-path: polygon(18px 0, 100% 0, calc(100% - 18px) 100%, 0 100%);
-    }
-    /* ① 亮线：整块填霓虹色，只露给下一层 2px 的边 */
-    #assist-chip .ac-rim {
-      inset: 0;
-      background: linear-gradient(118deg, var(--ac-core), var(--ac) 40%, var(--ac) 100%);
-    }
-    /* ② 线芯：近白 1px，做出"发光管内壁"的立体感 */
-    #assist-chip .ac-core { inset: 2px; background: var(--ac-core); }
-    /* ③ 底板：深色半透明渐变 + 极细磨砂噪点，能微微透出背后的海面 */
-    #assist-chip .ac-plate {
-      inset: 3px; overflow: hidden;
-      background: linear-gradient(135deg, var(--plate-1), var(--plate-2));
-    }
-    #assist-chip .ac-plate::before {
-      content: ''; position: absolute; inset: 0;
-      background: linear-gradient(168deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 58%);
-    }
-    #assist-chip .ac-plate::after {
-      content: ''; position: absolute; inset: 0; opacity: 0.20;
-      mix-blend-mode: soft-light;
-      background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.92' numOctaves='2'/></filter><rect width='120' height='120' filter='url(%23n)' opacity='0.55'/></svg>");
-    }
-
-    /* ---- 左侧竖向发光条（参考图里那根亮紫立柱）---- */
-    #assist-chip .ac-bar {
-      position: relative; z-index: 2; flex: none;
-      width: 3px; height: 26px; border-radius: 2px;
-      background: linear-gradient(180deg, #ffffff, var(--ac) 58%, var(--ac));
-      box-shadow: 0 0 6px var(--g1), 0 0 14px var(--g2), 0 0 22px var(--g3);
-    }
-
-    /* ---- 主字：极粗 + 右倾 12° + 白→淡色渐变 + 35° 字内反光带 + 亮色描边外发光 ----
-       发光一定要挂在外层 .ac-wrap 上：字本身是「背景裁到字形」（background-clip:text），
-       同元素上挂 filter 会把裁出来的渐变整块吃掉，只剩描边（空心字）；
-       而 text-shadow 又会画在渐变**上面**，字看起来像被染成一片。 */
-    #assist-chip .ac-wrap {
-      position: relative; z-index: 2; display: inline-flex;
-      /* 字族/字号/字距写在包裹层：加粗副本与渐变字必须是同一套排版参数，
-         差一个字距两个字形就会错位、边缘发虚 */
-      font-family: "站酷酷黑", "锐字潮牌真言体", "阿里巴巴普惠体 Heavy",
-                   "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
-      font-size: 24px; font-weight: 900; letter-spacing: 0.01em; line-height: 1.2;
-      filter: drop-shadow(0 0 3px var(--g2)) drop-shadow(0 0 11px var(--g3));
-    }
-    #assist-chip .ac-main {
-      position: relative; z-index: 2;
-      display: inline-block; white-space: nowrap;
-      transform: skewX(-12deg);
-      /* 第一层是斜扫高光带（115deg ≈ 从左上到右下 35°），只在笔画内部可见 */
-      background-image:
-        linear-gradient(115deg,
-          transparent 30%, rgba(255, 255, 255, 0.60) 41%,
-          rgba(255, 255, 255, 1) 50%, rgba(255, 255, 255, 0.60) 59%,
-          transparent 70%),
-        linear-gradient(180deg, #FFFFFF 52%, var(--fill-2) 100%);
-      -webkit-background-clip: text; background-clip: text;
-      color: transparent;
-      -webkit-text-stroke: 1.2px var(--ac);
-    }
-    /* 「极粗」是描出来的：系统里没有 Black 级中文黑体（微软雅黑 900 也只到 Bold），
-       所以在字下面垫同一串字的白色粗描边副本，等于给每个笔画加宽 ~1.7px，
-       再让上面的渐变字 + 亮色细描边盖回去 —— 观感就是参考图那种方头厚体。
-       ⚠ 必须是独立元素、不能写成 .ac-main::before：background-clip:text 会把
-       父元素自己的背景画在负 z-index 伪元素**上面**，加粗层反而被盖住。 */
-    #assist-chip .ac-fat {
-      position: absolute; left: 0; top: 0; white-space: nowrap;
-      transform: skewX(-12deg);
-      color: #ffffff; -webkit-text-stroke: 2.8px #ffffff;
-    }
-    /* 字后拖出的速度光带：由实到虚，末端消散 */
-    #assist-chip .ac-main::after {
-      content: ''; position: absolute; z-index: -1;
-      left: 62%; right: -20px; top: 50%; height: 38%;
-      transform: translateY(-50%) skewX(-12deg);
-      border-radius: 3px;
-      background: linear-gradient(90deg, var(--ac), transparent 78%);
-      opacity: 0.70; filter: blur(1.5px);
-    }
-
-    /* ---- 副字：同族同倾角、约 50% 字号、同色系渐变 + 弱光 ---- */
-    #assist-chip .ac-swrap {
-      position: relative; z-index: 2; display: inline-flex;
-      filter: drop-shadow(0 0 5px var(--g3));
-    }
-    #assist-chip .ac-sub {
-      position: relative; z-index: 2;
-      display: inline-block; white-space: nowrap;
-      font-family: inherit;
-      font-size: 12.5px; font-weight: 800; letter-spacing: 0.02em;
-      transform: skewX(-12deg) translateY(1px);
-      background-image: linear-gradient(180deg, var(--sub-1), var(--sub-2));
-      -webkit-background-clip: text; background-clip: text;
-      color: transparent;
-    }
-
-    /* ---------- 头顶飘字（道具反馈）：主字结论 + 副字技能名 ----------
-       和 #assist-chip 共用字体与斜切规则，但不带玻璃底板 —— 它贴在船头正上方，
-       底板会挡住自己的船和前方水面。颜色沿用提示条那五色的语义：
-       金=命中 / 绿=防御成功 / 紫=受击 / 红=失手 / 蓝=中性播报。
-       位置与透明度由 boatText.js 每帧写，这里只管字形。 */
     #boat-text .bt-item {
-      display: inline-flex; align-items: baseline; gap: 7px;
-      padding: 2px 10px;
+      --trail-width: 25px;
+      font-size: clamp(18px, 1.48vw, 26px);
+      scale: var(--hs, 1);
     }
-    #boat-text .bt-main {
-      font-family: "站酷酷黑", "锐字潮牌真言体", "阿里巴巴普惠体 Heavy",
-                   "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
-      font-size: 21px; font-weight: 900; letter-spacing: 0.01em;
-      white-space: nowrap; transform: skewX(-12deg);
-      background-image: linear-gradient(180deg, #FFFFFF 52%, var(--bt-fill) 100%);
-      -webkit-background-clip: text; background-clip: text;
-      color: transparent;
-      -webkit-text-stroke: 1.1px var(--bt-ac);
-      /* 三层：先一道极短的黑影压住亮天空下的笔画边缘（没底板，光靠彩色描边
-         在白天水面上会糊），再是彩色外发光。第一层绝不加大，否则字会发脏。 */
-      filter: drop-shadow(0 1px 2px rgba(6, 16, 30, 0.72))
-              drop-shadow(0 0 3px var(--bt-g2)) drop-shadow(0 0 9px var(--bt-g3));
+    .race-callout {
+      --ink: #ab70f5;
+      --paper: #e7cdff;
+      --shade: #29153b;
+      display: inline-flex;
+      align-items: baseline;
+      justify-content: center;
+      isolation: isolate;
+      gap: .48em;
+      padding: .2em .58em;
+      max-width: 78vw;
+      font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     }
-    #boat-text .bt-sub {
-      font-family: inherit;
-      font-size: 11.5px; font-weight: 800; letter-spacing: 0.02em;
-      white-space: nowrap; transform: skewX(-12deg) translateY(-1px);
-      background-image: linear-gradient(180deg, var(--bt-sub1), var(--bt-sub2));
-      -webkit-background-clip: text; background-clip: text;
-      color: transparent;
-      filter: drop-shadow(0 1px 2px rgba(6, 16, 30, 0.65)) drop-shadow(0 0 4px var(--bt-g3));
+    .race-callout[data-tone="gold"]  { --ink: #ffbd55; --paper: #ffe4a2; --shade: #382715; }
+    .race-callout[data-tone="green"] { --ink: #61dca5; --paper: #c2f6d9; --shade: #152f29; }
+    .race-callout[data-tone="red"]   { --ink: #f2758a; --paper: #ffd0d8; --shade: #3a1723; }
+    .race-callout[data-tone="blue"]  { --ink: #83a9fb; --paper: #d9e5ff; --shade: #1d2947; }
+    .race-callout::before, .race-callout::after {
+      content: '';
+      position: absolute;
+      z-index: -1;
+      pointer-events: none;
     }
-    #boat-text .bt-item[data-tone="gold"] {
-      --bt-ac: #FFC963; --bt-fill: #FFF3D8;
-      --bt-g2: rgba(199, 154, 46, 0.80); --bt-g3: rgba(130, 92, 16, 0.50);
-      --bt-sub1: #FFEFC9; --bt-sub2: #E5B84E;
+    .race-callout::before {
+      inset: 25% calc(-1 * var(--trail-width)) 15% -.4em;
+      background: linear-gradient(90deg, transparent, #141121dd 14%, var(--shade) 63%, transparent);
+      clip-path: polygon(8% 0, 91% 0, 100% 25%, 88% 50%, 78% 87%, 0 100%);
     }
-    #boat-text .bt-item[data-tone="green"] {
-      --bt-ac: #56E39A; --bt-fill: #DEF7E6;
-      --bt-g2: rgba(47, 168, 106, 0.80); --bt-g3: rgba(18, 110, 62, 0.50);
-      --bt-sub1: #CFFBE0; --bt-sub2: #4FD08C;
+    .race-callout::after {
+      inset: 37% calc(-1 * var(--trail-width)) 28% 66%;
+      background: linear-gradient(90deg, transparent, var(--ink) 52%, transparent);
+      clip-path: polygon(0 31%, 60% 0, 100% 20%, 76% 44%, 88% 56%, 54% 85%, 94% 86%, 38% 100%);
     }
-    #boat-text .bt-item[data-tone="purple"] {
-      --bt-ac: #C77DFF; --bt-fill: #E8D9FF;
-      --bt-g2: rgba(155, 93, 229, 0.80); --bt-g3: rgba(120, 60, 200, 0.50);
-      --bt-sub1: #E8CEFF; --bt-sub2: #B77BF0;
+    .race-callout-title {
+      color: #fff;
+      display: inline-block;
+      font-weight: 950;
+      line-height: 1.15;
+      white-space: nowrap;
+      transform: skewX(-15deg);
+      text-shadow: 0 1px .08em var(--shade), -.04em .074em var(--ink), 0 0 .33em var(--ink);
     }
-    #boat-text .bt-item[data-tone="red"] {
-      --bt-ac: #FF7B8A; --bt-fill: #FFE3E6;
-      --bt-g2: rgba(226, 75, 90, 0.80); --bt-g3: rgba(150, 30, 48, 0.50);
-      --bt-sub1: #FFD3D8; --bt-sub2: #FF7C8A;
+    @supports (background-clip: text) {
+      .race-callout-title {
+        background: linear-gradient(160deg, #fff 24%, var(--paper) 58%, #fff 61%, var(--paper) 72%);
+        background-clip: text;
+        color: transparent;
+        text-shadow: none;
+        filter: drop-shadow(0 1px 0 var(--shade)) drop-shadow(1px 0 0 var(--shade))
+                drop-shadow(-1px 0 0 var(--shade)) drop-shadow(0 -.03em 0 var(--ink))
+                drop-shadow(0 0 .13em var(--ink));
+      }
     }
-    #boat-text .bt-item[data-tone="blue"] {
-      --bt-ac: #62B8FF; --bt-fill: #DFEFFF;
-      --bt-g2: rgba(59, 135, 214, 0.80); --bt-g3: rgba(28, 78, 160, 0.50);
-      --bt-sub1: #D6ECFF; --bt-sub2: #6FB2EC;
+    .race-callout-detail {
+      color: var(--paper);
+      font-size: .53em;
+      line-height: 1.2;
+      font-weight: 800;
+      white-space: nowrap;
+      text-shadow: 0 1px 2px #10101b, 0 0 4px #10101b;
+    }
+    .ui-high-contrast .race-callout-title {
+      color: #fff;
+      filter: none;
+      text-shadow: 0 1px 3px #000, 0 0 6px #000;
+    }
+
+    #voyage-status {
+      --map-accent: #e8b477;
+      position: absolute;
+      left: 50%;
+      bottom: max(7%, 42px);
+      transform: translateX(-50%);
+      scale: var(--hs);
+      transform-origin: bottom center;
+      display: flex;
+      justify-content: center;
+      max-width: min(74vw, 630px);
+      color: #f9f5ff;
+      text-shadow: 0 1px 2px #141121;
+      font: 900 clamp(14px, 1.13vw, 20px)/1.25 "ZCOOL KuaiLe", "YouYuan", "Microsoft YaHei", sans-serif;
+      letter-spacing: .035em;
+      filter: drop-shadow(0 3px 0 #10142c) drop-shadow(0 3px 5px #07143377);
+      pointer-events: none;
+    }
+    #voyage-status[hidden] { display: none; }
+    #voyage-status.above-items { bottom: max(16%, 120px); }
+    #voyage-status[data-map="canyon"] { --map-accent: #a7dcac; }
+    #voyage-status[data-map="lake"]   { --map-accent: #f9aeca; }
+    #voyage-status[data-map="palace"] { --map-accent: #94dfd4; }
+    #voyage-status[data-map="tide"]   { --map-accent: #b8e6ff; }
+    #voyage-status[data-map="magma"] { --map-accent: #ffc08d; }
+    .vs-panel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: .3em .65em;
+      padding: .18em .85em .18em .18em;
+      transform: skewX(-10deg);
+      border: 2px solid #fff8df;
+      border-radius: .7em .38em .7em .38em;
+      background: radial-gradient(#ffffff14 1px, transparent 1.2px) 0 0/6px 6px, linear-gradient(#30345c,#17182f);
+      box-shadow: inset 0 -.19em #ff5738;
+    }
+    .ui-high-contrast .vs-panel { background: #101017; }
+    .vs-panel span { white-space: nowrap; padding-block: .23em; }
+    .vs-panel span:empty { display: none; }
+    #vs-event {
+      background: linear-gradient(#fff288,#ffce34 80%);
+      color: #191934;
+      text-shadow: 0 1px #fff6bd;
+      -webkit-text-stroke: .035em currentColor;
+      font-size: 1.1em;
+      padding: .24em .62em;
+      border-radius: .42em .18em;
+      box-shadow: inset 0 -.15em #ff9135;
+    }
+    #vs-sector { text-shadow: 0 2px #070926; }
+    #vs-action, #vs-condition, #vs-controls { color: #ded6e6; font-size: .92em; }
+    #voyage-status[data-tone="warning"] #vs-action { color: #ffd79f; }
+    #voyage-status[data-tone="open"] #vs-action { color: #a9edca; }
+    #voyage-status[data-tone="feedback"] #vs-alert { color: #e2c6ff; }
+    #vs-gems { color: #ffdf55; letter-spacing: .03em; font-family: "Arial Black", sans-serif; }
+    #vs-gems::before {
+      content: '';
+      display: inline-block;
+      width: .48em; height: .48em;
+      margin-inline-end: .52em;
+      transform: translateY(-.11em) rotate(45deg);
+      background: linear-gradient(135deg,white,var(--map-accent) 48%,#4997ee 50%);
+      border: 1px solid white;
+      border-radius: 2px;
+    }
+    @media (max-width: 680px), (max-height: 520px) {
+      #voyage-status { max-width: 67vw; }
+      #voyage-status.above-items { bottom: 111px; }
+      #hud-assist { bottom: max(32%, 159px); }
+      #assist-chip { --trail-width: 23px; }
     }
 
     /* 影子差值（挑战模式）：贴在速度表上方（氮气条之上）。落后红、领先金 */
@@ -2381,6 +2392,63 @@
         rgba(132, 0, 0, 1) 100%
       );
     }
+    /* 机制边缘染色：只在机制预警/生效时出现，中心透明不挡航道 */
+    #mech-edge {
+      position: absolute; inset: 0; pointer-events: none; opacity: 0;
+      transition: opacity 0.28s linear; z-index: 5;
+    }
+    #mech-edge.heat {
+      background: radial-gradient(ellipse 100% 100% at 50% 50%,
+        rgba(255, 120, 20, 0) 48%, rgba(255, 110, 20, .5) 82%, rgba(190, 60, 0, .85) 100%);
+    }
+    #mech-edge.shock {
+      background: radial-gradient(ellipse 100% 100% at 50% 50%,
+        rgba(120, 90, 255, 0) 48%, rgba(120, 110, 255, .45) 82%, rgba(70, 40, 180, .8) 100%);
+    }
+    #mech-edge.blood {
+      background: radial-gradient(ellipse 100% 100% at 50% 50%,
+        rgba(160, 0, 30, 0) 46%, rgba(150, 10, 36, .5) 80%, rgba(90, 0, 16, .9) 100%);
+    }
+    #mech-edge.silence {
+      background: radial-gradient(ellipse 100% 100% at 50% 50%,
+        rgba(120, 20, 90, 0) 48%, rgba(130, 30, 110, .42) 82%, rgba(70, 10, 70, .82) 100%);
+    }
+    #mech-edge.holy {
+      background: radial-gradient(ellipse 100% 100% at 50% 50%,
+        rgba(255, 240, 190, 0) 42%, rgba(255, 230, 150, .45) 78%, rgba(255, 210, 110, .8) 100%);
+    }
+    /* 机制读条：底部居中、技能栏上方，不占布局 */
+    #mech-track {
+      position: absolute; left: 50%; bottom: 172px; transform: translateX(-50%);
+      width: 268px; display: flex; align-items: center; gap: 7px;
+      padding: 6px 10px 8px; border-radius: 10px; pointer-events: none; z-index: 7;
+      background: rgba(8, 20, 34, .82); border: 1px solid rgba(120, 190, 255, .35);
+      color: #eaf6ff; font-size: 12px; font-weight: 700;
+      text-shadow: 0 1px 3px #000;
+    }
+    #mech-track.hidden { display: none; }
+    /* 赛艇阶段隐藏机制读条，避免压住热量/集气/氮气；下车后由 hero-on-foot 恢复显示。
+       注意：只隐藏整条读条，#mech-edge 屏幕边缘染色继续保留作为危险提示。 */
+    #hud.boss-mode:not(.hero-on-foot) #mech-track { display: none !important; }
+    #mech-track .mt-ico { font-size: 14px; line-height: 1; }
+    #mech-track .mt-name { white-space: nowrap; }
+    #mech-track .mt-phase { margin-left: auto; font-size: 11px; color: #9fb4c9; white-space: nowrap; }
+    #mech-track .mt-bar {
+      position: absolute; left: 8px; right: 8px; bottom: 3px; height: 3px;
+      background: rgba(0, 0, 0, .55); border-radius: 2px; overflow: hidden;
+    }
+    #mech-track .mt-bar i {
+      display: block; height: 100%; width: 0;
+      background: linear-gradient(90deg, #5ac8ff, #ffd166);
+      transition: width .08s linear;
+    }
+    #mech-track.heat .mt-bar i { background: linear-gradient(90deg, #ffb347, #ff5a1e); }
+    #mech-track.shock .mt-bar i { background: linear-gradient(90deg, #8fa2ff, #6234e8); }
+    #mech-track.blood .mt-bar i { background: linear-gradient(90deg, #ff6b8a, #a80024); }
+    #mech-track.silence .mt-bar i { background: linear-gradient(90deg, #c07bff, #6a1fb0); }
+    #mech-track.holy .mt-bar i { background: linear-gradient(90deg, #fff3b0, #ffcc4d); }
+    #mech-track.active { border-color: rgba(255, 140, 90, .55); }
+    #mech-track.active .mt-phase { color: #ffc48a; }
     #game-toast {
       position: absolute; top: 130px; left: 50%; transform: translateX(-50%);
       background: rgba(12, 44, 70, 0.9); border: 1px solid rgba(90, 180, 255, 0.5);
@@ -2392,6 +2460,39 @@
     #finish-window-countdown { position:absolute; left:50%; top:84px; transform:translateX(-50%); z-index:31; pointer-events:none; text-align:center; color:#fff3bd; text-shadow:0 3px 16px #001729; font-weight:800; font-size:15px; letter-spacing:.18em; opacity:0; transition:opacity .2s; }
     #finish-window-countdown.show { opacity:1; }
     #finish-window-countdown .seconds { display:block; margin-top:2px; font-size:56px; line-height:1; color:#ffffff; letter-spacing:0; text-shadow:0 0 22px rgba(120,220,255,.75), 0 4px 18px #001729; }
+
+    /* 未完赛过场（DNF）：底部小卡，不遮船、不盖已完赛者的结算板 */
+    #dnf-cutscene {
+      position:absolute; left:50%; bottom:clamp(18px, 5vh, 54px);
+      transform:translate(-50%, 16px); width:clamp(320px, 34vw, 470px);
+      z-index:32; pointer-events:none; opacity:0;
+      transition:opacity .28s ease, transform .28s ease;
+      color:#e9f7ff; font-variant-numeric:tabular-nums;
+    }
+    #dnf-cutscene.show { opacity:1; transform:translate(-50%, 0); }
+    .dnf-card {
+      padding:12px 16px 10px; border-radius:14px;
+      background:linear-gradient(180deg, rgba(8,18,32,.78), rgba(4,10,20,.72));
+      border:1px solid rgba(126,214,255,.42);
+      box-shadow:0 12px 34px rgba(0,8,20,.42), inset 0 1px 0 rgba(255,255,255,.07);
+      text-shadow:0 1px 3px rgba(0,10,20,.6);
+    }
+    .dnf-head { display:flex; align-items:center; gap:9px; }
+    .dnf-tag {
+      font-size:10px; font-weight:900; letter-spacing:.16em; color:#0a1420;
+      background:linear-gradient(180deg,#ffcf87,#f2a15a); padding:3px 8px; border-radius:5px;
+    }
+    .dnf-title { font-size:15px; font-weight:800; letter-spacing:.08em; color:#ffe3b2; }
+    .dnf-name { margin-top:6px; font-size:13px; color:#d9f1ff; font-weight:700; }
+    .dnf-meta { display:flex; justify-content:space-between; gap:10px; margin-top:3px; font-size:11px; letter-spacing:.06em; color:#8fc2dd; }
+    .dnf-meter { margin-top:9px; height:5px; border-radius:99px; background:rgba(120,190,225,.18); overflow:hidden; }
+    .dnf-meter i {
+      display:block; height:100%; width:100%; transform:scaleX(0); transform-origin:left;
+      background:linear-gradient(90deg,#ffb266,#ffdca8); box-shadow:0 0 10px rgba(255,178,102,.6);
+      transition:transform .12s linear;
+    }
+    .dnf-foot { display:flex; justify-content:space-between; align-items:baseline; margin-top:7px; font-size:10px; letter-spacing:.14em; color:#8fc2dd; }
+    .dnf-foot b { font-size:18px; color:#fff; letter-spacing:0; }
 
     /* 完赛后自由航行：右侧成绩面板 + 顶部倒计时（参考图1） */
     /* 完赛结算：右上角一块悬浮面板（参照参考图，宽度约占 40vw，高度随内容），
@@ -2537,6 +2638,21 @@
       color: #fff6cf; text-shadow: 0 2px 12px rgba(0, 16, 34, 0.7);
     }
     .pb-sub { font-size: 12px; color: #c2e2f5; letter-spacing: 1.5px; text-align: right; text-shadow: 0 1px 3px rgba(0, 10, 20, 0.85); }
+    /* 组队比分：单局结算最关心的就是它，单独一行大字加粗，不再塞在副标题里 */
+    .pb-team-score {
+      flex: 0 0 auto; display: flex; align-items: center; justify-content: center; gap: 9px;
+      padding: 6px 16px; border-radius: 11px;
+      background: linear-gradient(90deg, rgba(35, 115, 215, .35), rgba(20, 35, 60, .42) 50%, rgba(215, 70, 70, .32));
+      box-shadow: inset 0 0 0 1px rgba(255, 224, 130, .38), 0 3px 12px rgba(0, 8, 20, .45);
+      text-shadow: 0 2px 7px rgba(0, 8, 20, .95);
+    }
+    .pb-team-score.hidden { display: none; }
+    .pb-ts-name { font-size: 17px; font-weight: 900; letter-spacing: 1px; }
+    .pb-ts-name.blue { color: #86d3ff; }
+    .pb-ts-name.red { color: #ff9696; }
+    .pb-ts-num { font-size: 27px; font-weight: 900; color: #fff; line-height: 1; }
+    .pb-ts-colon { font-size: 21px; font-weight: 900; color: #ffd97a; }
+    .pb-ts-win { font-size: 13px; font-weight: 800; color: #ffe08a; letter-spacing: .5px; }
     /* 列头固定在表头上，数据行按真实行数往下排 */
     /* 行底色用「暗色半透明」而不是白色叠加：面板本身已经很透，
        白色行会被台子上的亮背景冲掉，白字反而看不清 */
@@ -2571,11 +2687,22 @@
     .pb-name i { font-style: normal; font-size: 10px; color: #8fd0ff; border: 1px solid rgba(94, 200, 255, .45); border-radius: 4px; padding: 0 4px; margin-left: 5px; }
     .pb-time { color: #cfe9ff; }
     .pb-pts { color: #ffd97a; font-weight: bold; }
+    /* 道具赛分项：命中 / 防御成功 / 被击，斜杠用淡色区分 */
+    .pb-itemstat { font-weight: 800; font-size: 12.5px; letter-spacing: 0; }
+    .pb-itemstat b { color: #ffcf5c; }
+    .pb-itemstat i { color: #6ee7a8; font-style: normal; }
+    .pb-itemstat em { color: #ff8f8f; font-style: normal; }
+    .pb-itemstat::before { content: none; }
+    .pb-itemstat i::before, .pb-itemstat em::before { content: '/'; color: #7fa6bf; margin: 0 3px; }
     .pb-dnf { color: #ff9a8a; }
     @media (max-height: 720px) {
       .podium-board { padding: 12px 16px; gap: 7px; border-radius: 14px; }
       .pb-title { font-size: 20px; letter-spacing: 3px; }
       .pb-sub { font-size: 11px; }
+      .pb-team-score { padding: 4px 12px; gap: 7px; }
+      .pb-ts-name { font-size: 15px; }
+      .pb-ts-num { font-size: 22px; }
+      .pb-ts-colon { font-size: 17px; }
       .pb-row { padding: 5px 10px; font-size: 12.5px; }
       .pb-rank { font-size: 13.5px; }
     }
@@ -2691,6 +2818,18 @@
               drop-shadow(0 1px 0 rgba(58, 16, 80, 0.8)) drop-shadow(0 4px 12px rgba(197, 86, 232, 0.22));
     }
     #results .nr-title::before, #results .nr-title::after { display: none; }
+    /* 组队单局比分：紧跟“第 N 局结果”，和领奖台板同一套大数字口径 */
+    #results .nr-team-score {
+      display: flex; align-items: center; justify-content: center; gap: 9px;
+      width: fit-content; max-width: 100%; margin: -2px auto 10px;
+      padding: 7px 18px; border-radius: 12px;
+      background: linear-gradient(90deg, rgba(35, 115, 215, .38), rgba(54, 22, 74, .48) 52%, rgba(215, 70, 70, .36));
+      box-shadow: inset 0 0 0 1px rgba(255, 206, 122, .48), 0 4px 16px rgba(26, 4, 38, .38);
+      text-shadow: 0 2px 8px rgba(20, 3, 28, .9);
+    }
+    #results .nr-team-score.hidden { display: none; }
+    #results .nr-team-score .pb-ts-num { font-size: 26px; }
+    #results .nr-team-score .pb-ts-name { font-size: 16px; }
     #results .nr-rule {
       height: 1px; margin: 0 8% 12px;
       background: linear-gradient(90deg, transparent, #ff8a3d 16%, #d16ad8 52%, #9b5cff 84%, transparent);
@@ -2706,7 +2845,7 @@
       border-top: 1px solid rgba(255, 138, 61, 0.55);
       border-bottom: 1px solid rgba(155, 92, 255, 0.55);
     }
-    #results .nr-head span { position: relative; }
+    #results .nr-head span { position: relative; white-space: nowrap; }
     #results .nr-head span.c-first { text-align: center; }
     #results .nr-head span.c-name { text-align: left; padding-left: 4px; }
     #results .nr-head span.c-mid { text-align: center; }
@@ -2755,6 +2894,13 @@
     #results .nr-val { text-align: center; color: #cbb2dc; font-size: 14.5px; font-variant-numeric: tabular-nums; }
     #results .nr-score { text-align: right; color: #ffd25a; font-weight: 800; font-size: 18px; font-variant-numeric: tabular-nums; }
     #results .nr-score i { font-style: normal; font-size: 11.5px; font-weight: 400; color: rgba(255, 210, 90, 0.62); margin-left: 3px; }
+    /* 道具赛分项：命中 / 防御成功 / 被击 */
+    #results .nr-itemstat { text-align: right; font-weight: 800; font-size: 15px; font-variant-numeric: tabular-nums; }
+    #results .nr-itemstat b { color: #ffcf5c; }
+    #results .nr-itemstat i { color: #6ee7a8; font-style: normal; }
+    #results .nr-itemstat em { color: #ff8f8f; font-style: normal; }
+    #results .nr-itemstat::before { content: none; }
+    #results .nr-itemstat i::before, #results .nr-itemstat em::before { content: '/'; color: #7fa6bf; margin: 0 3px; }
     #results .nr-dnf { color: #ff8f80; }
     #results .nr-ai {
       font-style: normal; font-size: 10px; letter-spacing: 0.5px;
@@ -2930,6 +3076,13 @@
       background: rgba(14, 26, 40, 0.62);
       border: 1px solid rgba(150, 200, 230, 0.38);
       color: #e9f5ff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+    }
+    /* BOSS 自身增益（二阶段 / 核心机制）：暖金描边，和玩家的控制 debuff 区分 */
+    #boss-hud .boss-debuff.buff {
+      background: linear-gradient(180deg, rgba(58, 36, 12, 0.82), rgba(28, 16, 6, 0.86));
+      border-color: rgba(255, 196, 96, 0.62);
+      color: #ffe9b8;
+      box-shadow: inset 0 1px 0 rgba(255, 226, 160, 0.2);
     }
     /* 海克斯常驻词缀条：核心 + 本层规则 + 构筑入口 */
     .hex-strip {
@@ -3148,6 +3301,163 @@
     #skill-track .sk-slot.gold .sk-name { color: #f4d79b; }
     /* 不可用（氮气禁用 / J 被灼膛锁死）：整格压暗 */
     #skill-track .sk-slot.off { opacity: 0.42; }
+    /* 2026-12-08 用户按「技能栏-8槽-可编辑版.html」+ 图 2 定稿：
+       设计基准 2784×1552；槽 122 / 间距 40 / 内边距 30 / 距底 50 / 水平 50% / 描边 0.85。
+       底板、槽位、编号胶囊、技能名排布全部照 HTML 还原，尺寸用 vw 等比缩放。 */
+    #hero-skill-bar {
+      --hs-slot: clamp(40px, 4.38vw, 122px);
+      --hs-gap: clamp(8px, 1.44vw, 40px);
+      --hs-pad: clamp(6px, 1.08vw, 30px);
+      --hs-bottom: clamp(14px, 1.8vw, 50px);
+      --hs-radius: clamp(6px, 0.43vw, 12px);
+      position: absolute; left: 50%; bottom: var(--hs-bottom); transform: translateX(-50%);
+      display: flex; align-items: flex-start; gap: var(--hs-gap);
+      padding: var(--hs-pad);
+      pointer-events: none; z-index: 6;
+      background: linear-gradient(180deg, #222934 0%, #161c24 46%, #0c1015 100%);
+      border-radius: var(--hs-radius);
+      outline: 1px solid rgba(255, 166, 66, 0.85);
+      outline-offset: -1px;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.10),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+        0 8px 22px rgba(0, 0, 0, 0.6);
+    }
+    #hero-skill-bar::before {
+      content: ''; position: absolute; left: 10%; right: 10%; top: 0; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(255, 166, 66, 0.8), transparent);
+    }
+    #hero-skill-bar.hidden { display: none; }
+    #hero-skill-bar .hs-slot { position: relative; width: var(--hs-slot); text-align: center; }
+    /* 2026-12-13 严格 LoL 加点：可加点的技能格上方浮一个金色向上箭头（可点击） */
+    #hero-skill-bar .hs-plus {
+      position: absolute; left: 50%; top: calc(var(--hs-slot) * -0.30);
+      transform: translateX(-50%); z-index: 3;
+      width: calc(var(--hs-slot) * 0.40); height: calc(var(--hs-slot) * 0.34);
+      display: flex; align-items: center; justify-content: center; padding: 0;
+      border-radius: 4px; cursor: pointer; pointer-events: auto;
+      background: linear-gradient(180deg, #ffe9b0, #d8ac52);
+      border: 1px solid #f0d18d;
+      box-shadow: 0 0 12px rgba(255, 200, 90, .55), inset 0 1px 0 rgba(255, 255, 255, .55);
+      animation: hsPlusPulse 1.1s ease-in-out infinite;
+    }
+    #hero-skill-bar .hs-plus svg { width: 58%; height: 58%; fill: #241a06; }
+    #hero-skill-bar .hs-plus:hover { filter: brightness(1.12); transform: translateX(-50%) scale(1.08); }
+    @keyframes hsPlusPulse {
+      0%, 100% { box-shadow: 0 0 10px rgba(255, 200, 90, .45), inset 0 1px 0 rgba(255, 255, 255, .55); }
+      50% { box-shadow: 0 0 18px rgba(255, 214, 120, .85), inset 0 1px 0 rgba(255, 255, 255, .55); }
+    }
+    /* 未学习（rank 0）：整格压暗，名字变灰，不能释放 */
+    #hero-skill-bar .hs-slot.unlearned .hs-ico { filter: grayscale(.9) brightness(.52); opacity: .55; }
+    #hero-skill-bar .hs-slot.unlearned .hs-name { color: #6f7d8c; }
+    #hero-skill-bar .hs-slot.unlearned .hs-key { opacity: .55; }
+    #hero-skill-bar .hs-rank i { font-style: normal; font-size: .72em; opacity: .7; }
+    /* 大招 6 级前锁定 */
+    #hero-skill-bar .hs-ult.locked .hs-ico { filter: grayscale(1) brightness(.5); opacity: .55; }
+    #hero-skill-bar .hs-ico {
+      position: relative; width: var(--hs-slot); height: var(--hs-slot);
+      display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle at 50% 36%, #242b36 0%, #131820 60%, #090c11 100%);
+      border-radius: calc(var(--hs-radius) * 0.6);
+      box-shadow:
+        inset 0 0 0 1px rgba(255, 255, 255, 0.06),
+        inset 0 2px 7px rgba(0, 0, 0, 0.6);
+    }
+    #hero-skill-bar .hs-ico::after {
+      content: ''; position: absolute; inset: 5px;
+      border-radius: calc(var(--hs-radius) * 0.42);
+      box-shadow: inset 0 0 0 1px rgba(150, 190, 230, 0.09);
+      pointer-events: none;
+    }
+    #hero-skill-bar .hs-ico img {
+      width: 76%; height: 76%; border-radius: 50%; object-fit: cover; display: block;
+    }
+    #hero-skill-bar .hs-key {
+      position: absolute; left: 4px; top: 4px; z-index: 2;
+      min-width: clamp(12px, 0.57vw, 16px); height: clamp(12px, 0.57vw, 16px);
+      padding: 0 clamp(2px, 0.14vw, 4px);
+      display: flex; align-items: center; justify-content: center;
+      font-size: clamp(8px, 0.38vw, 10.5px); font-weight: 700; line-height: 1;
+      color: #fff; letter-spacing: 0.02em; font-variant-numeric: tabular-nums;
+      background: linear-gradient(180deg, #3d4653, #1a212a);
+      border-radius: 3px;
+      box-shadow: inset 0 0 0 1px rgba(255, 166, 66, 0.45), 0 1px 2px rgba(0, 0, 0, 0.6);
+    }
+    #hero-skill-bar .hs-cd {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: rgba(8, 12, 20, 0.72); color: #ffd79a;
+      font-size: clamp(11px, 0.8vw, 22px); font-weight: 700;
+      text-shadow: 0 1px 2px #000; font-variant-numeric: tabular-nums;
+    }
+    #hero-skill-bar .hs-name {
+      display: block; margin-top: clamp(2px, 0.18vw, 4px);
+      font-size: clamp(9px, 0.8vw, 12px); color: #a9b8cc;
+      white-space: nowrap; line-height: 1;
+    }
+    #hero-skill-bar .hs-slot.cooling .hs-ico { filter: saturate(.45); }
+    /* 「堕翼禁言」：被封印时整条技能栏变灰，栏上方浮一条红色倒计时 */
+    #hero-skill-bar.silenced {
+      outline-color: rgba(255, 96, 120, 0.6);
+      box-shadow: 0 0 18px rgba(120, 0, 24, 0.45);
+    }
+    #hero-skill-bar .hs-slot.disabled .hs-ico {
+      filter: grayscale(1) brightness(.55); opacity: .5;
+    }
+    #hero-skill-bar .hs-slot.disabled .hs-name,
+    #hero-skill-bar .hs-slot.disabled .hs-key { color: #8b93a5; }
+    #hero-skill-bar .hs-lock {
+      position: absolute; left: 50%; top: -30px; transform: translateX(-50%);
+      padding: 4px 14px; border-radius: 10px; white-space: nowrap;
+      font-size: 12px; font-weight: 800; color: #ffd7de;
+      background: rgba(92, 8, 26, .9); border: 1px solid rgba(255, 96, 120, .65);
+      box-shadow: 0 0 14px rgba(160, 0, 30, .55); text-shadow: 0 1px 3px #000;
+    }
+    /* Shift 闪避：2026-12-08 用户要求固定最左，不再夹在六招中间。 */
+    #hero-skill-bar .hs-dodge { width: var(--hs-slot); position: relative; }
+    #hero-skill-bar .hs-dodge .hs-ico {
+      background: radial-gradient(circle at 50% 36%, #1e2733 0%, #11161d 60%, #080b0f 100%);
+    }
+    #hero-skill-bar .hs-dodge::before {
+      content: ''; position: absolute; right: calc(var(--hs-gap) * -0.5);
+      top: calc(var(--hs-slot) * 0.1); width: 1px; height: calc(var(--hs-slot) * 0.8);
+      background: linear-gradient(180deg, transparent, rgba(140, 180, 220, 0.5), transparent);
+    }
+    #hero-skill-bar .hs-dodge.active .hs-ico {
+      box-shadow: inset 0 0 0 1px rgba(90, 200, 255, 0.75), 0 0 18px rgba(90, 200, 255, 0.8);
+    }
+    /* 最后一格究极大招：与六招之间留一道分隔线，就绪时整格点亮 */
+    #hero-skill-bar .hs-ult { width: var(--hs-slot); position: relative; }
+    #hero-skill-bar .hs-ult::before {
+      content: ''; position: absolute; left: calc(var(--hs-gap) * -0.5);
+      top: calc(var(--hs-slot) * 0.1); width: 1px; height: calc(var(--hs-slot) * 0.8);
+      background: linear-gradient(180deg, transparent, rgba(255, 209, 102, 0.5), transparent);
+    }
+    #hero-skill-bar .hs-ult .hs-ico {
+      box-shadow:
+        inset 0 0 0 1.5px rgba(255, 206, 110, 0.85),
+        inset 0 0 16px rgba(255, 180, 60, 0.22),
+        0 0 14px rgba(255, 180, 60, 0.25);
+    }
+    #hero-skill-bar .hs-ult.ready .hs-ico {
+      box-shadow:
+        inset 0 0 0 2px rgba(255, 214, 120, 1),
+        inset 0 0 22px rgba(255, 190, 70, 0.35),
+        0 0 22px rgba(255, 209, 102, 0.75);
+    }
+    #hero-skill-bar .hs-ult.used .hs-ico { filter: grayscale(1); opacity: .55; }
+    #hero-skill-bar .hs-ult-bar {
+      position: absolute; left: 4px; right: 4px; bottom: 4px;
+      height: clamp(3px, 0.28vw, 6px);
+      background: rgba(0, 0, 0, .55); border-radius: 2px; overflow: hidden;
+    }
+    #hero-skill-bar .hs-ult-bar i {
+      display: block; height: 100%; background: linear-gradient(90deg, #5ac8ff, #ffd166);
+    }
+    /* 艇毁下车：Q/E/1 道具槽让位给 1-6 技能槽；上车后自动恢复 */
+    #hud.hero-on-foot #item-slots { display: none !important; }
+    /* 角色战斗阶段不再需要赛艇的 J 热量 / CTRL 集气：整条技能轨收起，
+       回艇后由 hero-on-foot class 移除自动恢复。 */
+    #hud.hero-on-foot #skill-track { display: none !important; }
     #skill-track .sk-aggro {
       position: absolute; right: 8px; top: -18px;
       font-size: 9px; letter-spacing: 0.1em; color: #ffb3a0;
@@ -3264,6 +3574,14 @@
       transition: width 0.12s linear;
     }
     #player-hud .pl-hp i.low { background: linear-gradient(180deg, #ffb09a, #e0361f 40%, #8d0d08); }
+    /* 药师护盾：叠在角色血条上的绿色第二层 */
+    #player-hud .pl-hp .pl-shield {
+      position: absolute; top: 2px; bottom: 2px; left: 2px;
+      border-radius: 999px; pointer-events: none;
+      background: linear-gradient(180deg, #e6fff5, #6ff0b8 42%, #1f9d6a);
+      box-shadow: 0 0 10px rgba(80, 240, 170, 0.75), inset 0 1px 2px rgba(255, 255, 255, 0.6);
+      opacity: 0.92; transition: width 0.12s linear;
+    }
     #player-hud .pl-revive {
       flex: none; font-size: 11px; font-weight: 700; color: #3a2a12;
       padding: 2px 8px; border-radius: 999px;
@@ -3343,6 +3661,172 @@
       width: 17px; height: 17px; object-fit: contain;
       vertical-align: -3px; margin-right: 6px;
       filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.8));
+    }
+
+    /* 全员团队大招 · DNF 觉醒式过场：轻遮罩 + 顶部左刷入金横条 + 标题 + 参与者卡片 */
+    /* 全员协同 · 居中觉醒卡片：无上下黑边，只有背景轻微模糊，卡片直接插在屏幕正中。 */
+    .tu-root {
+      position: fixed; inset: 0; z-index: 60; pointer-events: none; overflow: hidden;
+      background: rgba(4, 8, 16, 0.12);
+      -webkit-backdrop-filter: blur(2.5px); backdrop-filter: blur(2.5px);
+      animation: tuFade 3s ease-out forwards;
+    }
+    @keyframes tuFade {
+      0% { opacity: 0; }
+      6% { opacity: 1; }
+      84% { opacity: 1; }
+      100% { opacity: 0; }
+    }
+    .tu-inner {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; text-align: center;
+    }
+    .tu-kicker {
+      font-size: clamp(10px, 1.1vw, 14px); letter-spacing: 6px; color: #6ff0b8;
+      text-shadow: 0 0 12px rgba(111, 240, 184, 0.6);
+      animation: tuKicker 3s ease-out forwards;
+    }
+    @keyframes tuKicker {
+      0%, 10% { opacity: 0; transform: translateY(-8px); }
+      22% { opacity: 1; transform: translateY(0); }
+      84% { opacity: 1; }
+      100% { opacity: 0; }
+    }
+    .tu-cards {
+      display: flex; flex-direction: column; align-items: center;
+      width: 100%; gap: clamp(6px, 1.2vh, 14px); max-height: 76vh;
+    }
+    .tu-card {
+      --tu-accent: #ffd166;
+      display: flex; align-items: center; gap: 18px;
+      position: relative; width: 100%; height: clamp(72px, 17vh, 150px);
+      padding: 6px 4vw 6px 6px; box-sizing: border-box;
+      background: linear-gradient(90deg, rgba(6, 12, 24, 0.96) 0%, rgba(9, 20, 38, 0.88) 46%, rgba(9, 20, 38, 0.25) 100%);
+      border-top: 2px solid var(--tu-accent); border-bottom: 2px solid var(--tu-accent);
+      box-shadow: 0 0 30px rgba(255, 190, 80, 0.2), inset 0 0 40px rgba(6, 16, 34, 0.45);
+      overflow: hidden;
+      opacity: 0; transform: translateX(-103%);
+      animation: tuCardIn 3s cubic-bezier(0.12, 0.86, 0.24, 1) forwards;
+      animation-delay: calc(0.12s + var(--tu-i) * 0.14s);
+    }
+    .tu-card[data-theme="ice"] { --tu-accent: #8ffff0; }
+    .tu-card[data-theme="heal"] { --tu-accent: #6ff0b8; }
+    .tu-card[data-theme="poison"] { --tu-accent: #c07bff; }
+    .tu-card[data-theme="fire"] { --tu-accent: #ff8a5a; }
+    .tu-card[data-theme="gold"] { --tu-accent: #ffd27a; }
+    .tu-card-plain { --tu-accent: #ffd166; }
+    @keyframes tuCardIn {
+      0%, 8% { opacity: 0; transform: translateX(-103%); }
+      24%, 82% { opacity: 1; transform: translateX(0); }
+      100% { opacity: 0; transform: translateX(5%) translateY(-2%); }
+    }
+    .tu-card-art {
+      position: relative; flex: 0 0 auto; height: 100%; aspect-ratio: 1 / 1;
+      overflow: hidden; background: #0b1526;
+      border-right: 2px solid var(--tu-accent);
+    }
+    .tu-card-art img {
+      display: block; width: 100%; height: 100%; object-fit: cover; object-position: center;
+    }
+    .tu-card-art-plain { background: repeating-linear-gradient(135deg, #101c30, #101c30 8px, #16243c 8px, #16243c 16px); }
+    .tu-card-meta {
+      display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+      min-width: 0; text-align: left; line-height: 1.15;
+    }
+    .tu-card-hero { font-size: clamp(12px, 1.3vw, 16px); letter-spacing: 3px; color: var(--tu-accent); opacity: 0.95; }
+    .tu-card-ult {
+      font-size: clamp(26px, 4.4vw, 58px); font-weight: 900; letter-spacing: 6px;
+      color: #fff2d6; text-shadow: 0 0 20px var(--tu-accent), 0 3px 0 rgba(0, 0, 0, 0.65);
+      white-space: nowrap;
+    }
+    .tu-card-name { font-size: clamp(12px, 1.4vw, 17px); color: #cfe0f5; letter-spacing: 2px; }
+
+    /* 四角色究极大招 · 觉醒横幅插入框（左侧头像来自插画，右侧标题用角色真实大招名）
+       2026-12-08：--hu-banner-dur 只管横幅（约 1.3s 先淡出）；3D 动作和持续特效
+       由 BossMode 的 castAt / duration 时间轴驱动（0.9s 起手，持续到 3.3s），两者互不绑架。 */
+    .hu-root {
+      position: fixed; inset: 0; z-index: 61; pointer-events: none; overflow: hidden;
+      --hu-accent: #ffd166; --hu-accent-soft: rgba(255, 209, 102, .55);
+    }
+    .hu-root[data-theme="ice"] { --hu-accent: #a8e9ff; --hu-accent-soft: rgba(120, 200, 255, .6); }
+    .hu-root[data-theme="fire"] { --hu-accent: #ffb36b; --hu-accent-soft: rgba(255, 138, 61, .6); }
+    .hu-root[data-theme="heal"] { --hu-accent: #a9f5b8; --hu-accent-soft: rgba(126, 232, 150, .55); }
+    .hu-root[data-theme="poison"] { --hu-accent: #d7a8ff; --hu-accent-soft: rgba(180, 120, 255, .6); }
+    /* 磐盾「铁壁擎天」：素材是金甲 + 金色书法，accent 用暖金避免和 fire 的橙红撞色 */
+    .hu-root[data-theme="gold"] { --hu-accent: #ffd27a; --hu-accent-soft: rgba(255, 198, 102, .62); }
+    .hu-dim {
+      position: absolute; inset: 0; background: #02050c; opacity: 0;
+      animation: huDim var(--hu-banner-dur) ease-out forwards;
+    }
+    @keyframes huDim {
+      0% { opacity: 0; } 10% { opacity: .5; } 76% { opacity: .5; } 100% { opacity: 0; }
+    }
+    .hu-flash {
+      position: absolute; inset: 0; z-index: 2; opacity: 0;
+      background: radial-gradient(circle at 50% 44%, var(--hu-accent-soft), transparent 68%);
+      animation: huFlash calc(var(--hu-banner-dur) * .3) ease-out forwards;
+    }
+    @keyframes huFlash { 0% { opacity: 0; } 24% { opacity: .82; } 100% { opacity: 0; } }
+    .hu-lb {
+      position: absolute; left: 0; width: 100%; height: 0; background: #000; z-index: 1;
+      animation: huBar var(--hu-banner-dur) cubic-bezier(.2, .8, .2, 1) forwards;
+    }
+    .hu-lb-top { top: 0; }
+    .hu-lb-bottom { bottom: 0; }
+    @keyframes huBar {
+      0% { height: 0; } 10% { height: 7%; } 80% { height: 7%; } 100% { height: 0; }
+    }
+    .hu-banner {
+      position: absolute; left: 0; top: 31.5%; width: 100%; height: 26.37%;
+      min-height: 92px; z-index: 3; overflow: hidden;
+      transform: translateX(-103%); opacity: 0; will-change: transform, opacity;
+      animation: huPush var(--hu-banner-dur) cubic-bezier(.12, .86, .24, 1) forwards;
+    }
+    @keyframes huPush {
+      0%, 13% { transform: translateX(-103%); opacity: 0; }
+      15% { transform: translateX(-103%); opacity: 1; }
+      32%, 74% { transform: translateX(0); opacity: 1; }
+      88%, 100% { transform: translateX(4%) translateY(-2%); opacity: 0; }
+    }
+    .hu-art { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .hu-cover {
+      position: absolute; right: 0; top: 0; width: 62%; height: 100%;
+      display: flex; align-items: center; justify-content: flex-end;
+      padding-right: 4vw; box-sizing: border-box;
+      background: linear-gradient(90deg, rgba(3, 7, 16, 0) 0%, rgba(3, 7, 16, .78) 34%, rgba(3, 7, 16, .96) 62%, rgba(3, 7, 16, .98) 100%);
+    }
+    .hu-copy { text-align: right; opacity: 0; animation: huCopy var(--hu-banner-dur) ease-out forwards; }
+    @keyframes huCopy {
+      0%, 17% { opacity: 0; transform: translateX(-28px); }
+      30%, 76% { opacity: 1; transform: translateX(0); }
+      88%, 100% { opacity: 0; transform: translateX(18px); }
+    }
+    .hu-kicker {
+      font-size: clamp(10px, 1.1vw, 14px); letter-spacing: 4px; color: var(--hu-accent);
+      text-shadow: 0 0 10px var(--hu-accent-soft);
+    }
+    .hu-title {
+      margin-top: 4px; font-size: clamp(26px, 4.4vw, 64px); font-weight: 900;
+      letter-spacing: .08em; color: #fff9ec; white-space: nowrap;
+      text-shadow: 0 0 18px var(--hu-accent-soft), 0 2px 0 rgba(0, 0, 0, .75);
+    }
+    .hu-edge {
+      position: absolute; right: 0; top: 0; width: 14%; height: 100%; opacity: 0;
+      background: linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.55) 92%, rgba(255,255,255,.9));
+      animation: huEdge var(--hu-banner-dur) linear forwards;
+    }
+    @keyframes huEdge { 0%, 13% { opacity: 0; } 16% { opacity: 1; } 28%, 100% { opacity: 0; } }
+    .hu-sheen {
+      position: absolute; top: -30%; left: 0; width: 24%; height: 160%; opacity: 0;
+      background: linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.5), rgba(255,255,255,0));
+      transform: skewX(-16deg) translateX(-40%); mix-blend-mode: screen;
+      animation: huSheen var(--hu-banner-dur) cubic-bezier(.3, .1, .4, 1) forwards;
+    }
+    @keyframes huSheen {
+      0%, 38% { transform: skewX(-16deg) translateX(-40%); opacity: 0; }
+      42% { opacity: .85; }
+      62% { transform: skewX(-16deg) translateX(520%); opacity: 0; }
+      100% { transform: skewX(-16deg) translateX(520%); opacity: 0; }
     }
 
     #boss-result {
@@ -3858,6 +4342,13 @@
     margin: -7.5px 0 0 -7.5px; border-radius: 50%; background: #FFF6E6;
   }
   #wallet-panel .ws-brand b { display: block; font-size: 22px; font-weight: 900; letter-spacing: 2px; }
+  #wallet-panel .ws-ach-tab {
+    flex: none; height: 40px; padding: 0 16px; border-radius: 20px; cursor: pointer;
+    border: 2px solid #E8B84A; background: #FFD166; color: #6B4B12;
+    font: inherit; font-size: 13px; font-weight: 900; letter-spacing: 1px;
+    box-shadow: 0 3px 0 #E8B84A;
+  }
+  #wallet-panel .ws-ach-tab:hover { background: #FFE08A; }
   #wallet-panel .ws-brand i {
     display: block; margin-top: 2px; max-width: 320px;
     font-style: normal; font-size: 11.5px; letter-spacing: .5px; color: #A28872;
@@ -3906,6 +4397,78 @@
   }
   #wallet-panel .ws-x::after { transform: translate(-50%, -50%) rotate(-45deg); }
   #wallet-panel .ws-x:hover { background: #FFE2C2; color: #8A4C1E; }
+  /* 关闭按钮右边的问号：点开「积分怎么攒」说明 */
+  #wallet-panel .ws-help {
+    position: relative; flex: none; width: 40px; height: 40px; padding: 0; cursor: pointer;
+    font-family: inherit; font-size: 19px; font-weight: 900; line-height: 1;
+    border: 2px solid #F6D3A8; border-radius: 13px; background: #fff;
+    box-shadow: 0 3px 0 #F2DFC6; color: #8A5A1E;
+    transition: background .14s, color .14s;
+  }
+  #wallet-panel .ws-help:hover { background: #FFE2C2; color: #8A4C1E; }
+  #wallet-panel .ws-helpbox {
+    position: absolute; inset: 0; z-index: 40; padding: 28px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(70, 44, 26, .4);
+    -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
+  }
+  #wallet-panel .ws-helpbox[hidden] { display: none; }
+  #wallet-panel .ws-helpcard {
+    width: min(560px, 100%); max-height: 80%; display: flex; flex-direction: column;
+    background: #FFFDF7; border: 3px solid #F6D3A8; border-radius: 20px;
+    box-shadow: 0 16px 42px rgba(70, 44, 26, .36); overflow: hidden;
+  }
+  #wallet-panel .ws-helpcard > header {
+    flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 18px; border-bottom: 2px dashed #F6D3A8;
+  }
+  #wallet-panel .ws-helpcard > header b { font-size: 17px; font-weight: 900; letter-spacing: 1px; }
+  #wallet-panel .ws-helpcard > header button {
+    flex: none; width: 32px; height: 32px; padding: 0; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    border: 2px solid #F6D3A8; border-radius: 10px; background: #fff;
+    color: #A28872; font-family: inherit; font-size: 20px; line-height: 1;
+  }
+  #wallet-panel .ws-helpcard > header button:hover { background: #FFE2C2; color: #8A4C1E; }
+  #wallet-panel .ws-helpbody { padding: 14px 18px 18px; overflow-y: auto; }
+  #wallet-panel .ws-helpbody p {
+    display: flex; flex-direction: column; gap: 3px; margin: 0 0 12px;
+    font-size: 12.5px; line-height: 1.6; color: #6B5040;
+  }
+  #wallet-panel .ws-helpbody p b { font-size: 13px; font-weight: 900; color: #4E3A2B; }
+  #wallet-panel .ws-helpbody p em { font-style: normal; color: #F2675C; font-weight: 800; }
+  #wallet-panel .ws-helpnote {
+    padding: 9px 12px; border-radius: 12px; background: #FFF3E2;
+    border: 2px solid #F6D3A8; color: #8A5A1E !important;
+  }
+  /* 右侧预览：穿搭 / 姿势 双页签 + 3D 姿势舞台 */
+  #wallet-panel .ws-side-tabs { display: flex; gap: 4px; }
+  #wallet-panel .ws-side-tabs button {
+    padding: 4px 9px; border-radius: 9px; cursor: pointer; font-family: inherit;
+    font-size: 11px; border: 2px solid #F6D3A8; background: #FFF6E6; color: #A28872;
+  }
+  #wallet-panel .ws-side-tabs button.on {
+    background: #FFD166; border-color: #E8B84A; color: #6B4B12; font-weight: 700;
+  }
+  #wallet-panel .ws-stage.pose { padding: 10px; }
+  #wallet-panel .ws-stage.pose::before { display: none; }
+  /* 挂件试穿：去掉里面那层小框，让模型直接落在舞台底色上 */
+  #wallet-panel .ws-posebox.orn .ws-posestage { background: none; border: 0; border-radius: 0; }
+  #wallet-panel .ws-posebox {
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    gap: 8px; align-items: stretch; justify-content: center;
+  }
+  #wallet-panel .ws-posestage {
+    width: 100%; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden;
+    background: radial-gradient(circle at 50% 66%, #FFF0DC 0 46%, #FFE1C2 46% 100%);
+    border: 2px solid #F6D3A8;
+  }
+  #wallet-panel .ws-posestage canvas {
+    display: block; width: 100% !important; height: 100% !important;
+  }
+  #wallet-panel .ws-posecap { display: flex; flex-direction: column; gap: 2px; text-align: center; }
+  #wallet-panel .ws-posecap b { font-size: 13px; font-weight: 900; color: #4E3A2B; }
+  #wallet-panel .ws-posecap span { font-size: 11px; color: #A28872; }
 
   /* ---- 左侧分类栏 ---- */
   #wallet-panel .ws-nav {
@@ -4042,6 +4605,28 @@
   #wallet-panel .ws-boatimg, #wallet-panel .ws-badgeimg {
     display: block; width: 100%; height: 100%; object-fit: contain;
   }
+  /* 船头挂件卡面：透明底模型实渲图，按卡面内盒等比缩放 */
+  #wallet-panel .ws-top.t-ornament .ws-art {
+    flex: 1 1 auto; align-self: stretch;
+    min-width: 0; min-height: 0; padding: 8px;
+    max-width: 168px; max-height: 168px; margin: 0 auto;
+  }
+  #wallet-panel .ws-ornimg {
+    display: block; width: 100%; height: 100%; object-fit: contain;
+    filter: drop-shadow(0 6px 8px rgba(107, 80, 64, .22));
+  }
+  #wallet-panel .ws-row .ws-ornimg { width: 54px; height: 54px; }
+  /* 登场姿势卡面：角色模型实渲的透明底静止图，与挂件卡面同一套内盒口径 */
+  #wallet-panel .ws-top.t-pose .ws-art {
+    flex: 1 1 auto; align-self: stretch;
+    min-width: 0; min-height: 0; padding: 6px;
+    max-width: 168px; max-height: 168px; margin: 0 auto;
+  }
+  #wallet-panel .ws-poseimg {
+    display: block; width: 100%; height: 100%; object-fit: contain;
+    filter: drop-shadow(0 5px 7px rgba(107, 80, 64, .2));
+  }
+  #wallet-panel .ws-row .ws-poseimg { width: 54px; height: 54px; }
   #wallet-panel .ws-lineimg {
     width: 16px; height: 16px; object-fit: contain; margin-right: 5px; vertical-align: -3px;
   }
@@ -4168,7 +4753,9 @@
   #wallet-panel .ws-plate {
     display: flex; flex-direction: column; align-items: center; gap: 5px;
     padding: 8px 8px; border-radius: 20px;
-    background: #FFFDF7; border: 2px solid #F6D3A8; box-shadow: 0 4px 0 rgba(107, 80, 64, .12);
+    /* 和 .ws-stage 的奶油底保持一致：之前这里是 #FFFDF7（近纯白），
+       放在奶油展示台上会显得整块发白，和改版前的观感不一致。 */
+    background: #FFE7CD; border: 2px solid #F6D3A8; box-shadow: 0 4px 0 rgba(107, 80, 64, .12);
   }
   /* 同心三层：光效（最外）→ 头像框（中）→ 头像（里）。
      三层的 px 尺寸由 walletPanel#heroSize() 按素材实测镂空比算好，这里只负责同心叠放，
@@ -4490,6 +5077,27 @@
     background: #FFE2C2; border-color: #EFC49B; color: #8A4C1E; font-weight: 800;
   }
   #account-panel .ac-pane { flex: 1; min-width: 0; overflow-y: auto; padding: 22px 34px 18px; }
+  /* 注册页选角：右侧骨骼预览，窄屏自动隐藏，不挤表单 */
+  #account-panel .ac-form { position: relative; }
+  #account-panel .ac-char-preview {
+    position: absolute; right: 0; top: 0; width: 190px;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  #account-panel .ac-char-stage {
+    width: 190px; height: 230px; border-radius: 18px;
+    background: radial-gradient(circle at 50% 35%, #FFF3E1, #FFE0CC);
+    border: 2px solid #F6D3A8; overflow: hidden;
+  }
+  #account-panel .ac-char-stage canvas { display: block; width: 190px; height: 230px; }
+  #account-panel .ac-char-picks { display: flex; gap: 8px; }
+  #account-panel .ac-char-pick {
+    min-width: 66px; height: 32px; padding: 0 10px; cursor: pointer;
+    border-radius: 10px; border: 2px solid #F2D8BD; background: #FFF7EA;
+    color: #8A6C55; font-family: inherit; font-size: 13px;
+  }
+  #account-panel .ac-char-pick.act { border-color: #EFC49B; background: #FFE2C2; color: #8A4C1E; }
+  #account-panel .ac-char-pick:disabled { opacity: .5; cursor: not-allowed; }
+  @media (max-width: 900px) { #account-panel .ac-char-preview { display: none; } }
   #account-panel .ac-lab {
     font-size: 14.5px; color: #5C4433; font-weight: 700;
     margin: 0 0 9px 2px; letter-spacing: 1px;
@@ -4819,6 +5427,79 @@
   #settings-panel .sp-btn.primary:hover { color: #fff; background: #13b2c2; border-color: #13b2c2; }
   #settings-panel .sp-btn.danger { color: #b3261e; border-color: #f0b6b2; }
   #settings-panel .sp-btn.danger:hover { color: #b3261e; background: #fdeaea; border-color: #e79b96; }
+
+  /* 统一设置界面改为漆木、黄铜和暖纸色，避免与大厅主视觉割裂。 */
+  #settings-panel.sp { background: rgba(8, 5, 5, .78); backdrop-filter: blur(8px); }
+  #settings-panel .sp-card {
+    color: #f4e6ca; background: linear-gradient(145deg, #261714 0%, #160d0c 100%);
+    border: 1px solid rgba(205, 157, 72, .5); box-shadow: 0 24px 72px rgba(0,0,0,.72), inset 0 1px rgba(255,232,183,.07);
+  }
+  #settings-panel .sp-topbar { background: linear-gradient(90deg, #805128, #d6a84f 42%, #8e4e2b); }
+  #settings-panel .sp-title, #settings-panel .sp-note b, #settings-panel .sp-credit-head b { color: #fff0d0; }
+  #settings-panel .sp-title::before { background: #d6a84f; box-shadow: 0 0 12px rgba(214,168,79,.38); }
+  #settings-panel .sp-sub, #settings-panel .sp-label i, #settings-panel .sp-note,
+  #settings-panel .sp-credits-lead, #settings-panel .sp-credit-group p,
+  #settings-panel .sp-credit-group li { color: #c6ac8b; }
+  #settings-panel .sp-x { color: #d8b66f; border-color: rgba(216,182,111,.48); background: rgba(255,255,255,.035); }
+  #settings-panel .sp-x:hover { color: #fff1cf; background: rgba(214,168,79,.18); }
+  #settings-panel .sp-tabs { background: rgba(5,3,3,.32); border-right-color: rgba(214,168,79,.18); }
+  #settings-panel .sp-tab { color: #b9a48b; }
+  #settings-panel .sp-tab:hover { color: #f0d59b; background: rgba(214,168,79,.09); }
+  #settings-panel .sp-tab.on { color: #21140b; background: linear-gradient(100deg,#d0a04a,#efd18b); box-shadow: 0 3px 12px rgba(0,0,0,.25); }
+  #settings-panel .sp-pane { scrollbar-color: #84653c transparent; }
+  #settings-panel .sp-pane::-webkit-scrollbar-thumb { background: #84653c; }
+  #settings-panel .sp-row { border-bottom-color: rgba(214,168,79,.13); }
+  #settings-panel .sp-label b { color: #f5e8ce; }
+  #settings-panel .sp-val { color: #e3bd70; }
+  #settings-panel .sp-range { accent-color: #d7aa55; }
+  #settings-panel .sp-range::-webkit-slider-runnable-track { background: linear-gradient(90deg,#a87337,#e4c578); }
+  #settings-panel .sp-range::-webkit-slider-thumb { background: #f1d28c; border-color: #75481f; }
+  #settings-panel .sp-range::-moz-range-thumb { background: #f1d28c; border-color: #75481f; }
+  #settings-panel .sp-sw { background: #493a30; border-color: #70563a; }
+  #settings-panel .sp-sw.on { background: #81936a; }
+  #settings-panel .sp-seg { background: #170f0d; border: 1px solid rgba(214,168,79,.2); }
+  #settings-panel .sp-seg button { color: #c4ae91; }
+  #settings-panel .sp-seg button:hover, #settings-panel .sp-key:hover { color: #f0d18c; }
+  #settings-panel .sp-seg button.on { color: #21140b; background: #d6aa58; }
+  #settings-panel .sp-key { color: #ebd9b8; background: #1b1210; border-color: #634b33; }
+  #settings-panel .sp-key.capture { color: #fff0cf; border-color: #d6aa58; }
+  #settings-panel .sp-key.capture { box-shadow: 0 0 0 3px rgba(214,168,79,.18); }
+  #settings-panel .sp-note { background: #302017; border-left-color: #c79a4b; }
+  #settings-panel .sp-tabs { overflow-y: auto; }
+  #settings-panel button:focus-visible { outline: 2px solid #edcc86; outline-offset: 1px; }
+  #settings-panel .sp-test { color: #edd9b4; background: #38251a; border-color: #715134; }
+  #settings-panel .sp-test:hover { background: #4a3020; }
+  #settings-panel .sp-credit-group { border-bottom-color: rgba(214,168,79,.15); }
+  #settings-panel .sp-credit-group.ok .sp-credit-head i { color:#b5ca91;background:#283221;border-color:#4d6540; }
+  #settings-panel .sp-credit-group.ai .sp-credit-head i { color:#e1c275;background:#3c2c18;border-color:#74582c; }
+  #settings-panel .sp-credit-group.warn .sp-credit-head i { color:#f0bd65;background:#3d2915;border-color:#79502b; }
+  #settings-panel .sp-credit-group.risk .sp-credit-head i { color:#e39378;background:#3a1b17;border-color:#753b30; }
+  #settings-panel .sp-foot { border-top-color: rgba(214,168,79,.18); }
+  #settings-panel .sp-btn { color: #e4d1b1; background: #211613; border-color: #654c35; }
+  #settings-panel .sp-btn:hover { color: #ffe6a6; border-color: #bd9150; background: #302018; }
+  #settings-panel .sp-btn.primary { color: #21140b; background: linear-gradient(100deg,#c38c3e,#ebc875); border-color: #a97731; }
+  #settings-panel .sp-btn.primary:hover { color: #21140b; background: #f0d38d; border-color: #d5aa60; }
+  #settings-panel .sp-btn.danger { color: #e7a08a; border-color: #784238; }
+  #settings-panel .sp-btn.danger:hover { color: #ffd9c7; background: #46231c; border-color: #a05b49; }
+
+  /* 大厅抽屉保持原有宽度，固定标题与脚注，让内容在中段滚动。 */
+  .lobby-settings-drawer { display:flex; flex-direction:column; overflow:hidden; padding:18px 20px; background:linear-gradient(155deg,#281714,#130b0a 72%); border-left:3px solid #c79a4b; }
+  .lobby-settings-drawer.open { overflow:auto; overscroll-behavior:contain; scrollbar-color:#80603a transparent; }
+  .lobby-settings-drawer > :not(.lsd-head) { flex:0 0 auto; }
+  .lobby-settings-drawer .lsd-head { flex:0 0 auto; padding-bottom:11px; margin-bottom:12px; border-bottom:1px solid rgba(205,157,72,.23); color:#e0bd72; }
+  #lobby-pick-drawer > #lobby-pick-body { flex:1 1 auto; min-height:0; overflow:auto; scrollbar-color:#80603a transparent; }
+  #lobby-pick-drawer .lp-preview-stage, #lobby-pick-drawer .lp-char-stage { flex:0 0 auto; }
+  #lobby-pick-drawer .lp-grid, #lobby-pick-drawer .lp-pills { padding:2px 3px 5px 0; }
+  #settings-panel .sp-range { background:linear-gradient(90deg,#d6aa58 0 calc(var(--p,0) * 1%),#523c2d calc(var(--p,0) * 1%) 100%); }
+  .lp-preview-stage, .lp-char-stage { border-color:rgba(205,157,72,.34); background:radial-gradient(ellipse at 50% 80%,rgba(169,112,48,.25),#1b1110 68%,#100b0a); }
+  .lp-card { border-color:rgba(205,157,72,.2); background:rgba(255,236,198,.035); }
+  .lp-card.selected { background:linear-gradient(110deg,#d2a24e,#efcf83); border-color:#f0d38d; box-shadow:0 4px 14px rgba(0,0,0,.3); }
+  .lp-card.selected b { color:#24160c; }
+  .lp-pill.selected { background:#d2a24e; color:#21140b; border-color:#efcf83; }
+  .ui-high-contrast #hud { filter:contrast(1.12); }
+  .ui-high-contrast #hud :is(.item-slot,.rank-row,#item-slots), .ui-high-contrast #boat-text .bt-item { text-shadow:0 1px 3px #000,0 0 7px #000; }
+  .ui-high-contrast #hud .item-slot .item-name, .ui-high-contrast #hud .rank-name, .ui-high-contrast #boat-text .bt-sub { color:#fff0cb; }
+  .ui-high-contrast #settings-panel .sp-label i, .ui-high-contrast #settings-panel .sp-sub { color:#ead7b7; }
 
   /* ==================== 联机排行榜（赛博金框） ====================
      结构：.lb-card 金色金属外框（clip-path 斜切）→ .lb-inner 深蓝黑内胆。
@@ -5862,6 +6543,14 @@
   }
 
   /* ---------- B4. 竞技场两颗技能键 ---------- */
+  /* 终极竞技场步战：角色 PK 不用仪表盘/氮气；小地图保留（大乱斗单路俯视图） */
+  #hud.arena-mode.hero-on-foot .speedo,
+  #hud.arena-mode.hero-on-foot #nitro-hint,
+  #hud.arena-mode.hero-on-foot #nitro-wrap,
+  #hud.arena-mode.hero-on-foot #nitro-stock {
+    display: none !important;
+  }
+
   #hud.arena-mode #arena-skills { bottom: 132px; }
   #hud.arena-mode .as-skill { width: 92px; padding: 23px 6px 6px; }
   #hud.arena-mode .as-skill .as-name { color: #ffffff; font-weight: 600; }
@@ -6187,6 +6876,271 @@
   #ui-root .wood-btn.ms-btn { height: 54px; }
 }
 </style>
+<style>
+  /* ================= 成就殿堂（2026-12-09） =================
+     奶油暖色沿用激流小店色板；成就层独立盖在小店上方。 */
+  #achievement-panel {
+    position: fixed; inset: 0; z-index: 90;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(ellipse at 50% 38%, rgba(96, 66, 42, .30), rgba(58, 38, 24, .58));
+    -webkit-backdrop-filter: blur(5px) saturate(1.05);
+    backdrop-filter: blur(5px) saturate(1.05);
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }
+  #achievement-panel.hidden { display: none; }
+  #achievement-panel .ach-shell {
+    position: relative; width: min(1180px, 94vw); height: min(780px, 92vh);
+    display: grid; grid-template-rows: 82px 86px minmax(0, 1fr);
+    color: #4E3A2B; border-radius: 22px; overflow: hidden;
+    background: linear-gradient(170deg, #FFFBF2 0%, #FFF3E1 55%, #FFEEDB 100%);
+    box-shadow: 0 24px 64px rgba(70, 44, 26, .45), 0 0 0 3px #FFE0BE, 0 0 0 6px rgba(255, 224, 190, .35);
+    animation: wsIn .26s cubic-bezier(.2, .9, .3, 1) both;
+  }
+  #achievement-panel .ach-shell::before {
+    content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+    background-image: radial-gradient(rgba(255, 150, 110, .13) 2px, transparent 2px);
+    background-size: 16px 16px;
+  }
+  #achievement-panel .ach-shell > * { position: relative; z-index: 1; }
+  #achievement-panel .ach-head {
+    display: flex; align-items: center; gap: 18px; padding: 0 22px;
+    border-bottom: 1px dashed #F0D2B2;
+  }
+  #achievement-panel .ach-brand { display: flex; align-items: center; gap: 12px; flex: none; }
+  #achievement-panel .ach-logo {
+    width: 46px; height: 46px; display: flex; align-items: center; justify-content: center;
+    font-size: 24px; border-radius: 15px; background: #FFD166; border: 2px solid #E8B84A;
+    box-shadow: 0 3px 0 #E8B84A;
+  }
+  #achievement-panel .ach-brand b { display: block; font-size: 22px; font-weight: 900; letter-spacing: 2px; }
+  #achievement-panel .ach-brand i {
+    display: block; margin-top: 2px; font-style: normal; font-size: 11.5px;
+    letter-spacing: .5px; color: #A28872;
+  }
+  #achievement-panel .ach-overview { display: flex; gap: 10px; margin-left: auto; }
+  #achievement-panel .ach-overview > span {
+    min-width: 118px; padding: 8px 12px; border-radius: 14px;
+    background: #FFFDF7; border: 2px solid #F6D3A8; box-shadow: 0 3px 0 #F2D8BD;
+  }
+  #achievement-panel .ach-overview i { display: block; font-style: normal; font-size: 10.5px; color: #A28872; letter-spacing: 1px; }
+  #achievement-panel .ach-overview b { display: block; margin-top: 1px; font-size: 18px; font-weight: 900; color: #E0704A; }
+  #achievement-panel .ach-overview em { display: block; font-style: normal; font-size: 10.5px; color: #9A7E68; }
+  #achievement-panel .ach-rank-card { cursor: pointer; transition: transform .14s ease, box-shadow .14s ease; }
+  #achievement-panel .ach-rank-card:hover { transform: translateY(-2px); box-shadow: 0 5px 0 #EFC49B; }
+  #achievement-panel .ach-board-card { width: min(600px, 92vw); flex-direction: column; }
+  #achievement-panel .ach-board-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+  #achievement-panel .ach-board-head h3 { margin: 0; font-size: 21px; letter-spacing: 2px; }
+  #achievement-panel .ach-board-head span { font-size: 11px; color: #A28872; }
+  #achievement-panel .ach-board-list { max-height: 46vh; overflow-y: auto; border-radius: 12px; border: 1px solid #F0D2B2; background: #FFF9EE; }
+  #achievement-panel .ach-board-row {
+    display: grid; grid-template-columns: 48px minmax(0, 1fr) 58px 70px 48px; align-items: center;
+    gap: 6px; padding: 8px 10px; border-bottom: 1px dashed #F2DFC8; font-size: 12px;
+  }
+  #achievement-panel .ach-board-row:last-child { border-bottom: 0; }
+  #achievement-panel .ach-board-row.me { background: #FFF0D6; }
+  #achievement-panel .ach-board-row .rk { color: #C08A52; font-size: 12px; }
+  #achievement-panel .ach-board-row .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
+  #achievement-panel .ach-board-row .nm em {
+    margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-style: normal;
+    font-size: 9.5px; color: #6B4B12; background: #FFD166;
+  }
+  #achievement-panel .ach-board-row .lv { color: #8A4C1E; font-weight: 700; }
+  #achievement-panel .ach-board-row .pt { color: #E0704A; font-weight: 900; }
+  #achievement-panel .ach-board-row .dn { color: #A28872; text-align: right; }
+  #achievement-panel .ach-board-empty { padding: 26px 14px; text-align: center; font-size: 12px; color: #A28872; }
+  #achievement-panel .ach-board-me { margin-top: 10px; font-size: 12px; color: #8A4C1E; font-weight: 700; }
+  #achievement-panel .ach-x {
+    flex: none; width: 38px; height: 38px; border-radius: 50%; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1;
+    border: 2px solid #EFC49B; background: #FFFDF7; color: #A28872;
+    font-size: 22px; box-shadow: 0 3px 0 #F2D8BD;
+  }
+  #achievement-panel .ach-x:hover { background: #FFE2C2; color: #8A4C1E; }
+
+  #achievement-panel .ach-trophy {
+    display: flex; align-items: center; gap: 14px; padding: 0 22px;
+    border-bottom: 1px dashed #F0D2B2; overflow: hidden;
+  }
+  #achievement-panel .ach-trophy-label {
+    flex: none; font-size: 12px; font-weight: 900; letter-spacing: 2px; color: #A28872;
+    writing-mode: vertical-rl; text-orientation: upright;
+  }
+  #achievement-panel .ach-trophy-row {
+    display: flex; gap: 8px; overflow-x: auto; padding: 6px 2px; scrollbar-width: thin;
+  }
+  #achievement-panel .ach-trophy-slot {
+    flex: none; width: 44px; height: 44px; padding: 3px; border-radius: 12px; cursor: pointer;
+    background: #F4E6D4; border: 2px solid #E7D2B8; opacity: .55;
+  }
+  #achievement-panel .ach-trophy-slot img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 8px; }
+  #achievement-panel .ach-trophy-slot.on {
+    opacity: 1; background: #FFF7E2; border-color: #E8B84A; box-shadow: 0 0 0 2px #FFE3A6;
+  }
+  #achievement-panel .ach-trophy-slot span { display: block; font-weight: 900; color: #B9A38D; line-height: 34px; text-align: center; }
+
+  #achievement-panel .ach-body { display: grid; grid-template-columns: 156px minmax(0, 1fr); min-height: 0; }
+  #achievement-panel .ach-cats {
+    padding: 16px 12px; border-right: 1px dashed #F0D2B2; overflow-y: auto;
+  }
+  #achievement-panel .ach-cat-h { padding: 0 8px 10px; font-size: 10.5px; letter-spacing: 2px; color: #B29A84; }
+  #achievement-panel .ach-cat {
+    width: 100%; display: flex; align-items: center; gap: 8px; margin-bottom: 6px; padding: 10px 10px;
+    border-radius: 12px; border: 2px solid transparent; background: transparent; cursor: pointer;
+    color: #6D5443; font: inherit; font-size: 13px; text-align: left;
+  }
+  #achievement-panel .ach-cat .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  #achievement-panel .ach-cat em { margin-left: auto; font-style: normal; font-size: 10.5px; color: #A28872; }
+  #achievement-panel .ach-cat:hover { background: #FFF4E2; }
+  #achievement-panel .ach-cat.act { background: #FFE9CF; border-color: #F3C48F; color: #8A4C1E; font-weight: 900; }
+
+  #achievement-panel .ach-main { padding: 14px 18px 18px; overflow-y: auto; min-width: 0; }
+  #achievement-panel .ach-main-head {
+    display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px;
+  }
+  #achievement-panel .ach-main-head b { font-size: 18px; letter-spacing: 2px; }
+  #achievement-panel .ach-main-head span { font-size: 11px; color: #A28872; }
+  #achievement-panel .ach-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  #achievement-panel .ach-card {
+    display: flex; gap: 12px; padding: 12px; cursor: pointer; border-radius: 16px;
+    background: #FFFDF7; border: 2px solid #F6D3A8; box-shadow: 0 4px 0 #F2D8BD;
+    transition: transform .14s ease, box-shadow .14s ease;
+  }
+  #achievement-panel .ach-card:hover { transform: translateY(-2px); box-shadow: 0 6px 0 #EFC49B; }
+  #achievement-panel .ach-card.done { background: linear-gradient(160deg, #FFF9E8, #FFF3D6); border-color: #E8B84A; }
+  #achievement-panel .ach-card.secret { opacity: .78; }
+  #achievement-panel .ach-card-ico {
+    flex: none; width: 62px; height: 62px; padding: 5px; border-radius: 14px;
+    background: #FFF3E1; border: 2px solid #EFD3B5;
+  }
+  #achievement-panel .ach-card-ico img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 10px; }
+  #achievement-panel .ach-card-ico span { display: block; text-align: center; line-height: 48px; font-size: 24px; font-weight: 900; color: #C3AB95; }
+  #achievement-panel .ach-card-copy { min-width: 0; flex: 1; }
+  #achievement-panel .ach-card-top { display: flex; align-items: center; gap: 8px; }
+  #achievement-panel .ach-card-top b { font-size: 15px; font-weight: 900; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #achievement-panel .ach-card-top em {
+    margin-left: auto; flex: none; font-style: normal; font-size: 10px; padding: 2px 7px;
+    border-radius: 999px; color: #8A4C1E; background: #FFE4C4;
+  }
+  #achievement-panel .ach-card.done .ach-card-top em { color: #7A5A0A; background: #FFE3A6; }
+  #achievement-panel .ach-card p {
+    margin: 4px 0 8px; font-size: 11.5px; line-height: 1.45; color: #8B725F;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #achievement-panel .ach-bar {
+    height: 8px; border-radius: 999px; background: #F1E0CC; overflow: hidden;
+    border: 1px solid #E9D3B9;
+  }
+  #achievement-panel .ach-bar.big { height: 11px; margin: 4px 0 10px; }
+  #achievement-panel .ach-bar i {
+    display: block; height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #FFB36B, #FF8C61);
+  }
+  #achievement-panel .ach-card.done .ach-bar i { background: linear-gradient(90deg, #FFD166, #E8B84A); }
+  #achievement-panel .ach-card-meta {
+    display: flex; justify-content: space-between; gap: 8px; margin-top: 6px;
+    font-size: 10.5px; color: #A28872;
+  }
+  #achievement-panel .ach-card-meta span:first-child { color: #E0704A; font-weight: 700; }
+
+  #achievement-panel .ach-detail {
+    position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center;
+    background: rgba(58, 38, 24, .38); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
+  }
+  #achievement-panel .ach-detail.hidden { display: none; }
+  #achievement-panel .ach-detail-card {
+    position: relative; width: min(540px, 90vw); padding: 26px; border-radius: 20px;
+    display: flex; gap: 20px; background: linear-gradient(165deg, #FFFDF7, #FFF0D8);
+    border: 3px solid #F3C48F; box-shadow: 0 20px 50px rgba(70, 44, 26, .38);
+  }
+  #achievement-panel .ach-detail-x {
+    position: absolute; right: 12px; top: 10px; width: 30px; height: 30px; border: 0; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1;
+    background: #FFE9CF; color: #8A4C1E; font-size: 18px; cursor: pointer;
+  }
+  #achievement-panel .ach-detail-ico {
+    flex: none; width: 110px; height: 110px; padding: 8px; border-radius: 18px;
+    background: #FFF7E2; border: 3px solid #E8B84A; box-shadow: 0 0 0 4px #FFE3A6;
+  }
+  #achievement-panel .ach-detail-ico img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 12px; }
+  #achievement-panel .ach-detail-ico span { display: block; text-align: center; line-height: 88px; font-size: 44px; font-weight: 900; color: #C3AB95; }
+  #achievement-panel .ach-detail-copy { min-width: 0; flex: 1; }
+  #achievement-panel .ach-detail-copy h3 { margin: 0; font-size: 22px; letter-spacing: 1px; }
+  #achievement-panel .ach-detail-copy p { margin: 6px 0 12px; font-size: 12.5px; line-height: 1.55; color: #8B725F; }
+  #achievement-panel .ach-detail-row { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; margin-top: 6px; }
+  #achievement-panel .ach-detail-row span { color: #A28872; }
+  #achievement-panel .ach-detail-row b { color: #6D5443; }
+  #achievement-panel .ach-detail-actions { display: flex; gap: 10px; margin-top: 16px; }
+  #achievement-panel .ach-share, #achievement-panel .ach-detail-close {
+    flex: 1; height: 38px; border-radius: 12px; cursor: pointer; font: inherit; font-size: 13px; font-weight: 900;
+  }
+  #achievement-panel .ach-share { border: 2px solid #E8B84A; background: #FFD166; color: #6B4B12; box-shadow: 0 3px 0 #E8B84A; }
+  #achievement-panel .ach-share:disabled { opacity: .45; cursor: default; }
+  #achievement-panel .ach-detail-close { border: 2px solid #EFC49B; background: #FFFDF7; color: #8A6A52; }
+
+  /* 局内解锁：右上角奖杯横幅，避开正前方赛道 */
+  #ach-toast-layer {
+    position: fixed; right: 20px; top: 92px; z-index: 96;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none;
+  }
+  .ach-toast {
+    display: flex; align-items: center; gap: 10px; width: min(300px, calc(100vw - 36px));
+    padding: 9px 12px; border-radius: 14px; color: #FFF7E2;
+    background: linear-gradient(155deg, rgba(92, 56, 28, .96), rgba(54, 34, 20, .96));
+    border: 2px solid #E8B84A; box-shadow: 0 10px 26px rgba(0, 0, 0, .34), 0 0 0 3px rgba(255, 209, 102, .18);
+    animation: achToastIn .26s cubic-bezier(.2, .9, .3, 1) both;
+  }
+  .ach-toast.out { opacity: 0; transform: translateX(14px); transition: .28s ease; }
+  .ach-toast-ico {
+    width: 40px; height: 40px; flex: none; padding: 3px; border-radius: 11px;
+    background: #FFF3D6; border: 2px solid #FFD166;
+  }
+  .ach-toast-ico img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 7px; }
+  .ach-toast-copy { min-width: 0; }
+  .ach-toast-copy b {
+    display: block; font-size: 14.5px; letter-spacing: .5px; line-height: 1.25;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ach-toast-copy span { display: block; margin-top: 2px; font-size: 10.5px; color: #FFD166; }
+  @keyframes achToastIn { from { opacity: 0; transform: translateX(24px) scale(.97); } to { opacity: 1; transform: none; } }
+
+  /* 结算页成就汇总 */
+  .ach-summary {
+    margin: 10px 0 4px; padding: 10px 12px; border-radius: 14px;
+    background: rgba(255, 246, 230, .10); border: 1px solid rgba(255, 209, 102, .45);
+  }
+  .ach-summary.hidden { display: none; }
+  .ach-sum-title { font-size: 12px; font-weight: 900; letter-spacing: 1px; color: #FFD166; margin-bottom: 7px; }
+  .ach-sum-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ach-sum-item {
+    display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 4px; border-radius: 10px;
+    background: rgba(255, 255, 255, .10); border: 1px solid rgba(255, 224, 190, .28);
+    font-size: 11.5px; color: #FFF3DC;
+  }
+  .ach-sum-item img { width: 22px; height: 22px; object-fit: contain; border-radius: 6px; }
+  .ach-sum-item b { color: #FFD166; }
+
+  @media (max-width: 760px) {
+    #achievement-panel .ach-shell { height: 94vh; grid-template-rows: auto auto minmax(0, 1fr); }
+    #achievement-panel .ach-head { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+    #achievement-panel .ach-overview { order: 3; width: 100%; margin-left: 0; gap: 6px; }
+    #achievement-panel .ach-overview > span { flex: 1; min-width: 0; padding: 6px 8px; }
+    #achievement-panel .ach-overview b { font-size: 15px; }
+    #achievement-panel .ach-trophy { padding: 0 12px; }
+    #achievement-panel .ach-body { grid-template-columns: 106px minmax(0, 1fr); }
+    #achievement-panel .ach-cats { padding: 10px 6px; }
+    #achievement-panel .ach-cat { padding: 8px 6px; font-size: 12px; }
+    #achievement-panel .ach-grid { grid-template-columns: 1fr; }
+    #achievement-panel .ach-main { padding: 10px; }
+    #achievement-panel .ach-detail-card { flex-direction: column; gap: 12px; padding: 20px 16px; }
+    #achievement-panel .ach-detail-ico { width: 84px; height: 84px; }
+    #achievement-panel .ach-detail-ico span { line-height: 64px; font-size: 34px; }
+    #ach-toast-layer { right: 10px; top: 84px; }
+    .ach-toast { width: min(260px, calc(100vw - 20px)); padding: 8px 10px; }
+    .ach-toast-ico { width: 34px; height: 34px; }
+    .ach-toast-copy b { font-size: 13px; }
+  }
+  </style>
+  <link rel="stylesheet" href="/src/ui/regatta.css">
 </head>
 <body>
   <div id="app">
@@ -6197,13 +7151,14 @@
     <div id="ui-root">
       <!-- 主菜单：木牌菜单（仿"海岛村庄"那张参考图），背景是赛艇插画 -->
       <div id="menu-main" class="panel menu-bg-panel">
-        <!-- 落日冲浪背景（2026-11-23）：裁自无字原图，标题与按钮用真 DOM 叠加 -->
-        <img class="ms-bg" src="/ui/menu-sunset.webp" alt="" aria-hidden="true">
+        <!-- 盛夏海湾：海岛与赛艇插画合成，标题与按钮用真 DOM 叠加 -->
+        <img class="ms-bg" src="/ui/menu-bay-4k.webp" alt="" aria-hidden="true">
+        <video class="ms-bg" id="menu-film" muted loop playsinline preload="none" aria-hidden="true"></video>
         <div class="ms-veil"></div>
         <div id="menu-lan-view" class="mm-inner hidden">
           <div class="mm-brand">
-            <h1><img class="ms-logo" src="/ui/menu-logo.png" alt="激流勇进" draggable="false"></h1>
-            <div class="mm-sub">3D 赛艇竞速 · 局域网 / 在线联机</div>
+            <h1><img class="ms-logo" src="/ui/menu-logo.png?v=3" alt="狂澜竞渡" draggable="false"></h1>
+            <div class="mm-sub">LOCAL NETWORK</div>
           </div>
 
           <div class="mm-stack">
@@ -6225,30 +7180,30 @@
       <div id="menu-entry">
         <div class="mm-inner">
           <div class="mm-brand">
-            <h1><img class="ms-logo" src="/ui/menu-logo.png" alt="激流勇进" draggable="false"></h1>
-            <div class="mm-sub">选择游玩方式</div>
+            <h1><img class="ms-logo" src="/ui/menu-logo.png?v=3" alt="狂澜竞渡" draggable="false"></h1>
+            <div class="mm-sub">RAPIDS RACE</div>
           </div>
 
           <div class="entry-item">
+            <button id="btn-entry-solo" class="wood-btn ms-btn" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 15v6"/><path d="m9.4 9.9-6-2.3"/><path d="m14.6 9.9 6-2.3"/></svg>
+              <span>练习模式<small>SOLO RUN</small></span>
+            </button>
+            <div class="entry-note">不连服务器 · 和现在一样直接开赛</div>
+          </div>
+          <div class="entry-item">
             <button id="btn-entry-lan" class="wood-btn ms-btn" type="button">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 17.5 3 6V3h3l11.5 11.5"/><path d="m13 19 6-6"/><path d="m16 16 4 4"/><path d="m19 21 2-2"/></svg>
-              <span>局域网对战</span>
+              <span>局域网对战<small>LOCAL RACE</small></span>
             </button>
             <div class="entry-note">同一 WiFi · 进入创建 / 加入房间</div>
           </div>
           <div class="entry-item">
             <button id="btn-entry-online" class="wood-btn ms-btn" type="button">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18"/><path d="M12 3a15 15 0 0 0 0 18"/></svg>
-              <span>联机对战</span>
+              <span>联机对战</span><small class="online-sub">ONLINE RACE</small>
             </button>
             <div class="entry-note">线上网址 · 直接进入网络大厅</div>
-          </div>
-          <div class="entry-item">
-            <button id="btn-entry-solo" class="wood-btn ms-btn" type="button">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 15v6"/><path d="m9.4 9.9-6-2.3"/><path d="m14.6 9.9 6-2.3"/></svg>
-              <span>练习模式</span>
-            </button>
-            <div class="entry-note">不连服务器 · 和现在一样直接开赛</div>
           </div>
         </div>
       </div>
@@ -6262,8 +7217,10 @@
         <span class="mp-edit">面板</span>
       </button>
 
-        <button id="btn-help" class="mm-help" type="button" title="操作说明">?</button>
-        <div class="mm-foot">局域网 / 在线对战 · 单人无需联机</div>
+        <div class="race-tools">
+          <button id="btn-help" type="button"><b>?</b>操作说明</button>
+          <button id="menu-settings" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7h5m5 0h8M3 17h10m5 0h3"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>设置</button>
+        </div>
       </div>
 
       <!-- 三个木框弹窗：改名 / 加入比赛 / 操作说明 -->
@@ -6444,7 +7401,7 @@
           </button>
           <div class="lobby-ticker-window">
             <div class="lobby-ticker">
-              <span>🏁 激流勇进 · 龙宫赛季</span>
+              <span>🏁 狂澜竞渡 · 龙宫赛季</span>
               <span>⚡ 大浪警告：航速越高，腾空越远</span>
               <span>🌊 浪尖翻白时注意横向涌流</span>
               <span>🏆 冠军将获得「东海龙皇」涂装</span>
@@ -6456,10 +7413,13 @@
         <div class="lobby-hero">
           <div class="lobby-left">
             <div class="lobby-brand">
-              <span class="lobby-brand-kicker">RAPID RUSH</span>
-              <h1>激流勇进</h1>
+              <span class="lobby-brand-kicker">RAPIDS RACE</span>
+              <h1>狂澜竞渡</h1>
               <p>3D 赛艇竞速 · 龙宫赛季</p>
             </div>
+            <button type="button" id="dock-pilot" title="点击与驾驶员互动">
+              <span id="dock-model"></span><b id="dock-name"></b><span id="dock-line" role="status"></span>
+            </button>
             <div class="lobby-stage" id="lobby-stage">
               <span class="lobby-stage-ring" aria-hidden="true"></span>
               <span class="lobby-stage-label">YOUR BOAT</span>
@@ -6476,7 +7436,7 @@
           <nav class="lobby-right">
             <button id="btn-start-race" class="lobby-btn lobby-btn-primary hidden" type="button">开始比赛<small>START</small></button>
             <div class="lobby-pick-grid">
-              <button id="btn-lobby-boat" class="lobby-btn pick" type="button">选择赛艇<small>BOAT</small></button>
+              <button id="btn-lobby-boat" class="lobby-btn pick" type="button">赛艇/角色<small>BOAT/HERO</small></button>
               <button id="btn-lobby-map" class="lobby-btn pick" type="button">选择地图<small>TRACK</small></button>
               <button id="btn-lobby-weather" class="lobby-btn pick" type="button">天气<small>WEATHER</small></button>
               <button id="btn-lobby-mode" class="lobby-btn pick" type="button">模式<small>MODE</small></button>
@@ -6499,6 +7459,10 @@
         <aside class="lobby-settings-drawer" id="lobby-pick-drawer">
           <div class="lsd-head">
             <span id="lobby-pick-title">选择赛艇</span>
+            <div id="lobby-pick-tabs" class="lp-tabs hidden">
+              <button type="button" data-pick-tab="boat" class="act">赛艇</button>
+              <button type="button" data-pick-tab="char">角色</button>
+            </div>
             <button id="btn-lobby-pick-close" type="button" aria-label="关闭">×</button>
           </div>
           <!-- 涂装预览：固定节点，不随 lsd 内容重绘，3D canvas 才能一直活着。
@@ -6508,6 +7472,14 @@
             <div class="lp-preview-bar">
               <span class="lp-preview-name">涂装 <b id="lobby-paint-name">原色</b></span>
               <div class="lp-colors" id="lobby-paint-colors"></div>
+            </div>
+          </div>
+          <div id="lobby-char-preview" class="hidden">
+            <div class="lp-char-stage" id="lobby-char-stage"></div>
+            <div class="lp-char-info">
+              <b id="lobby-char-name">樱桃</b>
+              <p id="lobby-char-desc">粉发双马尾 · 糖果奇幻风</p>
+              <small>循环展示的是选中时的庆祝动作</small>
             </div>
           </div>
           <div id="lobby-pick-body" class="lobby-pick-body"></div>
@@ -6527,12 +7499,24 @@
             <div id="lobby-stage-grid" class="lsp-grid"></div>
             <p class="lsp-note">选的是「这局从第几关开打」，不是解锁进度</p>
           </div>
+          <!-- 天梯起始层：只在「单人练习 + 云端天梯」下出现，方便直达第 8/9 层测试 -->
+          <div id="lobby-tower-pick" class="hidden">
+            <div class="lsp-label">天梯起始层</div>
+            <div id="lobby-tower-grid" class="lsp-grid"></div>
+            <p class="lsp-note">选的是「这局从第几层开打」，联机/排位仍从第 1 层开始</p>
+          </div>
           <p class="lsd-note">比赛参数由房主修改，其他玩家只读。</p>
         </aside>
       </div>
 
       <!-- HUD -->
+      <div id="grid-intro" hidden><small></small><strong></strong><span></span></div>
       <div id="hud" class="hidden">
+        <!-- 屏幕外 BOSS 起手预警：边缘箭头 + 距离（屏幕内攻击不显示） -->
+        <div id="boss-warn" class="hidden" aria-hidden="true">
+          <span class="bw-arrow">➤</span>
+          <span class="bw-dist"></span>
+        </div>
         <div id="boss-hud" class="hidden">
           <!-- 重型铭牌单行：[盾形徽章] 名字 | 超长分段血槽 | 阶段铜牌
                （原先是「名字行 + 血条行」两行，按锻铁参考图合成一块横向铭牌） -->
@@ -6672,7 +7656,7 @@
             <div class="th-steps" id="th-steps"></div>
             <div class="th-hr"></div>
             <div class="th-row">
-              <span class="th-kl">SCORE <b>·</b> 累计分</span>
+              <span class="th-kl">SCORE <b>·</b> 已结算积分</span>
               <span class="th-v" id="th-score">0</span>
             </div>
             <div class="th-row">
@@ -6704,6 +7688,7 @@
             <span class="th-tick-ic"></span>
             <span class="th-tick-tx" id="th-phase-txt">准备开始 · 升降通道即将开启</span>
           </div>
+          <div class="th-stage-note" id="th-stage-note" hidden></div>
           <!-- 右上：自己一条 →（组队时）队伍对抗 → 多人榜单 -->
           <div class="th-right">
             <div class="th-prow">
@@ -6791,25 +7776,21 @@
           <div class="caption" id="hud-progress-text">赛道进度 0%</div>
         </div>
         <div id="wrong-way" class="hidden"><span id="wrong-way-ico">⚠</span> 逆行</div>
-        <!-- 竞速 / 道具统一提示条：撞墙归因、完美起步、飞越断层、每圈评价全在这里出。
-             位置 = 屏幕水平正中、距顶 25vh（对应参考图里标红的空白区）。
-             data-tone 决定左边条与发光色：red 撞 / green 好 / blue 特技 / gold 纪录 / purple 受击。
-             opacity 由 ui.js 按 hud.notice.ttl 每帧算，重播同一句不会被动画吞掉。 -->
         <div id="hud-assist">
-          <div id="assist-chip" data-tone="purple">
-            <!-- 面板三层由外到内：亮线 / 线芯 / 底板，全部挂在外层 .ac-glow 上，
-                 外层只负责 filter 光晕（不裁切），否则斜边的光会被 clip-path 切没 -->
-            <span class="ac-glow" aria-hidden="true">
-              <i class="ac-rim"></i>
-              <i class="ac-core"></i>
-              <i class="ac-plate"></i>
-            </span>
-            <i class="ac-bar"></i>
-            <span class="ac-wrap">
-              <span class="ac-fat" id="ac-fat" aria-hidden="true"></span>
-              <span class="ac-main" id="ac-main"></span>
-            </span>
-            <span class="ac-swrap"><span class="ac-sub" id="ac-sub"></span></span>
+          <div id="assist-chip" class="race-callout" data-tone="purple">
+            <span id="ac-main" class="race-callout-title"></span>
+            <span id="ac-sub" class="race-callout-detail"></span>
+          </div>
+        </div>
+        <div id="voyage-status" hidden>
+          <div class="vs-panel">
+            <span id="vs-event"></span>
+            <span id="vs-sector"></span>
+            <span id="vs-alert"></span>
+            <span id="vs-action"></span>
+            <span id="vs-controls"></span>
+            <span id="vs-condition"></span>
+            <span id="vs-gems" aria-label="晶石进度"></span>
           </div>
         </div>
         <!-- 挑战模式影子：与「你自己最快一圈」的时间差（落后红 / 领先金） -->
@@ -6847,6 +7828,17 @@
           <div class="fp-hint" id="fp-hint">颁奖台即将开始…</div>
         </div>
 
+        <!-- 未完赛过场：4.5 秒乏力动画提示，已完赛玩家不会看到 -->
+        <div id="dnf-cutscene" aria-live="polite">
+          <div class="dnf-card">
+            <div class="dnf-head"><span class="dnf-tag">DNF</span><span class="dnf-title">时间到 · 未完成</span></div>
+            <div class="dnf-name" id="dnf-name">玩家</div>
+            <div class="dnf-meta"><span id="dnf-lap">第 1 / 3 圈</span><span id="dnf-dist">距终点 —</span></div>
+            <div class="dnf-meter"><i id="dnf-bar"></i></div>
+            <div class="dnf-foot"><span>即将进入颁奖台</span><b id="dnf-seconds">4</b></div>
+          </div>
+        </div>
+
         <!-- 道具模式 HUD：3 格道具栏（Q/W/E） -->
         <div id="item-slots" class="hidden">
           <div class="item-slot empty">
@@ -6880,6 +7872,8 @@
           </div>
           <span class="sk-aggro hidden" id="sk-aggro">被盯上</span>
         </div>
+        <!-- 下车角色 1-6 技能槽：图标运行时程序化生成，后续替换专属素材即可 -->
+        <div id="hero-skill-bar" class="hidden"></div>
         <div id="combo-bar" class="hidden">
           <!-- 双手合击图标（内联 SVG，避免依赖字体 emoji） -->
           <span class="cb-icon" aria-hidden="true">
@@ -6909,6 +7903,14 @@
           <div class="cb-hint" id="combo-hint">与队友一起攒满</div>
         </div>
         <div id="ink-overlay"></div>
+        <!-- 机制提示：屏幕边缘染色（灼烧/感电/血雾/圣光）+ 底部细读条 -->
+        <div id="mech-edge"></div>
+        <div id="mech-track" class="hidden">
+          <span class="mt-ico"></span>
+          <span class="mt-name"></span>
+          <span class="mt-phase"></span>
+          <span class="mt-bar"><i></i></span>
+        </div>
         <div id="flash-overlay"></div>
         <div id="hurt-overlay"></div>
         <div id="game-toast"></div>
@@ -6924,6 +7926,7 @@
             <div class="pb-title" id="podium-board-title">比赛结算</div>
             <div class="pb-sub" id="podium-board-sub"></div>
           </div>
+          <div class="pb-team-score hidden" id="podium-board-team"></div>
           <div class="pb-row head" id="podium-board-cols"></div>
           <div class="pb-rows" id="podium-board-body"></div>
         </div>
@@ -6941,11 +7944,13 @@
             <div class="nr-gap">
               <div class="nr-body">
                 <h2 class="nr-title" id="results-title">比赛结果</h2>
+                <div class="nr-team-score hidden" id="results-team-score"></div>
                 <div class="nr-rule" aria-hidden="true"></div>
                 <div class="nr-list">
                   <div class="nr-head" id="results-cols"></div>
                   <div class="nr-rows" id="results-body"></div>
                 </div>
+                <div id="results-achievements" class="ach-summary hidden"></div>
                 <div class="nr-actions">
                   <button id="btn-exit-results" class="nr-mini">退出</button>
                   <div class="nr-main-wrap">
@@ -6974,6 +7979,7 @@
           <div class="be-tables" id="boss-end-tables"></div>
         </div>
         <div class="be-hex" id="boss-end-hex"></div>
+        <div id="boss-end-ach" class="ach-summary hidden"></div>
         <button id="btn-boss-lobby" class="be-cta">返回大厅</button>
       </div>
 
@@ -6989,6 +7995,7 @@
               <div class="he-preview" id="he-preview"></div>
               <div class="he-actions">
                 <button id="he-go" class="big">继续挑战 · 第 <b id="he-next">5</b> 层</button>
+                <button id="he-risk" class="big ghost">强敌变体 · 血 +30% · 必掉金卡</button>
                 <button id="he-stop" class="big ghost">结束领奖</button>
               </div>
             </div>
@@ -7018,7 +8025,7 @@
       <!-- 强制登录：进游戏前先走账号面板 -->
       <div id="account-panel" class="sp hidden"></div>
 
-      <div id="toast"></div>
+      <div id="toast"><span id="toast-message"></span><span id="inferno-task" hidden></span></div>
     </div>
   </div>
   <!-- Effekseer 粒子特效运行时（道具模式：氮气/护盾/爆炸等 .efkefc） -->
@@ -8322,6 +9329,26 @@
     text-shadow: none !important;
   }
   #hud.boss-mode #boss-hud .boss-tips .tip-key { color: #ffc078 !important; }
+  #hud.boss-mode #boss-hud.inferno .boss-tips { display: none !important; }
+  #hud.boss-mode:not(.hidden) ~ #toast.scroll.has-task {
+    opacity: 1 !important;
+    transition: none;
+    white-space: normal;
+    text-wrap: balance;
+  }
+  #toast.has-task:not(.show) #toast-message,
+  #toast.show #inferno-task:not(.timed),
+  #hud.hidden ~ #toast #inferno-task,
+  #hud:not(.boss-mode) ~ #toast #inferno-task { display: none; }
+  #inferno-task:not([hidden]) {
+    display: block;
+    color: #ffe5ab;
+    font-variant-numeric: tabular-nums;
+    background: linear-gradient(currentColor,currentColor) bottom left / var(--progress,0%) 1px no-repeat;
+  }
+  #toast.show #inferno-task.timed { margin-top: 3px; }
+  #inferno-task[data-tone="blue"] { color: #a9f6ff; }
+  #inferno-task[data-tone="red"] { color: #ffbf96; }
   #hud.boss-mode #boss-hud .boss-tips .tip-dim { color: rgba(226, 235, 244, 0.52) !important; }
 
   /* ---- N3. 左上小地图：黑金属板 + 铝斜角 + 四角铆钉 + 内侧橙光细纹 ---- */
@@ -8381,27 +9408,26 @@
     clip-path: var(--dk-cut);
     padding: 10px 14px 10px 11px !important;
   }
+  /* 双血条：名字/复活牌一行，赛艇主条 + 角色副条（右下缩进）一行 */
   #hud.boss-mode #player-list .pl-self-body {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) auto;
-    column-gap: 8px;
-    row-gap: 6px;
-    align-items: center;
-  }
-  #hud.boss-mode #player-list .pl-self-top {
-    grid-area: 1 / 1 / 2 / 2;
+    display: flex !important;
+    flex-direction: column;
+    gap: 5px;
     min-width: 0;
   }
-  /* 拆掉 flex 容器，让血槽和复活牌直接成为 grid 子项 */
-  #hud.boss-mode #player-list .pl-self-bottom {
-    display: contents;
+  #hud.boss-mode #player-list .pl-self-top {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
   }
-  #hud.boss-mode #player-list .pl-self .pl-hp {
-    grid-area: 2 / 1 / 3 / 3;
+  #hud.boss-mode #player-list .pl-self-top .pl-name { flex: 1; }
+  #hud.boss-mode #player-list .pl-self-bottom {
+    display: flex !important;
+    flex-direction: column;
+    align-items: stretch !important;
+    gap: 3px;
+    min-width: 0;
   }
   #hud.boss-mode #player-list .pl-self .pl-revive {
-    grid-area: 1 / 2 / 2 / 3;
-    justify-self: end;
+    margin-left: auto;
   }
   #hud.boss-mode #player-list .pl-self::after {
     content: '' !important; position: absolute; inset: auto 0 0 0; height: 2px;
@@ -8453,6 +9479,59 @@
     line-height: 1.35 !important;
     padding: 1px 5px !important;
     letter-spacing: 0;
+  }
+
+  /* ---- N4b. 赛艇 / 角色双血条（仿 QQ 幻想左上角角色+宠物）----
+     主条在上、副条缩进到右下且更短；赛艇耐久归零时两者互换位置，
+     颜色跟着身份走（赛艇红 / 角色绿），所以一眼能看出谁在主位。 */
+  #hud.boss-mode #player-list .duo-bar {
+    display: flex; align-items: center; gap: 5px; min-width: 0;
+  }
+  #hud.boss-mode #player-list .duo-bar.duo-sub {
+    margin-left: 22px;
+  }
+  #hud.boss-mode #player-list .duo-ico {
+    flex: none; width: 18px; height: 18px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden; box-sizing: border-box;
+    border: 1px solid rgba(150, 200, 230, 0.55);
+    background: radial-gradient(circle at 40% 30%, #2b5068, #0b1a26 72%);
+    box-shadow: 0 0 6px rgba(80, 180, 235, 0.35);
+  }
+  #hud.boss-mode #player-list .duo-ico.boat {
+    border-color: #8a5a2a; color: #ffd6a0; font-size: 10px; font-weight: 800;
+    background: linear-gradient(180deg, #6a4620, #2a180b);
+    box-shadow: 0 0 6px rgba(255, 170, 70, 0.35);
+  }
+  #hud.boss-mode #player-list .duo-ico.face img {
+    width: 100%; height: 100%; display: block; object-fit: cover; border-radius: 50%;
+  }
+  #hud.boss-mode #player-list .duo-label {
+    flex: none; width: 24px; font-size: 9px; font-weight: 700;
+    color: #9fc4dc; letter-spacing: 0; white-space: nowrap;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  }
+  #hud.boss-mode #player-list .duo-hp { flex: 1; min-width: 0; height: 14px !important; }
+  #hud.boss-mode #player-list .duo-sub .duo-hp { height: 10px !important; }
+  /* 角色血＝绿色（QQ 幻想的角色条口径），赛艇耐久继续用 N4 的红色分段条 */
+  #hud.boss-mode #player-list .kind-char .pl-hp i {
+    background: linear-gradient(180deg, #b7ffc0 0%, #38d65a 42%, #147a2e 100%) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 0 8px rgba(70, 230, 110, 0.4) !important;
+  }
+  #hud.boss-mode #player-list .kind-char .pl-hp i.low {
+    background: linear-gradient(180deg, #ffe08a 0%, #e8a52c 45%, #8b4d0a 100%) !important;
+  }
+  /* 队友行：两条挤在头像右侧，标签让位给血条，整体高度比原来多约 18px */
+  #hud.boss-mode #player-list .pl-row .pl-name { flex: 0 0 44px; }
+  #hud.boss-mode #player-list .pl-row .duo-stack {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+  }
+  #hud.boss-mode #player-list .pl-row .duo-ico { width: 14px; height: 14px; }
+  #hud.boss-mode #player-list .pl-row .duo-label { display: none; }
+  #hud.boss-mode #player-list .pl-row .duo-hp { height: 8px !important; }
+  #hud.boss-mode #player-list .pl-row .duo-sub { margin-left: 16px; }
+  #hud.boss-mode #player-list .pl-row .pl-tag {
+    max-width: 38px; overflow: hidden; text-overflow: ellipsis; font-size: 9px;
   }
 
   /* ---- N5. 设置 / 关卡·时间铭牌 ---- */
@@ -8851,6 +9930,55 @@
     position: absolute; inset: 0; pointer-events: none;
     font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
   }
+  #hud.tower-mode:not(.hidden) ~ #toast.scroll {
+    top: clamp(68px, 12vh, 120px);
+    max-width: min(90vw, 360px);
+    padding: 8px 27px 10px;
+    clip-path: polygon(13px 0, 100% 0, calc(100% - 13px) 100%, 0 100%);
+    background: #fff2cb;
+    border-bottom: 4px solid #e9a335;
+    color: #152d43;
+    font-size: clamp(14px, 1.35vw, 20px);
+    font-weight: 900;
+    text-shadow: none;
+    transform: translate(-50%, -5px);
+    transition: opacity .18s ease-out, transform .18s ease-out;
+  }
+  #hud.tower-mode:not(.hidden) ~ #toast.scroll.show { transform: translate(-50%, 0); }
+  #hud.tower-mode:not(.hidden) ~ #toast.scroll .gilt-num {
+    color: #8c4512;
+    font-variant-numeric: tabular-nums;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #hud.tower-mode:not(.hidden) ~ #toast.scroll { transition: none; }
+  }
+
+  /* ===== 第 8 层：第一人称射击准星 ===== */
+  #tower-drop-reticle {
+    position: fixed; left: 50%; top: 50%; width: 34px; height: 34px;
+    margin: -17px 0 0 -17px; pointer-events: none; z-index: 70;
+    display: none; opacity: .95; will-change: transform;
+    filter: drop-shadow(0 0 3px rgba(0,0,0,.65));
+  }
+  #tower-drop-reticle.on { display: block; }
+  #tower-drop-reticle::before,
+  #tower-drop-reticle::after {
+    content: ""; position: absolute; left: 50%; top: 50%;
+    background: #FFE066; border-radius: 1px;
+  }
+  #tower-drop-reticle::before { width: 2px; height: 30px; margin: -15px 0 0 -1px; }
+  #tower-drop-reticle::after { width: 30px; height: 2px; margin: -1px 0 0 -15px; }
+  #tower-drop-reticle span {
+    position: absolute; left: 50%; top: 50%; width: 6px; height: 6px;
+    margin: -3px 0 0 -3px; border-radius: 50%;
+    background: #FFF6C2; box-shadow: 0 0 6px #FFD93A;
+  }
+  #tower-drop-reticle.hit { animation: tdr-hit .16s ease-out; }
+  @keyframes tdr-hit {
+    0% { transform: scale(1); }
+    45% { transform: scale(1.35); }
+    100% { transform: scale(1); }
+  }
 
   /* ---------- 左上：关卡信息卡 ---------- */
   #tower-hud .th-info {
@@ -8885,6 +10013,10 @@
   #tower-hud .th-steps s.on {
     background: linear-gradient(180deg, #5FD2FF, #1F7FD6);
     box-shadow: inset 0 calc(-1 * var(--tu)) 0 rgba(255,255,255,.6);
+  }
+  #tower-hud .th-steps s.active {
+    background: #F4B45D;
+    box-shadow: inset 0 0 0 1px #A45A20;
   }
   #tower-hud .th-hr {
     height: calc(1.5 * var(--tu)); border-radius: calc(1 * var(--tu));
@@ -8976,6 +10108,16 @@
     overflow: hidden; text-overflow: ellipsis;
     text-shadow: 0 calc(1 * var(--tu)) 0 #A2440A, 0 calc(1.5 * var(--tu)) calc(3 * var(--tu)) rgba(80,30,0,.4);
   }
+  #tower-hud .th-stage-note {
+    position: absolute; top: calc(57 * var(--tu)); left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: min(65vw, calc(500 * var(--tu))); padding: .32em .85em;
+    color: #fff5da; background: rgba(54, 41, 52, .9); border: 1px solid #e0b78c;
+    border-radius: 10px; font-size: clamp(11px, calc(12 * var(--tu)), 18px);
+    font-weight: 750; line-height: 1.3; text-align: center; font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+  #tower-hud .th-stage-note[data-kind="receipt"] { color: #ffe3a3; }
+  #tower-hud .th-stage-note[data-kind="start"] { color: #fff8e9; }
   /* 2026-11-28 天梯 Q 版图标：阶段条开头那枚 */
   #tower-hud .th-phase-ico {
     width: calc(15 * var(--tu)); height: calc(15 * var(--tu));
@@ -9431,6 +10573,38 @@
 .he-pv-chips .hex-ico{width:14px;height:14px;}
 .cs-stars .hex-ico{width:14px;height:14px;margin-right:2px;}
 .he-pv-boss .hex-ico,.he-pv-title .hex-ico{width:18px;height:18px;margin-right:5px;}
+
+/* —— P2 技能变异卡：沿用金框，只换金属配色 —— */
+.hex-card.mutation.trajectory{--f1:#a9dcff;--f2:#4d7fa6;--f3:#13283a;}
+.hex-card.mutation.burst{--f1:#ffcf8a;--f2:#b06a2a;--f3:#3a1f0c;}
+.hex-card.mutation.survival{--f1:#9af0c8;--f2:#3f9c70;--f3:#0f2e22;}
+.hex-card.mutation.tempo{--f1:#d7c0ff;--f2:#7d5eb8;--f3:#241a3a;}
+.hex-card.mutation .hc-art{background:radial-gradient(ellipse at 50% 36%,#223a44,#0e1a1e 60%,#060b0c);}
+/* 重复卡：错位堆叠的实体卡 */
+.hc-stack-layer{position:absolute;inset:0;border-radius:10px;z-index:0;
+  background:linear-gradient(158deg,var(--f1),var(--f2) 44%,var(--f3) 90%);
+  box-shadow:inset 0 2px 0 rgba(255,246,214,.25),inset 0 -4px 0 rgba(0,0,0,.5),0 6px 12px rgba(0,0,0,.4);
+  opacity:.5;pointer-events:none;
+  transform:translate(calc(var(--i) * 5px),calc(var(--i) * 6px)) rotate(calc(var(--i) * 1.2deg));}
+.hc-syn{display:inline-block;margin-top:3px;padding:2px 7px;border-radius:999px;
+  font:600 10px/1.1 "PingFang SC","Microsoft YaHei",sans-serif;color:#7a4a12;
+  background:rgba(170,120,40,.14);border:1px solid rgba(140,96,30,.4);}
+.hc-chips{display:flex;flex-wrap:wrap;justify-content:center;gap:6px;margin-top:12px;}
+.hc-chip{display:inline-flex;align-items:center;gap:3px;padding:3px 9px;border-radius:999px;
+  font:600 11px/1.2 "PingFang SC","Microsoft YaHei",sans-serif;color:#e6cf9f;
+  background:rgba(120,86,40,.22);border:1px solid rgba(184,142,82,.42);}
+.hc-chip-mut{color:var(--c,#e6cf9f);border-color:var(--c,#b88e52);}
+.hc-chip .hex-ico{width:13px;height:13px;margin-right:0;}
+
+/* —— 屏幕外 BOSS 起手预警：边缘箭头 + 距离 —— */
+#boss-warn{position:fixed;left:0;top:0;z-index:74;display:flex;flex-direction:column;align-items:center;gap:4px;
+  pointer-events:none;transform:translate(-50%,-50%);transition:opacity .12s;}
+#boss-warn.hidden{display:none;}
+#boss-warn .bw-arrow{display:block;font-size:34px;line-height:1;color:#ff6a4d;
+  text-shadow:0 0 12px rgba(255,80,40,.95),0 2px 4px rgba(0,0,0,.8);transform-origin:50% 50%;}
+#boss-warn .bw-dist{padding:2px 9px;border-radius:999px;font:700 13px/1.2 "PingFang SC","Microsoft YaHei",sans-serif;
+  color:#ffe2b8;background:rgba(28,12,8,.78);border:1px solid rgba(255,130,80,.55);
+  box-shadow:0 0 10px rgba(255,90,40,.35);}
 </style>
 <div id="hex-cards" class="hidden"></div>
 

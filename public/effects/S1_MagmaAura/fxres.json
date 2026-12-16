@@ -1,0 +1,10 @@
+{
+    "res":  {
+                "ball2.efkmodel":  "mqo/ball2.efkmodel",
+                "glow.png":  "Texture/glow.png",
+                "magma.png":  "Texture/magma.png",
+                "Burst01.png":  "Texture/Burst01.png",
+                "aura3_type2.png":  "Texture/aura3_type2.png",
+                "Particle01.png":  "Texture/Particle01.png"
+            }
+}

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { SakuraActionFx, SakuraProgressRing, SakuraProps } from './skyTowerSakuraVisuals.js';
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
 import { cloneProp } from './propLoader.js';
 import { addPoleCollider, addGateColliders } from './skyTowerPropColliders.js';
@@ -42,6 +43,7 @@ export class SkyTowerCrownRun {
     this.onEvent = opts.onEvent || (() => {});
     this.onToast = opts.onToast || (() => {});
     this.sideOf = typeof opts.sideOf === 'function' ? opts.sideOf : () => 0;
+    this.teamMode = !!opts.teamMode;
     this.isAi = typeof opts.isAi === 'function' ? opts.isAi : () => false;
     this.invulnOf = typeof opts.invulnOf === 'function' ? opts.invulnOf : () => 0;
     this.colliders = Array.isArray(opts.colliders) ? opts.colliders : null;
@@ -51,6 +53,7 @@ export class SkyTowerCrownRun {
     this.holder = null;              // 当前持冠者 id
     this.crownLock = new Map();      // id -> 掉冠后不可拾取的时间点
     this.charge = 0;                 // 当前持冠者在自家区的连续停留秒数
+    this.contested = false;
     this.chargeId = null;
     this.counts = [0, 0];            // side -> 加冕次数
     this.playerCounts = new Map();   // id -> 个人加冕次数（+8 分的归属）
@@ -68,6 +71,11 @@ export class SkyTowerCrownRun {
     this.winner = null;
     this.disposed = false;
     this._stateT = 0;
+    // 第 10 层：辉夜神像双手之间的荣耀金球（整层常驻；结算时交给 SkyTowerMode 飞向冠军）。
+    // 局部坐标以 guardian 组为基准：高度按神像 7.2m 比例取胸口偏上，Z 取正面一点。
+    this.gloryLocal = new THREE.Vector3(0, 0, 0);
+    this.gloryOrbOn = false;
+    this.gloryOrbReleased = false;   // 结算脱手后：金球不再跟神像呼吸，改由 SkyTowerMode 驱动
 
     this.crown = {
       state: 'drop', x: 0, z: D.SPAWN_R, y: DECK_Y + 10,
@@ -79,6 +87,8 @@ export class SkyTowerCrownRun {
     this.group.position.y = this.deckY;
     scene.add(this.group);
 
+    this.sakura = new SakuraProps(this.group);
+    this.actionFx = new SakuraActionFx(this.group);
     this.#buildCrown();
     this.#buildZones();
     this.#buildObstacles();
@@ -141,9 +151,10 @@ export class SkyTowerCrownRun {
 
   #zoneX(side) { return side === 0 ? -D.ZONE_X : D.ZONE_X; }
 
-  /** 两个加冕区：地面光环 + 王座门脸（palace_gate_frame / leaf） */
+  /** 两个加冕区共用一套鸟居、布屏和地面读条。 */
   #buildZones() {
     this.zones = [];
+    const shrine = this.sakura.shrine();
     for (let side = 0; side < 2; side++) {
       const x = this.#zoneX(side);
       const col = SIDE_COLOR[side];
@@ -168,32 +179,74 @@ export class SkyTowerCrownRun {
       disc.rotation.x = -Math.PI / 2;
       disc.position.set(x, 0.025, 0);
       this.group.add(disc);
-      this.zones.push({ side, x, ring });
+      const progress = new SakuraProgressRing(D.ZONE_R - .43, .38, col);
+      progress.position.set(x, .10, 0);
+      this.group.add(progress);
+      const ticks = [];
+      for (let i = 0; i < 3; i++) {
+        const tick = new THREE.Mesh(new THREE.RingGeometry(D.ZONE_R - .34, D.ZONE_R - .08,
+          20, 1, Math.PI * (2 * i / 3 + .045), Math.PI * .57),
+        new THREE.MeshBasicMaterial({ color: 0xab7957, side: THREE.DoubleSide }));
+        tick.rotation.x = -Math.PI / 2;
+        tick.position.set(x, .055, 0);
+        this.group.add(tick);
+        ticks.push(tick);
+      }
+      const contest = new THREE.Group();
+      contest.position.set(x, .075, 0);
+      for (const angle of [-Math.PI / 4, Math.PI / 4]) {
+        const bar = new THREE.Mesh(new THREE.PlaneGeometry(2.3, .24),
+          new THREE.MeshBasicMaterial({ color: 0xec624d, side: THREE.DoubleSide }));
+        bar.rotation.set(-Math.PI / 2, 0, angle);
+        contest.add(bar);
+      }
+      contest.visible = false;
+      this.group.add(contest);
+      this.zones.push({ side, x, ring, disc, progress, ticks, contest, curtain: null, celebrate: 0 });
 
       // 宫门摆在加冕区**外侧**：门扇连碰撞圆都不能压进 ZONE_R，否则皇冠放置位被挡。
       const gx = x + (side === 0 ? -D.GATE_OUTSET : D.GATE_OUTSET);
       // 门洞（z 方向）可通行，只给两侧门柱和半开的门扇写实碰撞。
       addGateColliders(this.colliders, gx, 0, this.deckY, 8.5, { r: 0.9, h: 8.5 });
       addPoleCollider(this.colliders, gx + (side === 0 ? 0.2 : -0.2), 2.1, this.deckY, { r: 1.5, h: 6.4 });
-      cloneProp('/models/props/palace_gate_frame.glb', 8.5, { by: 'height' })
-        .then((m) => {
+      // Lift a cloth valance above the gate opening. The solid door and its
+      // collision stay aligned throughout the celebration.
+      const cloth = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 1.3, 22, 3),
+        new THREE.MeshStandardMaterial({ color: col, side: THREE.DoubleSide, roughness: .9 }));
+      const points = cloth.geometry.attributes.position;
+      for (let i = 0; i < points.count; i++) {
+        points.setZ(i, Math.cos(points.getX(i) * 5.4) * .07);
+        points.setY(i, points.getY(i) - .65);
+      }
+      cloth.geometry.computeVertexNormals();
+      const curtain = new THREE.Group();
+      curtain.position.set(gx + (side === 0 ? .65 : -.65), 7.2, 0);
+      curtain.rotation.y = Math.PI / 2;
+      curtain.add(cloth);
+      this.group.add(curtain);
+      this.zones[side].curtain = cloth;
+      shrine.then((scene) => this.sakura.add(scene.getObjectByName('sakura_shrine_gate'), gx, .02, 0,
+        side === 0 ? Math.PI / 2 : -Math.PI / 2, 1, side === 0 ? 'blue' : 'red'))
+        .catch(() => cloneProp('/models/props/palace_gate_frame.glb', 8.5, { by: 'height' }).then((m) => {
           if (this.disposed) return;
           m.position.set(gx, 0.02, 0);
           m.rotation.y = side === 0 ? Math.PI / 2 : -Math.PI / 2;
           m.userData.glb = 'palace_gate_frame';
           m.name = 'crown-gate';
           this.group.add(m);
-        })
+        }))
         .catch(() => {});
-      cloneProp('/models/props/palace_gate_leaf.glb', 6.4, { by: 'height' })
-        .then((m) => {
+      shrine.then((scene) => this.sakura.add(scene.getObjectByName('sakura_shrine_screen'),
+        gx + (side === 0 ? .2 : -.2), .02, 2.1, side === 0 ? Math.PI / 2 : -Math.PI / 2,
+        1, side === 0 ? 'blue' : 'red'))
+        .catch(() => cloneProp('/models/props/palace_gate_leaf.glb', 6.4, { by: 'height' }).then((m) => {
           if (this.disposed) return;
           m.position.set(gx + (side === 0 ? 0.2 : -0.2), 0.02, 2.1);
           m.rotation.y = side === 0 ? Math.PI / 2 : -Math.PI / 2;
           m.userData.glb = 'palace_gate_leaf';
           m.name = 'crown-leaf';
           this.group.add(m);
-        })
+        }))
         .catch(() => {});
     }
   }
@@ -220,20 +273,30 @@ export class SkyTowerCrownRun {
 
   #buildDecor() {
     const R = layerRadius(this.layer);
+    this.sakura.festival().then((scene) => {
+      const tree = scene.getObjectByName('sakura_tree');
+      const flag = scene.getObjectByName('festival_banner');
+      for (const a of [.56, Math.PI - .56, Math.PI + .56, 2 * Math.PI - .56]) {
+        const team = Math.cos(a) < 0 ? 'blue' : 'red';
+        this.sakura.add(tree, Math.cos(a) * (R - 1.1), .06, Math.sin(a) * (R - 1.1), -a, .87);
+        this.sakura.add(flag, Math.cos(a + .14) * (R - .6), .06, Math.sin(a + .14) * (R - .6), -a, .72, team);
+      }
+    }).catch(() => {});
+    const shrine = this.sakura.shrine();
     for (let i = 0; i < D.POLE_COUNT; i++) {
       const a = (i / D.POLE_COUNT) * TWO_PI + Math.PI / 8;
       const px = Math.cos(a) * R * 0.95;
       const pz = Math.sin(a) * R * 0.95;
       addPoleCollider(this.colliders, px, pz, this.deckY, { r: 0.8, h: 15 });
-      cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' })
-        .then((m) => {
+      shrine.then((scene) => this.sakura.add(scene.getObjectByName('sakura_lantern'), px, .05, pz, -a))
+        .catch(() => cloneProp('/models/low_poly_street_light_pole.glb', 15, { by: 'height' }).then((m) => {
           if (this.disposed) return;
           m.position.set(px, 0.05, pz);
           m.rotation.y = -a + Math.PI / 2;
           m.userData.glb = 'street_light_pole';
           m.name = 'crown-pole';
           this.group.add(m);
-        })
+        }))
         .catch(() => {});
     }
   }
@@ -267,6 +330,15 @@ export class SkyTowerCrownRun {
     this.guardian.position.set(0, GY, GZ);
     this.group.add(this.guardian);
 
+    // 荣耀金球：悬在神像双手之间，随神像浮动 + 自转，整层常驻。
+    // 实测神像掌心高度约 72% 身高、向前伸出约 0.23 身高（模型正面朝 +Z），
+    // 金球放在这个点上正好落在两只摊开的手掌中间。
+    // 注意：金球在 GLB 之前就建好 —— 客机即使神像模型加载慢/失败，
+    // 也能先看到球体（位置按 7.2m 标准身高算，模型到位后完全重合）。
+    this.gloryLocal.set(0, GH * 0.72, GH * 0.235);
+    this.#buildGloryOrbMesh();
+    this.#attachGloryOrb();
+
     cloneProp('/models/props/kaguya_statue.glb', GH, { by: 'height' })
       .then((m) => {
         if (this.disposed) return;
@@ -299,6 +371,7 @@ export class SkyTowerCrownRun {
         this.fx?.play?.('fxMagic2Holy', 0, wy - 2.4, GZ, 1.2);
         this.fx?.play?.('fxMagicCircle', 0, wy + GH + 0.8, GZ, 1.0);
         this.fx?.play?.('fxBenediction', 0, wy - 2.8, GZ, 0.8);
+        // 荣耀金球已在神像组创建时挂好（见本节开头），这里不再重复创建
       })
       .catch(() => {});
   }
@@ -308,6 +381,9 @@ export class SkyTowerCrownRun {
     if (!this.guardian) return;
     this.guardian.position.y = this.guardianBaseY + Math.sin(this.elapsed * 0.8) * 0.32;
     this.guardian.rotation.y += dt * 0.13;
+    // 金球：特效可能晚于神像 GLB 就绪（客机常见），没挂上就每帧重试
+    if (!this.gloryOrbOn) this.#attachGloryOrb();
+    this.#pulseGloryOrb();
     this.guardianFxT -= dt;
     if (this.guardianFxT <= 0) {
       // 错开轮换、间隔拉长：一次只放一个小特效，避免多个圣光叠在一起把神像糊掉
@@ -320,6 +396,114 @@ export class SkyTowerCrownRun {
       else if (n % 3 === 2) this.fx?.play?.('fxCosmicMist', 0, wy + GH + 0.6, gz, 0.7);
       else this.fx?.play?.('fxBenediction', 0, wy - 2.8, gz, 0.6);
     }
+  }
+
+  /** 荣耀金球的世界坐标：神像未加载完返回 null */
+  gloryOrbWorld(out = new THREE.Vector3()) {
+    if (!this.guardian) return null;
+    return this.guardian.localToWorld(out.copy(this.gloryLocal));
+  }
+
+  /**
+   * 常驻金球：跟随神像双手。
+   *
+   * 2026-12-05 修复客机看不到金球：
+   *   Effekseer 的 `playAttached` 在特效还没加载完时会静默返回，而旧代码无论是否
+   *   真正播出都把 gloryOrbOn 置 true —— 客机（GLB 命中缓存、加载比特效快）第一次
+   *   调用正好撞上"特效未就绪"，从此再也不重试，只有房主能看到金球。
+   *   现在改成：特效没就绪就不算挂上，交给 update 每帧重试；同时给金球补了一颗
+   *   真实的 three.js 发光球体（#buildGloryOrbMesh），即使 Effekseer 失效也不会消失。
+   */
+  #attachGloryOrb() {
+    if (this.gloryOrbOn || !this.fx?.playAttached) return;
+    // fxBenediction 尚未加载完成：保持 gloryOrbOn=false，下一帧 update 继续试
+    if (!this.fx.effects?.['fxBenediction']) return;
+    this.gloryOrbOn = true;
+    this.fx.playAttached('crown-glory-orb', 'fxBenediction',
+      () => this.gloryOrbWorld() || { x: 0, y: -9999, z: 0 },
+      { loop: true, scale: 0.55, pool: 2 });
+  }
+
+  /**
+   * 金球的实体部分：一颗自发光金球 + 加法混合外晕。
+   * 挂在 guardian 下，随神像一起浮动/自转，永远停在双手之间。
+   * 由 SkyTowerMode 的飞行动画复用同一套外观（克隆一份飞出）。
+   */
+  #buildGloryOrbMesh() {
+    if (this.gloryOrbMesh || !this.guardian) return;
+    const group = new THREE.Group();
+    group.name = 'crown-glory-orb-mesh';
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(0.22, 20, 14),
+      new THREE.MeshBasicMaterial({ color: 0xffefb0, transparent: true, opacity: 0.95 }),
+    );
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(0.4, 20, 14),
+      new THREE.MeshBasicMaterial({
+        color: 0xffd05a, transparent: true, opacity: 0.18,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }),
+    );
+    const halo2 = new THREE.Mesh(
+      new THREE.SphereGeometry(0.62, 20, 14),
+      new THREE.MeshBasicMaterial({
+        color: 0xffb52e, transparent: true, opacity: 0.06,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }),
+    );
+    group.add(core, halo, halo2);
+    group.position.copy(this.gloryLocal);
+    this.gloryOrbCore = core;
+    this.gloryOrbHalo = halo;
+    this.guardian.add(group);
+    this.gloryOrbMesh = group;
+  }
+
+  /** 静止金球的呼吸缩放（仅视觉，所有端本地一致） */
+  #pulseGloryOrb() {
+    // 脱手后球体归终局演出驱动，神像不能再覆盖它的缩放/朝向
+    if (!this.gloryOrbMesh || this.gloryOrbReleased) return;
+    const s = 1 + Math.sin(this.elapsed * 2.8) * 0.08;
+    this.gloryOrbMesh.scale.setScalar(s);
+    if (this.gloryOrbHalo) this.gloryOrbHalo.rotation.y += 0.01;
+  }
+
+  /**
+   * 结算：神像手上那颗金球本体脱手，交给 SkyTowerMode 缓慢飘到冠军头顶。
+   *
+   * 2026-12-07 改法：旧实现把手里的球隐藏、另克隆一颗飞出去，还叠了最高 20m
+   * 的抛物线；低机位下球直接出画，玩家只看到"另一颗球飞过来"。现在直接把
+   * 同一颗球从 guardian 移到场景根（scene.attach 保留世界坐标），视觉完全连续。
+   */
+  releaseGloryOrb() {
+    const p = this.gloryOrbWorld();
+    this.fx?.stopAttached?.('crown-glory-orb');
+    this.gloryOrbOn = false;
+    this.gloryOrbReleased = true;
+    const mesh = this.gloryOrbMesh;
+    if (!mesh) return p ? { pos: p.clone(), mesh: null } : null;
+    // attach 而非 add：保留世界变换，脱手瞬间球体位置不跳
+    this.scene.attach(mesh);
+    mesh.visible = true;
+    mesh.scale.setScalar(1);
+    return {
+      pos: p ? p.clone() : mesh.getWorldPosition(new THREE.Vector3()),
+      mesh,
+    };
+  }
+
+  /** 释放后金球的清理（换层 / 退出天梯时调用，避免球留在下一层场景） */
+  disposeGloryOrbMesh() {
+    const mesh = this.gloryOrbMesh;
+    if (!mesh) return;
+    mesh.parent?.remove(mesh);
+    mesh.traverse((o) => {
+      o.geometry?.dispose();
+      o.material?.dispose();
+    });
+    this.gloryOrbMesh = null;
+    this.gloryOrbCore = null;
+    this.gloryOrbHalo = null;
   }
 
   #pickSpawn() {
@@ -339,6 +523,7 @@ export class SkyTowerCrownRun {
 
   update(dt, entries = []) {
     if (this.disposed) return;
+    this.actionFx.update(dt);
     this.elapsed += dt;
     this.boats = new Map(entries.map((e) => [e.id, e.boat]));
     for (const e of entries) this.seen.add(e.id);
@@ -360,15 +545,25 @@ export class SkyTowerCrownRun {
     this.#advanceCrown(dt);
     if (clock && this.isHost) {
       this.#updateGrab();
-      this.#updateCharge(dt);
       this.#updateRam();
       this.#updateAiFire();
     }
     this.#updateBubbles(dt);
+    if (clock && this.isHost && this.running) this.#updateCharge(dt);
     this.#updateGuardian(dt);
     for (const r of this.rotors) r.rotation.y += dt * 1.1;
     for (const z of this.zones) {
-      z.ring.material.opacity = 0.34 + Math.sin(this.elapsed * 2.4 + z.side) * 0.08;
+      const active = this.holder && (this.sideOf(this.holder) ? 1 : 0) === z.side;
+      z.progress.setProgress(active ? this.chargeRatio() : 0,
+        active && this.contested ? 0xff593e : SIDE_COLOR[z.side]);
+      z.ring.material.opacity = active ? .64 : .38;
+      z.disc.material.opacity = active ? .16 : .08;
+      z.celebrate = Math.max(0, z.celebrate - dt);
+      const steps = z.celebrate > 0 ? 3 : active ? Math.floor(this.chargeRatio() * 3) : 0;
+      z.ticks.forEach((tick, i) => tick.material.color.setHex(i < steps ? 0xffcf73 : 0xab7957));
+      z.contest.visible = !!(active && this.contested);
+      z.curtain.rotation.x = -1.35 * THREE.MathUtils.smoothstep(z.celebrate, 0, .4)
+        * (1 - THREE.MathUtils.smoothstep(z.celebrate, .96, 1.18));
     }
 
     if (this.isHost && !this.solo && this.started) {
@@ -440,6 +635,7 @@ export class SkyTowerCrownRun {
 
   /** 房主：加冕读条（必须在自家加冕区里连续站住） */
   #updateCharge(dt) {
+    this.contested = false;
     const id = this.holder;
     if (!id) return;
     const boat = this.boats.get(id);
@@ -452,6 +648,12 @@ export class SkyTowerCrownRun {
       return;
     }
     if (this.chargeId !== id) { this.charge = 0; this.chargeId = id; }
+    if (this.teamMode) {
+      this.contested = [...this.boats].some(([otherId, other]) =>
+        other && this.sideOf(otherId) !== side
+        && Math.hypot(other.pos.x - zx, other.pos.z) <= D.ZONE_R);
+      if (this.contested) return;
+    }
     this.charge += dt;
     if (this.charge >= D.HOLD_TIME) this.#coronate(id, side, boat);
   }
@@ -462,6 +664,8 @@ export class SkyTowerCrownRun {
     const s = this.onScore(id, D.SCORE_CROWN, 'crown');
     this.fx?.play?.('fxBenediction', boat.pos.x, boat.pos.y + 2.4, boat.pos.z, 1.8);
     this.fx?.play?.('fxMagicCircle', boat.pos.x, this.deckY + 0.25, boat.pos.z, 1.6);
+    this.showCoronation(this.#zoneX(side), .4, 0, SIDE_COLOR[side]);
+    this.zones[side].celebrate = 1.18;
     try { audio.play('tower_crown_coronation', { gap: 220 }); } catch {}
     this.onEvent({ type: 'crown', id, side, n: this.counts[side] });
     if (!this.solo && this.isHost) {
@@ -473,6 +677,10 @@ export class SkyTowerCrownRun {
     // 加冕后皇冠回到空中（神像处），重新落一个随机点
     this.#pickSpawn();
     if (this.isHost) this.#broadcastCrown();
+  }
+
+  showCoronation(x, height, z, color = 0xffbd6b) {
+    this.actionFx.burst(x, height, z, color);
   }
 
   #dropCrown(reason = 'hit') {
@@ -507,11 +715,15 @@ export class SkyTowerCrownRun {
     if (!hb) return;
     for (const [id, boat] of this.boats) {
       if (!boat || id === hid) continue;
-      if (this.sideOf(id) === this.sideOf(hid)) continue;
+      if (this.teamMode && this.sideOf(id) === this.sideOf(hid)) continue;
       if (this.elapsed < (this.ramCd.get(id) || 0)) continue;
       const d = Math.hypot(boat.pos.x - hb.pos.x, boat.pos.z - hb.pos.z);
       if (d > 5.6) continue;
-      const rel = Math.hypot(boat.vel.x - hb.vel.x, boat.vel.y - hb.vel.y);
+      const dx = hb.pos.x - boat.pos.x;
+      const dz = hb.pos.z - boat.pos.z;
+      const rel = d > .01
+        ? ((boat.vel.x - hb.vel.x) * dx + (boat.vel.y - hb.vel.y) * dz) / d
+        : Math.hypot(boat.vel.x - hb.vel.x, boat.vel.y - hb.vel.y);
       if (rel < D.RAM_MIN) continue;
       // 复活后的 2 秒无敌：不被撞掉冠
       if (this.invulnOf(hid) > 0) continue;
@@ -547,22 +759,22 @@ export class SkyTowerCrownRun {
     this.bubbleCd.set(id, this.elapsed + D.BUBBLE_CD);
     const x = boat.pos.x + Math.sin(boat.heading) * 4.5;
     const z = boat.pos.z + Math.cos(boat.heading) * 4.5;
-    if (this.isHost || this.solo) this.#spawnBubble(x, z);
+    if (this.isHost || this.solo) this.#spawnBubble(x, z, id);
     else this.net.send?.({ t: 'towerCrownFire', by: id, x, z });
     return true;
   }
 
-  #spawnBubble(x, z) {
-    this.#spawnBubbleVisual(x, z, true);
+  #spawnBubble(x, z, owner) {
+    this.#spawnBubbleVisual(x, z, true, owner);
     if (!this.solo && this.isHost) this.net.send?.({ t: 'towerCrownBubble', x, z });
   }
 
-  #spawnBubbleVisual(x, z, authoritative = false) {
+  #spawnBubbleVisual(x, z, authoritative = false, owner = null) {
     const mat = makeBubbleMaterial({ tint: 0xd9f6ff, opacity: 1, rim: 1.1, phase: Math.random() * TWO_PI });
     const mesh = new THREE.Mesh(new THREE.SphereGeometry(1.0, 20, 14), mat);
     mesh.position.set(x, 1.7, z);
     this.group.add(mesh);
-    this.bubbles.push({ x, z, t: D.BUBBLE_FUSE, authoritative, mesh, mat });
+    this.bubbles.push({ x, z, t: D.BUBBLE_FUSE, authoritative, owner, mesh, mat });
   }
 
   #updateBubbles(dt) {
@@ -592,6 +804,7 @@ export class SkyTowerCrownRun {
     if (!this.solo && this.isHost) this.net.send?.({ t: 'towerCrownPop', x: b.x, z: b.z });
     for (const [id, boat] of this.boats) {
       if (!boat) continue;
+      if (this.teamMode && this.sideOf(id) === this.sideOf(b.owner)) continue;
       if (this.invulnOf(id) > 0) continue;
       const dx = boat.pos.x - b.x, dz = boat.pos.z - b.z;
       const d = Math.hypot(dx, dz);
@@ -612,6 +825,17 @@ export class SkyTowerCrownRun {
     }
     if (this.holder) {
       const hb = this.boats.get(this.holder);
+      if (hb && this.teamMode && this.sideOf(id) === this.sideOf(this.holder)) {
+        const zx = this.#zoneX(this.sideOf(id));
+        let target = { x: zx * .66, z: 0 };
+        let nearest = 10;
+        for (const [otherId, other] of this.boats) {
+          if (this.sideOf(otherId) === this.sideOf(id)) continue;
+          const distance = Math.hypot(other.pos.x - hb.pos.x, other.pos.z - hb.pos.z);
+          if (distance < nearest) { nearest = distance; target = other.pos; }
+        }
+        return target;
+      }
       if (hb) return { x: hb.pos.x, z: hb.pos.z };
     }
     return { x: this.crown.x, z: this.crown.z };
@@ -624,10 +848,11 @@ export class SkyTowerCrownRun {
       if (this.elapsed < (this.aiFireT.get(id) || 0)) continue;
       const boat = this.boats.get(id);
       if (!boat) continue;
-      // AI 只在自己不是持冠者、且靠近持冠者时丢泡泡
+      // AI 追到敌方持冠者附近时放泡泡。
       if (this.holder && this.holder !== id) {
-        const hb = this.boats.get(this.holder);
-        if (hb && Math.hypot(hb.pos.x - boat.pos.x, hb.pos.z - boat.pos.z) < 9) {
+        if (this.teamMode && this.sideOf(this.holder) === this.sideOf(id)) continue;
+        const target = this.boats.get(this.holder)?.pos;
+        if (target && Math.hypot(target.x - boat.pos.x, target.z - boat.pos.z) < 9) {
           this.aiFireT.set(id, this.elapsed + 3 + Math.random() * 2);
           this.bubbleCd.set(id, 0);
           this.fireBubble(id);
@@ -654,6 +879,7 @@ export class SkyTowerCrownRun {
   clearPickups() {
     this.holder = null;
     this.charge = 0;
+    this.contested = false;
     this.chargeId = null;
     if (this.crownGroup) this.crownGroup.visible = false;
     for (const b of this.bubbles) if (b.mesh) b.mesh.visible = false;
@@ -723,7 +949,8 @@ export class SkyTowerCrownRun {
       t: 'towerCrownState',
       st: c.state, x: +c.x.toFixed(2), z: +c.z.toFixed(2),
       h: this.holder || null, lk: +c.lock.toFixed(1),
-      ch: +this.charge.toFixed(2),
+      ...(c.state === 'drop' ? { dropT: +c.dropT.toFixed(2) } : {}),
+      ch: +this.charge.toFixed(2), contest: this.contested,
       n: [...this.counts], pc: Object.fromEntries(this.playerCounts),
       left: +this.timeLeft.toFixed(1),
     });
@@ -737,12 +964,17 @@ export class SkyTowerCrownRun {
       case 'towerCrownState':
         if (!this.isHost) {
           const c = this.crown;
+          if (e.st === 'drop') {
+            if (Number.isFinite(e.dropT)) c.dropT = THREE.MathUtils.clamp(e.dropT, 0, 1.5);
+            else if (c.state !== 'drop') c.dropT = 0;
+          }
           if (typeof e.st === 'string') c.state = e.st;
           if (Number.isFinite(e.x)) c.x = e.x;
           if (Number.isFinite(e.z)) c.z = e.z;
           if (Number.isFinite(e.lk)) c.lock = e.lk;
           this.holder = e.h || null;
           if (Number.isFinite(e.ch)) this.charge = e.ch;
+          this.contested = e.contest === true;
           if (Array.isArray(e.n)) this.counts = [e.n[0] | 0, e.n[1] | 0];
           if (e.pc) {
             for (const [id, n] of Object.entries(e.pc)) this.playerCounts.set(id, n | 0);
@@ -757,6 +989,7 @@ export class SkyTowerCrownRun {
           this.crown.state = 'held';
           this.crown.lock = 0;
           this.charge = 0;
+          this.contested = false;
           this.onEvent({ type: 'grab', id: e.id, remote: true });
         }
         break;
@@ -769,21 +1002,29 @@ export class SkyTowerCrownRun {
           if (Number.isFinite(e.x)) this.crown.x = e.x;
           if (Number.isFinite(e.z)) this.crown.z = e.z;
           this.charge = 0;
+          this.contested = false;
           this.onEvent({ type: 'drop', id: e.id, reason: e.reason, remote: true });
         }
         break;
       case 'towerCrownScore':
         if (!this.isHost) {
-          this.counts[e.side | 0] = e.n | 0;
+          const side = e.side | 0;
+          const count = e.n | 0;
+          if ((side !== 0 && side !== 1) || count <= this.counts[side]) break;
+          this.counts[side] = count;
           this.playerCounts.set(e.id, (this.playerCounts.get(e.id) || 0) + 1);
           this.holder = null;
-          this.onEvent({ type: 'crown', id: e.id, side: e.side | 0, n: e.n | 0, remote: true });
+          this.charge = 0;
+          this.showCoronation(this.#zoneX(side), .4, 0, SIDE_COLOR[side]);
+          this.zones[side].celebrate = 1.18;
+          try { audio.play('tower_crown_coronation', { gap: 220 }); } catch {}
+          this.onEvent({ type: 'crown', id: e.id, side, n: count, remote: true });
         }
         break;
       case 'towerCrownFire':
         if (this.isHost) {
           const boat = this.boats.get(e.by);
-          if (boat) this.#spawnBubble(+e.x || 0, +e.z || 0);
+          if (boat) this.#spawnBubble(+e.x || 0, +e.z || 0, e.by);
         }
         break;
       case 'towerCrownFall':
@@ -846,12 +1087,25 @@ export class SkyTowerCrownRun {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.sakura.dispose();
+    this.actionFx.dispose();
+    for (const { ring, disc, progress, ticks, contest, curtain } of this.zones) {
+      progress.dispose();
+      for (const mesh of [ring, disc, ...ticks, ...contest.children, curtain]) {
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+      }
+    }
     for (const b of this.bubbles) {
       b.mesh?.parent?.remove(b.mesh);
       b.mesh?.geometry?.dispose();
       b.mat?.dispose();
     }
     this.bubbles.length = 0;
+    // 常驻金球的生命周期跟神像走，换层/退出时一定要收掉，否则会留在下一层
+    this.fx?.stopAttached?.('crown-glory-orb');
+    this.gloryOrbOn = false;
+    this.disposeGloryOrbMesh();
     // cloneProp 的道具材质与 GLB 缓存共享，不能在这里 dispose
     this.scene.remove(this.group);
   }

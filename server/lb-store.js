@@ -541,6 +541,13 @@ export function createRemoteStore(cfg = remoteConfigFromEnv()) {
       if (outbox.length > OUTBOX_MAX) outbox.shift();
       schedule();
     },
+    /** 成就同样只推事件 op：家里用同一套 applyEvent 重算，重复 id 自动忽略 */
+    writeAchEvent(op) {
+      if (!op || !op.id) return;
+      outbox.push({ type: 'achEvent', op });
+      if (outbox.length > OUTBOX_MAX) outbox.shift();
+      schedule();
+    },
     async flush() {
       if (timer) { clearTimeout(timer); timer = null; }
       await drain().catch(() => {});

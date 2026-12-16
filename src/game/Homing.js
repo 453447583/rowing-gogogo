@@ -21,6 +21,7 @@ export const HOMING_DEFS = {
   bomb: { launch: 30, speed: 62, accel: 40, turn: 6.4, hitR: 3.4, life: 8.5, gain: 36, hover: 0.6 },
   // 追踪导弹：最快、最莽，命中减速
   missile: { launch: 34, speed: 80, accel: 56, turn: 7.6, hitR: 3.6, life: 8.0, gain: 40, hover: 1.2 },
+  icecage: { launch: 32, speed: 72, accel: 52, turn: 6.4, hitR: 3.2, life: 7, gain: 36, hover: 1.2 },
   // 章鱼怪：中速，命中缠身
   octopus: { launch: 28, speed: 62, accel: 38, turn: 5.8, hitR: 3.4, life: 8.0, gain: 36, hover: 1.6 },
   // 泡泡蜻蜓：比导弹稍慢，轻盈

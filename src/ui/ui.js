@@ -1,5 +1,8 @@
 import { BOATS } from '../data/boats.js';
-import { HEX_CORES, HEX_RULES, HEX_HAZARDS, HEX_CARDS } from '../data/hexRun.js';
+import {
+  HEX_CORES, HEX_RULES, HEX_HAZARDS, HEX_CARDS,
+  HEX_MUTATIONS, HEX_MUTATION_CATEGORIES, HEX_MUTATION_MAX_STACKS, getHexMutation,
+} from '../data/hexRun.js';
 import { MAPS, WEATHERS } from '../data/maps.js';
 import { getBoatWeapon } from '../data/boatWeapons.js';
 import { avatarMarkup, framedAvatarHtml } from './avatars.js';
@@ -10,11 +13,14 @@ import {
   MODE_ICON, MAP_ICON, WEATHER_ICON, BOSS_ICON, DIFF_ICON, STATUS_ICON, MOB_ICON, WEAPON_ICON,
   TOAST_ICON, CROWN, SKY_TOWER_EMOJI_ICON,
 } from './icons.js';
+import { skillIconDataUrl } from '../game/HeroSkills.js';
+import { skillIconByKey, commonIcon } from './skillIconManifest.js';
+import { GLYPH_ICONS, HEX_CATEGORY_ICONS } from './glyphIconManifest.js';
 
 // 图标总开关：改 false 一键回到原版 emoji（道具 27 件 + 其余 67 枚一起生效）
 const ART_ON = true;
 
-// 头顶飘字层（单例）：DOM 平时不建，第一次收到 floaters 才挂到 body 上
+// 头顶飘字层（单例）：首次收到飘字时挂到比赛 HUD
 const boatTexts = new BoatTexts();
 
 // UI 工具：菜单渲染 + HUD 更新
@@ -85,7 +91,7 @@ function iconizePrefix(msg, cls = 'toast-ico') {
   if (!s) return { src: '', text: '', html: '' };
   const first = [...s][0];
   const key = first.replace(/[\uFE0E\uFE0F]/g, '');
-  const src = TOAST_ICON[key];
+  const src = GLYPH_ICONS.get(key) || TOAST_ICON[key];
   if (!src) return { src: '', text: s, html: escapeHtml(s) };
   let i = first.length;
   while (i < s.length && /[\uFE0E\uFE0F]/.test(s[i])) i++;
@@ -121,8 +127,31 @@ function setTowerTxt(id, v) {
 function scrollToastHtml(msg) {
   return escapeHtml(msg).replace(/(\d+(?:\.\d+)?)/g, '<span class="gilt-num">$1</span>');
 }
+function renderInfernoTask(trial) {
+  const task = $('inferno-task');
+  if (!task || (!trial && task.hidden)) return;
+  const banner = $('toast');
+  task.hidden = !trial;
+  banner.classList.toggle('has-task', !!trial);
+  if (!trial) {
+    task.textContent = '';
+    delete task.dataset.message;
+    if (!banner.classList.contains('show')) banner.classList.remove('scroll');
+    return;
+  }
+  banner.classList.add('scroll');
+  if (task.dataset.message !== trial.text) {
+    task.dataset.message = trial.text;
+    task.innerHTML = scrollToastHtml(trial.text);
+  }
+  task.dataset.tone = trial.tone;
+  task.classList.toggle('timed', trial.meter > 0);
+  task.style.setProperty('--progress', Math.round(trial.meter * 100) + '%');
+}
+
 export function toast(msg, opts = {}) {
   const t = $('toast');
+  const message = $('toast-message');
   // 怪物模式的 HUD 提示（技能预警 / 拾取 / 减速…）统一走卷轴版式。
   // 以前只有漩涡那一条显式传了 variant:'scroll'，其余还是旧的发光大字，
   // 同一块 HUD 上两种样式并存，看起来像两套界面。
@@ -131,27 +160,28 @@ export function toast(msg, opts = {}) {
     && !hud.classList.contains('hidden')
     && hud.classList.contains('boss-mode');
   const scroll = opts?.variant === 'scroll' || (bossHud && opts?.variant !== 'plain');
-  t.classList.toggle('scroll', scroll);
+  t.classList.toggle('scroll', scroll || t.classList.contains('has-task'));
   // 开头的 emoji 换成 PNG（熔岩 / 冰霜 / 落雷…），正文照旧转义
   const pre = iconizePrefix(msg);
   if (scroll) {
-    t.innerHTML = pre.src
+    message.innerHTML = pre.src
       ? `<img class="toast-ico" src="${pre.src}" alt="" draggable="false">`
         + scrollToastHtml(pre.text)
       : scrollToastHtml(pre.text);
   } else if (pre.src) {
-    t.innerHTML = pre.html;
+    message.innerHTML = pre.html;
   } else {
-    t.textContent = pre.text;
+    message.textContent = pre.text;
   }
   t.classList.add('show');
   clearTimeout(toastTimer);
   clearTimeout(toastClassTimer);
   toastTimer = setTimeout(() => {
     t.classList.remove('show');
+    if (t.classList.contains('has-task')) message.textContent = '';
     // 等收起动画走完再摘掉卷轴样式，避免中途闪回普通提示
     toastClassTimer = setTimeout(() => {
-      if (!t.classList.contains('show')) t.classList.remove('scroll');
+      if (!t.classList.contains('show') && !t.classList.contains('has-task')) t.classList.remove('scroll');
     }, 420);
   }, scroll ? 3600 : 2500);
 }
@@ -907,7 +937,7 @@ export function renderModeList(selectedId, onSelect) {
     { id: 'boss', name: '怪物模式 · 闯关（打BOSS）' },
     // 复合值：mode 仍是 boss，main.js 按它切到 variant = 'hex'
     { id: 'boss:hex', name: '怪物模式 · 海克斯（随机招式）' },
-    { id: 'arena', name: '潮汐竞技场（1v1对战）' },
+    { id: 'arena', name: '终极竞技场 · 4 角色步战' },
     // 挑战模式（2026-11-18）：单人专属，赛道上放自己最快一圈的影子
     { id: 'challenge', name: '挑战模式 · 影子对战（单人）' },
   ];
@@ -1351,6 +1381,41 @@ export function updateFinishPanel(d) {
   }
 }
 
+// ---------- 未完赛过场小卡（DNF）----------
+// 只给本地未冲线者看；已完赛玩家保留 finish-panel + focusFinish 环绕镜头。
+export function showDnfCutscene(show, info = null) {
+  const root = $('dnf-cutscene');
+  if (!root) return;
+  root.classList.toggle('show', !!show);
+  if (!show) return;
+  if (info) {
+    const n = $('dnf-name');
+    if (n) n.textContent = info.name || '玩家';
+    const l = $('dnf-lap');
+    if (l) l.textContent = info.lap != null ? `第 ${info.lap} / ${info.finishLaps} 圈` : '—';
+    const d = $('dnf-dist');
+    if (d) d.textContent = info.remain != null ? `距终点 ${Math.max(0, Math.round(info.remain))} m` : '距终点 —';
+  }
+  const bar = $('dnf-bar');
+  if (bar) bar.style.transform = 'scaleX(0)';
+  const sec = $('dnf-seconds');
+  if (sec) sec.textContent = '';
+}
+
+export function updateDnfCutscene(t, duration, info = null) {
+  const root = $('dnf-cutscene');
+  if (!root || !root.classList.contains('show')) return;
+  const k = duration > 0 ? Math.min(1, Math.max(0, t / duration)) : 0;
+  const bar = $('dnf-bar');
+  if (bar) bar.style.transform = `scaleX(${k})`;
+  const sec = $('dnf-seconds');
+  if (sec) sec.textContent = String(Math.max(0, Math.ceil(duration - t)));
+  if (info) {
+    const d = $('dnf-dist');
+    if (d && info.remain != null) d.textContent = `距终点 ${Math.max(0, Math.round(info.remain))} m`;
+  }
+}
+
 // ---------- 速度仪表盘：整圆刻度（270° 扫角）+ 带惯性的指针 ----------
 const SPEEDO_MAX_KMH = 240;
 const SPEEDO_CX = 110;
@@ -1439,7 +1504,7 @@ function renderRankList(panel, list) {
   };
   const sig = list.map((s) => `${s.rank}:${s.name}:${s.isMe ? 1 : 0}:${s.isHost ? 1 : 0}:${s.team || ''}:${
     s.avatar ? `${s.avatar.length}${s.avatar.slice(-8)}` : ''}${s.ai ? 'a' : ''
-    }:h${(s.items || []).map((it) => it?.name || '').join(',')}:${styleSig(s)}`).join('|');
+    }:f${s.finished ? 1 : 0}:h${(s.items || []).map((it) => it?.name || '').join(',')}:${styleSig(s)}`).join('|');
   if (sig === rankListSig) return;
   rankListSig = sig;
   panel.textContent = '';
@@ -1479,6 +1544,15 @@ function renderRankList(panel, list) {
     nameTxt.textContent = s.name || '玩家';
     name.appendChild(nameTxt);
     name.insertAdjacentHTML('beforeend', badgeChips(st.badges));
+    // 名次栏「已完成」牌：任何玩家冲线后都挂，包括主机自己（2026-12-09 修）。
+    // 旧版用 `&& !s.isMe` 把自己排除，导致本地玩家完赛后左边那行看不到「已完成」；
+    // s.finished 来自 progressMap，本地/AI/联机远端三条路径都已正确置位。
+    if (s.finished) {
+      const done = document.createElement('em');
+      done.className = 'rank-finished';
+      done.textContent = '已完成';
+      name.appendChild(done);
+    }
     row.append(badge, face, name);
     // 名次栏右侧的持有道具（最多 3 件，横排）。只显示自己与同队的：
     // Game.js 已经按队伍过滤过，没资格看的玩家 items 是空数组。
@@ -1556,48 +1630,55 @@ function renderTowerExtras(d, on) {
   const defn = !!d.towerDefense;
   // 第 7 层缩圈：本层口径 = 累计里程（米）
   const shrk = !!d.towerShrink;
-  // 第 8/9/10 层：水晶攻防 / 涂地竞速 / 加冕仪式
-  const cry = !!d.towerCrystal;
-  const pnt = !!d.towerPaint;
+  // 第 8 层云端射击馆：本层口径 = 命中数
+  const drp = !!d.towerDrop;
+  // 第 9 层断桥环跑：本层口径 = 完成圈数
+  const brg = !!d.towerBridge;
+  // 第 10 层加冕仪式
   const crw = !!d.towerCrown;
   root.classList.toggle('thunder', thun);
   root.classList.toggle('shrink', shrk);
-  root.classList.toggle('crystal', cry);
-  root.classList.toggle('paint', pnt);
+  root.classList.toggle('drop', drp);
+  root.classList.toggle('bridge', brg);
   root.classList.toggle('crown', crw);
   set('th-layer', String(layer).padStart(2, '0'));
   set('th-layer-total', `/${layers}`);
   set('th-score', d.towerScore ?? 0);
   // 信息卡里的 10 段层进度：只有层号变了才重画（每帧重绘 innerHTML 会打断布局）
   const stepsEl = $('th-steps');
-  const stepsSig = `${layer}/${layers}`;
+  const settled = d.towerSettledLayers || {};
+  const stepsSig = `${layer}/${layers}/${JSON.stringify(settled)}`;
   if (stepsEl && stepsEl.dataset.sig !== stepsSig) {
     stepsEl.dataset.sig = stepsSig;
-    stepsEl.innerHTML = Array.from({ length: layers }, (_, i) =>
-      `<s class="${i < layer ? 'on' : ''}"></s>`).join('');
+    stepsEl.innerHTML = Array.from({ length: layers }, (_, i) => {
+      const score = settled[i];
+      const status = Number.isFinite(score) ? `结算 ${score} 分` : i === layer - 1 ? '进行中' : '待挑战';
+      const style = Number.isFinite(score) ? 'on' : i === layer - 1 ? 'active' : '';
+      return `<s class="${style}" aria-label="第 ${i + 1} 层 · ${status}" title="第 ${i + 1} 层 · ${status}"></s>`;
+    }).join('');
   }
   set('th-cargo', foot ? (d.towerFootGoals ?? 0)
     : dlv ? (d.towerDeliverScore ?? 0)
-      : rush ? (d.towerRushBoxes ?? 0)
+      : rush ? (d.towerRushPass ?? 0)
         : boss ? (d.towerBossDmg ?? 0)
           : thun ? (d.towerThunderMine ?? 0)
             : defn ? (d.towerDefenseKills ?? 0)
               : shrk ? `${d.towerShrinkMeters ?? 0}m`
-                : cry ? `${d.towerCrystalMine ?? 0}/3`
-                  : pnt ? `${d.towerPaintMine ?? 0}%`
+                : drp ? `${d.towerDropHits ?? 0} 中`
+                  : brg ? `${d.towerBridgeLaps ?? 0} 圈`
                     : crw ? (d.towerCrownMine ?? 0)
                       : (d.towerCargoValue ?? 0));
   const cap = $('th-cargo-cap');
   if (cap) {
     cap.textContent = foot ? 'GOAL · 本层进球'
       : dlv ? 'SEND · 本层送达'
-        : rush ? 'BOX · 本层箱子'
+        : rush ? 'PASS · 成功传球'
           : boss ? 'DMG · 本层伤害'
             : thun ? 'STRUCK · 被劈次数'
               : defn ? 'KILLS · 击杀积分'
                 : shrk ? 'DIST · 累计里程'
-                  : cry ? 'SEG · 我方耐久'
-                    : pnt ? 'PAINT · 我方覆盖率'
+                  : drp ? 'HIT · 本层命中'
+                    : brg ? 'LAP · 完成圈数'
                       : crw ? 'CROWN · 我方加冕'
                         : 'CARGO · 背包价值';
   }
@@ -1608,57 +1689,22 @@ function renderTowerExtras(d, on) {
   if (pips) {
     const raw = foot ? (d.towerFootGoals ?? 0)
       : dlv ? (d.towerDeliverScore ?? 0)
-        : rush ? (d.towerRushBoxes ?? 0)
+        : rush ? (d.towerRushPass ?? 0)
           : boss ? Math.ceil((d.towerBossHp ?? 0) * 6)
             : thun ? (d.towerThunderMine ?? 0)
               : defn ? (d.towerDefenseKills ?? 0)
                 : shrk ? Math.floor((d.towerShrinkMeters ?? 0) / 200)
-                  : cry ? (d.towerCrystalMine ?? 0)
-                    : pnt ? Math.round((d.towerPaintMine ?? 0) / 20)
+                  : drp ? Math.floor((d.towerDropPts ?? 0) / 2)
+                    : brg ? (d.towerBridgeLaps ?? 0)
                       : crw ? (d.towerCrownMine ?? 0)
                         : (d.towerCargo ?? 0);
     const n = Math.max(0, Math.min(6, raw));
     pips.innerHTML = Array.from({ length: 6 }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('');
   }
 
-  // 第 8 层：双方各 3 格耐久 + 护罩倒计时
-  const cryEl = $('th-crystal');
-  if (cryEl) {
-    cryEl.classList.toggle('hidden', !cry);
-    if (cry) {
-      const fill = (id, n) => {
-        const el = $(id);
-        if (!el) return;
-        el.innerHTML = Array.from({ length: 3 }, (_, i) =>
-          `<i class="${i < n ? 'on' : ''}"></i>`).join('');
-      };
-      fill('tc-mine', d.towerCrystalMine ?? 0);
-      fill('tc-foe', d.towerCrystalFoe ?? 0);
-      const sh = $('tc-shield');
-      if (sh) {
-        const s = d.towerCrystalShield ?? 0;
-        sh.textContent = s > 0 ? `🛡 护罩 ${s.toFixed(1)}s` : `🫧 泡泡炸弹 ×${d.towerCrystalCharges ?? 0}`;
-      }
-    }
-  }
-
-  // 第 9 层：覆盖率双色条
-  const pntEl = $('th-paint');
-  if (pntEl) {
-    pntEl.classList.toggle('hidden', !pnt);
-    if (pnt) {
-      const mine = d.towerPaintMine ?? 0;
-      const foe = d.towerPaintFoe ?? 0;
-      const total = Math.max(1, mine + foe);
-      const share = Math.round((mine / total) * 100);
-      const tm = $('tp-mine');
-      const tf = $('tp-foe');
-      if (tm) tm.style.width = `${share}%`;
-      if (tf) tf.style.width = `${100 - share}%`;
-      set('tp-mine-txt', `我方 ${mine}%`);
-      set('tp-foe-txt', `对方 ${foe}%`);
-    }
-  }
+  // 第 8/9 层已换成人物小游戏：旧的水晶 / 涂地面板永久隐藏
+  $('th-crystal')?.classList.add('hidden');
+  $('th-paint')?.classList.add('hidden');
 
   // 第 10 层：持冠者 + 加冕读条 + 双方次数
   const crwEl = $('th-crown');
@@ -1668,10 +1714,13 @@ function renderTowerExtras(d, on) {
       const holder = d.towerCrownHolder;
       const txt = $('tcrown-holder');
       if (txt) {
-        txt.textContent = holder
+        txt.textContent = d.towerCrownContested
+          ? '⚔ 加冕区争夺中 · 进度暂停'
+          : holder
           ? (d.towerCrownCarry
             ? `👑 你持冠 · 回自家加冕区（站 3 秒）`
-            : `👑 ${d.towerCrownHolderName || '对手'} 持冠 · 撞他 / 泡泡炸他`)
+            : d.towerCrownAlly ? `👑 ${d.towerCrownHolderName || '队友'} 持冠 · 护送并清场`
+              : `👑 ${d.towerCrownHolderName || '对手'} 持冠 · 撞他 / 泡泡炸他`)
           : (d.towerCrownLock > 0 ? `👑 皇冠待抢 · ${Math.ceil(d.towerCrownLock)}s` : '👑 皇冠待抢');
       }
       set('tcrown-count', `${d.towerCrownMine ?? 0} : ${d.towerCrownFoe ?? 0}`);
@@ -1683,9 +1732,35 @@ function renderTowerExtras(d, on) {
   // 阶段条：升降光柱（本轮没有收集期，开球即开启）
   const phase = $('th-phase');
   if (phase) phase.classList.toggle('open', !!d.towerUpliftOpen);
+  const note = $('th-stage-note');
+  if (note) {
+    const receipt = d.towerLayerReceipt;
+    let copy = '';
+    let kind = '';
+    if (receipt && receipt.age < 3.2 && d.towerLayerPhase !== 'round') {
+      const amount = Math.round(receipt.previousTotal + receipt.gain
+        * Math.min(1, Math.max(0, (receipt.age - .18) / .55)));
+      kind = 'receipt';
+      copy = `第 ${receipt.layer + 1} 层 +${receipt.gain} · ${d.towerReceiptTeamMode ? '队伍' : '天梯'}累计 ${amount}`;
+    } else if (d.towerLayerPhase === 'cutscene') {
+      kind = 'start';
+      copy = d.towerCutsceneLeft <= 0 ? '等待房主发令' : d.towerLayerTip;
+    } else if (d.towerStartTip) {
+      kind = 'start';
+      copy = d.towerLayerTip;
+    } else if (d.towerLayerPhase === 'travel') {
+      kind = 'travel';
+      copy = `${d.towerLayerAscending ? '上升中' : '下一层'} · ${d.towerNextLayerName || ''}`;
+    }
+    note.hidden = !copy;
+    if (note.dataset.kind !== kind) note.dataset.kind = kind;
+    if (note.textContent !== copy) note.textContent = copy || '';
+  }
   const rushLeft = Math.ceil(d.towerRushLeft ?? 0);
   const bossLeft = Math.ceil(d.towerBossLeft ?? 0);
-  setTowerTxt('th-phase-txt', d.towerLayerPhase === 'travel'
+  setTowerTxt('th-phase-txt', d.towerLayerPhase === 'done'
+    ? '本场结束 · 正在揭晓总榜'
+    : d.towerLayerPhase === 'travel'
     ? `🟦 升降门已开 · 开进去前往第 ${Math.min(10, (d.towerLayerNo || 1) + 1)} 层`
     : d.towerLayerPhase === 'cutscene'
       ? `📋 第 ${d.towerLayerNo || 1} 层规则 · ${d.towerLayerRule || ''}`
@@ -1696,7 +1771,12 @@ function renderTowerExtras(d, on) {
         : d.towerCarrier ? `🥟 包子在 ${d.towerCarrierName || '对手'}手上 · K 放泡泡炸他`
           : '🥟 包子在中央取货台 · 先去抢')
       : rush
-        ? `🎁 道具箱大乱斗 · 剩 ${Math.floor(rushLeft / 60)}:${String(rushLeft % 60).padStart(2, '0')} · 箱子 ${d.towerRushBoxes || 0} / 命中 ${d.towerRushHits || 0}`
+        ? `💣 烫手山芋 · 剩 ${Math.floor(rushLeft / 60)}:${String(rushLeft % 60).padStart(2, '0')} · 传球 ${d.towerRushPass || 0} · 被炸 ${d.towerRushBoom || 0} · ${
+          d.towerRushCarry
+            ? `🔥 炸弹在你手上 ${Math.ceil(d.towerRushFuse ?? 0)}s`
+            : d.towerRushHolder
+              ? `💣 ${d.towerRushHolderName || '对手'}持有 ${Math.ceil(d.towerRushFuse ?? 0)}s`
+              : '炸弹即将随机落到一人头上'}`
         : boss
           ? `⚡ 雷霆龙骑士${d.towerBossEnraged ? ' · 狂暴' : ''} · 剩 ${Math.floor(bossLeft / 60)}:${String(bossLeft % 60).padStart(2, '0')} · 伤害 ${d.towerBossDmg || 0}`
           : thun
@@ -1705,10 +1785,10 @@ function renderTowerExtras(d, on) {
               ? `🗡 塔防 · 剩 ${Math.floor(Math.ceil(d.towerDefenseLeft ?? 0) / 60)}:${String(Math.ceil(d.towerDefenseLeft ?? 0) % 60).padStart(2, '0')} · 第 ${d.towerDefenseWave || 0} 波 · 击杀 ${d.towerDefenseKills || 0}`
               : shrk
                 ? `🌀 缩圈 · 剩 ${Math.floor(Math.ceil(d.towerShrinkLeft ?? 0) / 60)}:${String(Math.ceil(d.towerShrinkLeft ?? 0) % 60).padStart(2, '0')} · 安全圈 ${d.towerShrinkRing || 0}m · ${d.towerShrinkMeters || 0}m`
-                : cry
-                  ? `💎 水晶攻防 · 剩 ${Math.floor(Math.ceil(d.towerCrystalLeft ?? 0) / 60)}:${String(Math.ceil(d.towerCrystalLeft ?? 0) % 60).padStart(2, '0')} · 我方 ${d.towerCrystalMine ?? 0}/3 · 对方 ${d.towerCrystalFoe ?? 0}/3 · 泡泡 ×${d.towerCrystalCharges ?? 0}`
-                  : pnt
-                    ? `🎨 涂地竞速${d.towerPaintRush ? ' · 最后 15 秒 ×2' : ''} · 剩 ${Math.floor(Math.ceil(d.towerPaintLeft ?? 0) / 60)}:${String(Math.ceil(d.towerPaintLeft ?? 0) % 60).padStart(2, '0')} · 我方 ${d.towerPaintMine ?? 0}% / 对方 ${d.towerPaintFoe ?? 0}%${d.towerPaintBreak > 0 ? ' · 断笔中' : ''}`
+                : drp
+                  ? `🎯 云端射击馆 · 剩 ${Math.floor(Math.ceil(d.towerDropLeft ?? 0) / 60)}:${String(Math.ceil(d.towerDropLeft ?? 0) % 60).padStart(2, '0')} · 命中 ${d.towerDropHits ?? 0} · 命中率 ${Math.round((d.towerDropAcc ?? 0) * 100)}% · ${d.towerDropPts ?? 0} 分`
+                  : brg
+                    ? `🏁 断桥环跑 · 剩 ${Math.floor(Math.ceil(d.towerBridgeLeft ?? 0) / 60)}:${String(Math.ceil(d.towerBridgeLeft ?? 0) % 60).padStart(2, '0')} · ${d.towerBridgeLaps ?? 0} 圈 · 下一检查点 ${(d.towerBridgeCp ?? 0) + 1}/4 · 跑动分 ${d.towerBridgePts ?? 0}`
                     : crw
                       ? `👑 加冕仪式 · 剩 ${Math.floor(Math.ceil(d.towerCrownLeft ?? 0) / 60)}:${String(Math.ceil(d.towerCrownLeft ?? 0) % 60).padStart(2, '0')} · 我方 ${d.towerCrownMine ?? 0} 次 / 对方 ${d.towerCrownFoe ?? 0} 次${d.towerCrownCarry ? ' · 你持冠' : ''}`
                       : `第 ${d.towerLayerNo || 1} 层 · ${d.towerLayerName || ''} · ${d.towerLayerRule || ''}`);
@@ -1724,13 +1804,15 @@ function renderTowerExtras(d, on) {
   const players = Array.isArray(d.towerPlayers) ? d.towerPlayers : [];
   const tail = (p) => (foot ? `${p.goals || 0}球`
     : dlv ? `${p.deliver || 0}送达`
-      : rush ? `${p.boxes || 0}箱·${p.hits || 0}中`
+      : rush ? `${p.passes || 0}传·${p.booms || 0}炸`
         : boss ? `${p.dmg || 0}伤害`
           : thun ? `${p.struck || 0}劈${p.dnf ? '·淘汰' : ''}`
             : defn ? `${p.kills || 0}杀`
               : shrk ? `${p.meters || 0}m${p.falls ? `·掉${p.falls}` : ''}`
-                : crw ? `${p.crowns || 0}冠`
-                  : `${p.cargo}货`);
+                : drp ? `${p.goods || 0}中·${p.dropPts || 0}分${p.falls ? `·掉${p.falls}` : ''}`
+                  : brg ? `${p.laps || 0}圈${p.falls ? `·掉${p.falls}` : ''}`
+                    : crw ? `${p.crowns || 0}冠`
+                      : `${p.cargo}货`);
   // 右上第一条：自己的名次条（名字 · 层数 · 本层战绩 + 总分圆标）
   const me = players.find((p) => p.me) || players[0];
   const prowTxt = $('th-prow-txt');
@@ -1769,8 +1851,8 @@ function renderTowerExtras(d, on) {
       const fn = $('tt-foe-name');
       if (mn) { mn.textContent = label(mineTeam); mn.classList.toggle('red', mineTeam === 'red'); }
       if (fn) { fn.textContent = label(foeTeam); fn.classList.toggle('red', foeTeam === 'red'); }
-      set('tt-mine', sum(mineTeam));
-      set('tt-foe', sum(foeTeam));
+      set('tt-mine', d.towerTeamScores?.[mineTeam] ?? sum(mineTeam));
+      set('tt-foe', d.towerTeamScores?.[foeTeam] ?? sum(foeTeam));
     }
   }
 
@@ -1802,7 +1884,7 @@ function renderTowerExtras(d, on) {
       : dlv
         ? 'K 放泡泡（3 秒引爆）· 背货时极速 ×0.72 且不能放泡泡'
         : rush
-          ? '撞碎道具箱拿道具 · 1/2/3 释放 · 箱子算主分，打中对手再 +1'
+          ? '开局随机一人持弹 · 撞到对手自动传出 +1 · 引信 6 秒烧完 -2 · 1/2/3 用辅助道具'
           : boss
             ? '1 发雷炮 · K 冲刺撞 BOSS 翻倍 · 红圈亮起就闪开'
             : thun
@@ -1811,10 +1893,10 @@ function renderTowerExtras(d, on) {
                 ? 'J 键开炮清怪（撞怪也能撞死）· 击杀积分最高的队伍获胜'
                 : shrk
                   ? '漂移/直线都算里程 · 圈外 1.6 秒会掉下去扣里程 · 圈缩到 16m 就停'
-                  : cry
-                    ? '撞对方水晶造成伤害 · 1 丢泡泡炸弹 · 开场 5 秒护罩'
-                    : pnt
-                      ? '船尾自动留色 · 冲刺涂更宽 · 撞人断笔 · 1 键清色'
+                  : drp
+                    ? '鼠标瞄准 · 左键/J 射击 · 星星1分/金桃2分/星核3分 · 打中炸弹 -1 并被震退 · 掉下射击台 -10'
+                    : brg
+                      ? 'WASD 跑圈 · Space 跳过缺口 · K 短冲 · 每 1/4 圈 +1 · 整圈 +2 · 掉下去 -10 回检查点'
                       : crw
                         ? '抢皇冠回自家加冕区站 3 秒 · 持冠变慢不能冲刺 · 撞他/泡泡炸他'
                         : '冲刺撞击掉货 · 把对手推下平台';
@@ -1864,6 +1946,35 @@ function renderArenaExtras(d, on) {
       track.classList.toggle('hold-foe', mine === false);
     }
   };
+
+  if (d.arenaPvp) {
+    // 大乱斗（3D ARAM）：顶部比分条 = 敌方水晶血量进度；底部 6 技能走角色技能栏。
+    // 无时间上限，唯一目标是推水晶。lane 字段缺失时（旧服务端/单人未初始化）退回击杀数。
+    if (core) core.classList.remove('kind-delivery', 'kind-ringout', 'kind-duel');
+    const lane = d.lane || null;
+    if (lane) {
+      const foeHp = Math.max(0, Math.min(1, Number(lane.nexusHpFoe) || 0));
+      const myHp = Math.max(0, Math.min(1, Number(lane.nexusHpMe) || 0));
+      // 得分显示成水晶剩余百分比，直观读"还要打掉多少"
+      setScores(Math.round(foeHp * 100), Math.round(myHp * 100));
+      // 进度条：从我方满格往敌方减少方向推进
+      setFill(0, (1 - foeHp) * 100, true);
+      if (hint) {
+        const tw = Number(lane.towersFoe) || 0;
+        const tm = Number(lane.towersMe) || 0;
+        const wave = Number(lane.wave) || 0;
+        hint.textContent = `第 ${wave} 波 · 敌塔 ${tw} / 我塔 ${tm} · 摧毁敌方水晶获胜`;
+      }
+    } else {
+      setScores(Number(d.arenaScoreMe) || 0, Number(d.arenaScoreFoe) || 0);
+      const goal = Math.max(1, Number(d.arenaKillsToWin) || 10);
+      setFill(0, Math.min(1, (Number(d.arenaScoreMe) || 0) / goal) * 100, true);
+      if (hint) hint.textContent = d.arenaObjective || '摧毁敌方水晶获胜';
+    }
+    if (skills) skills.classList.add('hidden');
+    if (block) block.classList.add('hidden');
+    return;
+  }
 
   if (kind === 'delivery') {
     // 核心位置：负数 = 我在往对方门里推（绿），正数 = 对手在推（红）
@@ -1988,6 +2099,167 @@ function renderSkillTrack(d) {
   if (aggro) aggro.classList.toggle('hidden', !d.aggroMine);
 }
 
+/**
+ * 技能图标：先查交付包的真图（/icons/skills/<mode>/<char>_<skillId>.png），
+ * 查不到才回落到 HeroSkills#skillIconDataUrl 的程序化 canvas。
+ * 分批交付期间两套会并存 —— 这是刻意的，不会出现空白格或 404。
+ */
+function heroSkillIcon(d, id) {
+  const char = d?.char || '';
+  if (!char || !id) return '';
+  return skillIconByKey(d.skillArt || 'pve', `${char}_${id}`);
+}
+
+/** 下车角色 1-6 技能栏 + 右侧独立究极大招格：真图优先，缺图走程序化 canvas。 */
+function renderHeroSkillBar(d) {
+  const bar = $('hero-skill-bar');
+  if (!bar) return;
+  const list = d.heroSkills || [];
+  if (!d.onFoot || !list.length) { bar.classList.add('hidden'); return; }
+  bar.classList.remove('hidden');
+  const ult = d.heroUlt || null;
+  const dodge = d.footDodge || null;
+  // 「堕翼禁言」：封印期间整条技能栏变灰，栏上方浮一条倒计时提示
+  const silenced = !!d.heroSilenced;
+  const silencedLeft = Number(d.heroSilencedLeft) || 0;
+  bar.classList.toggle('silenced', silenced);
+  const ultSig = ult
+    ? `${ult.id}:${ult.ready ? 1 : 0}:${ult.used ? 1 : 0}:${Math.round((ult.progress || 0) * 10)}:${ult.missing.join(',')}`
+    : 'none';
+  const dodgeSig = dodge ? `${Math.ceil(Math.max(0, dodge.cd) * 10)}:${dodge.active ? 1 : 0}` : 'none';
+  const sig = list.map((s) => `${s.id}:${Math.ceil(Math.max(0, s.cd) * 10)}`
+    + `:${s.rank || 0}:${s.learned ? 1 : 0}:${s.maxRank || ''}:${s.canLevel ? 1 : 0}:${s.mana || ''}`).join('|')
+    + '#' + ultSig + '#' + dodgeSig + '#' + (silenced ? `S${Math.ceil(silencedLeft * 10)}` : '');
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
+  const slots = list.map((s, i) => {
+    const el = document.createElement('div');
+    // 未学习（rank 0）= 整格压暗 + 名字变灰；有「↑」时才算可加点
+    const locked = s.learned === false;
+    el.className = 'hs-slot' + (s.cd > 0 ? ' cooling' : '') + (silenced ? ' disabled' : '')
+      + (locked ? ' unlearned' : '') + (s.canLevel ? ' can-level' : '');
+    const rankText = Number.isFinite(s.rank) ? `等级 ${s.rank}${s.maxRank ? `/${s.maxRank}` : ''}` : '';
+    el.title = silenced ? `${s.name} · 技能被封印`
+      : `${s.name} · ${s.tip}${rankText ? `\n${rankText}` : ''}`
+        + `${Number.isFinite(s.mana) ? ` · 消耗 ${s.mana} 法力` : ''}`
+        + (locked ? '\n未学习：点上方 ↑ 加点' : '')
+        + (s.canLevel ? '\n点上方 ↑ 或 Ctrl+数字 加点' : '');
+    const icon = heroSkillIcon(d, s.id)
+      || skillIconDataUrl({ id: s.id, color: s.color, glyph: s.glyph });
+    const cd = s.cd > 0 ? `<span class="hs-cd">${s.cd.toFixed(1)}</span>` : '';
+    const rank = Number.isFinite(s.rank) && s.rank > 0
+      ? `<span class="hs-rank">${s.rank}<i>${s.maxRank ? `/${s.maxRank}` : ''}</i></span>` : '';
+    const mana = Number.isFinite(s.mana) ? `<span class="hs-mana">${s.mana}</span>` : '';
+    // LoL 同款：可加点时技能格上方浮一个向上的金色箭头
+    const plus = s.canLevel
+      ? `<button class="hs-plus" data-skill-slot="${i + 1}" title="加 1 点">`
+        + '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.5 L10.6 7.2 H7.4 V10.5 H4.6 V7.2 H1.4 Z"/></svg>'
+        + '</button>' : '';
+    el.innerHTML = plus
+      + `<div class="hs-ico">${icon ? `<img src="${icon}" alt="">` : ''}`
+      + `<span class="hs-key">${s.key}</span>${rank}${mana}${cd}</div>`
+      + `<div class="hs-name">${s.name}</div>`;
+    return el;
+  });
+  // Shift 闪避：0.4s 无敌窗口。2026-12-08 用户要求不再夹在技能中间，固定最左。
+  if (dodge) {
+    const el = document.createElement('div');
+    el.className = 'hs-slot hs-dodge' + (dodge.active ? ' active' : '') + (dodge.cd > 0 ? ' cooling' : '');
+    el.title = 'Shift 闪避 · 0.4s 无敌\n任意方向；没按方向键就默认远离 BOSS 后撤\n冷却 1.1s';
+    const icon = commonIcon('dodge')
+      || skillIconDataUrl({ id: 'footDodge', color: 0x5ac8ff, glyph: '↯' });
+    const cd = dodge.cd > 0 ? `<span class="hs-cd">${dodge.cd.toFixed(1)}</span>` : '';
+    el.innerHTML = `<div class="hs-ico">${icon ? `<img src="${icon}" alt="">` : ''}`
+      + `<span class="hs-key">⇧</span>${cd}</div>`
+      + '<div class="hs-name">闪避</div>';
+    slots.unshift(el);
+  }
+  if (ult) {
+    const el = document.createElement('div');
+    el.className = 'hs-slot hs-ult' + (ult.ready ? ' ready' : '') + (ult.used ? ' used' : '')
+      + (silenced ? ' disabled' : '') + (ult.locked ? ' locked' : '');
+    el.title = silenced
+      ? `${ult.name} · 技能被封印`
+      : (ult.used
+        ? `${ult.name} · 本关已用`
+        : `${ult.name} · ${ult.tip}\n条件：${(ult.cond || []).join('、')}`
+          + (ult.missing?.length ? `\n当前缺少：${ult.missing.join('、')}` : '\n已就绪，按 0 释放'));
+    const icon = heroSkillIcon(d, ult.id)
+      || skillIconDataUrl({ id: ult.id, color: ult.color, glyph: ult.glyph });
+    const pct = Math.round((ult.progress || 0) * 100);
+    el.innerHTML = `<div class="hs-ico">${icon ? `<img src="${icon}" alt="">` : ''}`
+      + `<span class="hs-key">${ult.key || '0'}</span>`
+      + `<span class="hs-ult-bar"><i style="width:${pct}%"></i></span>`
+      + (ult.used ? '<span class="hs-cd">已用</span>' : '') + '</div>'
+      + `<div class="hs-name">${ult.name}</div>`;
+    slots.push(el);
+  }
+  // 封印提示条：绝对定位在技能栏上方，不占布局
+  if (silenced) {
+    const lock = document.createElement('div');
+    lock.className = 'hs-lock';
+    lock.textContent = `🔇 技能封印 · ${silencedLeft.toFixed(1)}s`;
+    slots.push(lock);
+  }
+  bar.replaceChildren(...slots);
+}
+
+/**
+ * 核心机制的提醒：屏幕四边染色 + 底部细读条。
+ * - 预警期低亮度呼吸，生效期更亮；被机制咬到时叠一次脉冲。
+ * - 不在 BOSS 战 / 没有机制时完全隐藏，不影响其它模式。
+ */
+const MECH_TINT = {
+  lavaTide: 'heat', heatWave: 'heat', thunderField: 'shock',
+  bloodWhisper: 'blood', fallenSilence: 'silence', solarScorch: 'holy',
+};
+let mechTrackSig = '';
+function renderMechFeedback(d) {
+  const edge = $('mech-edge');
+  const track = $('mech-track');
+  const m = d && d.mech ? d.mech : null;
+  if (!m) {
+    if (edge) edge.style.opacity = 0;
+    if (track) track.classList.add('hidden');
+    mechTrackSig = '';
+    return;
+  }
+  const tint = MECH_TINT[m.id] || 'shock';
+  const total = Math.max(0.001, (m.warn || 0) + (m.dur || 0));
+  const progress = Math.min(1, Math.max(0, (m.t || 0) / total));
+
+  if (edge) {
+    if (!edge.classList.contains(tint)) {
+      edge.className = tint;
+    }
+    const breathe = 0.06 + 0.04 * Math.sin(performance.now() / 220);
+    const base = m.active ? 0.22 : 0.12 + breathe;
+    const pulse = Math.min(0.4, (d.mechPulse || 0) * 0.55);
+    edge.style.opacity = Math.min(0.75, base + pulse).toFixed(2);
+  }
+
+  if (track && d.boss?.trial) {
+    track.classList.add('hidden');
+  } else if (track) {
+    track.classList.remove('hidden');
+    for (const k of ['heat', 'shock', 'blood', 'silence', 'holy']) track.classList.remove(k);
+    track.classList.add(tint);
+    track.classList.toggle('active', !!m.active);
+    const phaseText = m.active
+      ? `生效 ${Math.ceil(Math.max(0, m.left || 0))}s`
+      : `预警 ${Math.ceil(Math.max(0, (m.warn || 0) - (m.t || 0)))}s`;
+    const sig = `${tint}|${m.icon}|${m.name}|${m.active}|${phaseText}`;
+    if (sig !== mechTrackSig) {
+      mechTrackSig = sig;
+      track.querySelector('.mt-ico').textContent = m.icon || '⚠';
+      track.querySelector('.mt-name').textContent = m.name || '核心机制';
+      track.querySelector('.mt-phase').textContent = phaseText;
+    }
+    const fill = track.querySelector('.mt-bar i');
+    if (fill) fill.style.width = (progress * 100).toFixed(1) + '%';
+  }
+}
+
 /** 左下角协同合击长条：彩虹渐变进度，攒满后整条亮起并提示“两人同时按 F” */
 function renderComboBar(d) {
   const box = $('combo-bar');
@@ -2006,12 +2278,14 @@ function renderComboBar(d) {
     hintText = '已预备 · 等队友同时按 F';
   } else if (ready) {
     hintText = d.comboMateName ? `与 ${d.comboMateName} 同时按 F` : '需要队友靠近';
+  } else if (d.comboBonus) {
+    hintText = d.comboBonus;
   } else if (d.comboMateName) {
     hintText = d.comboMateCharge == null
       ? `与 ${d.comboMateName} 一起攒满`
       : `与 ${d.comboMateName} 一起攒满（队友 ${Math.round(d.comboMateCharge)}%）`;
   } else {
-    hintText = '需要队友靠近才能攒';
+    hintText = '靠近队友或完成职业贡献';
   }
   if (hint && hint.textContent !== hintText) hint.textContent = hintText;
   box.classList.toggle('ready', ready);
@@ -2077,6 +2351,26 @@ function ensureItemTip() {
   document.addEventListener('pointerdown', itemTipHide, true);
 }
 
+/**
+ * 屏幕外 BOSS 起手预警：箭头贴边指向来袭方向，距离数字保持水平。
+ * data 为 null（屏幕内 / 未起手 / 非 BOSS 模式）时直接隐藏。
+ */
+function renderBossWarn(w, isBoss) {
+  const el = $('boss-warn');
+  if (!el) return;
+  if (!isBoss || !w) { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  const pad = 26;
+  const x = Math.max(pad, Math.min(window.innerWidth - pad, w.x * window.innerWidth));
+  const y = Math.max(pad, Math.min(window.innerHeight - pad, w.y * window.innerHeight));
+  el.style.left = `${x}px`;
+  el.style.top = `${y}px`;
+  const arrow = el.querySelector('.bw-arrow');
+  if (arrow) arrow.style.transform = `rotate(${w.angle || 0}deg)`;
+  const dist = el.querySelector('.bw-dist');
+  if (dist) dist.textContent = `${w.dist || 0}m`;
+}
+
 export function updateHud(d) {
   const isBoss = d.mode === 'boss';
   // 竞技场：沿用同一套骨架，但「圈数/名次/赛道进度」全部无意义，
@@ -2085,15 +2379,18 @@ export function updateHud(d) {
   const isTower = d.mode === 'skytower';
   // boss-mode：底部重复的 BOSS 血量条、残留的 0 KM/H 都由这个类统一收掉
   const hudRoot = $('hud');
+  renderInfernoTask(isBoss ? d.boss?.trial : null);
   if (hudRoot) {
+    hudRoot.classList.toggle('race-mode', !isBoss && !isArena && !isTower);
     hudRoot.classList.toggle('boss-mode', isBoss);
     // 竞技场左下角改成宽血条（红色，数值嵌在条里），CSS 见 index.html
     hudRoot.classList.toggle('arena-mode', isArena);
     hudRoot.classList.toggle('tower-mode', isTower);
-    // 第 3 层（道具箱大乱斗）才有道具栏：tower-mode 默认把 #item-slots 整块 display:none，
+    // 第 3 层（烫手山芋）才有道具栏：tower-mode 默认把 #item-slots 整块 display:none，
     // 这里单独放行一份，并且把它抬到 DASH 条上方（两者都在底部居中，会叠在一起）
     hudRoot.classList.toggle('tower-rush', isTower && !!d.towerRush);
   }
+  renderBossWarn(d.bossWarn, isBoss);
   $('hud-speed').textContent = d.speed;
   renderDebuffs(d.debuffs);
   // HUD 常驻符号：圈数 🏁 / 计时 ⏱️ / 逆行 ⚠ / 影子 👻 全部换成 PNG。
@@ -2155,9 +2452,13 @@ export function updateHud(d) {
     renderRankList(rankPanel, list);
     rankPanel.classList.remove('hidden');
   }
-  // 竞技场显示「本局剩余时间」，不是整场 raceTime
-  $('hud-time').querySelector('.value').textContent =
-    fmtTime(isArena ? (d.arenaTimeLeft ?? 0) : isTower ? (d.towerTimeLeft ?? 0) : d.raceTime);
+  // 大乱斗不设时间上限：顶栏计时器显示 ∞；其它竞技场显示剩余时间
+  if (isArena && d.arenaPvp && d.lane) {
+    $('hud-time').querySelector('.value').textContent = '∞';
+  } else {
+    $('hud-time').querySelector('.value').textContent =
+      fmtTime(isArena ? (d.arenaTimeLeft ?? 0) : isTower ? (d.towerTimeLeft ?? 0) : d.raceTime);
+  }
   // 仪表盘只在竞速/道具模式出现，BOSS 模式维持原来的纯数字速度
   const dial = $('speedo-dial');
   if (dial) dial.classList.toggle('hidden', isBoss);
@@ -2186,11 +2487,11 @@ export function updateHud(d) {
     const total = Math.max(1, Number(d.towerTotalTime) || 60);
     $('hud-progress-bar').style.width = (Math.max(0, Math.min(1, (d.towerTimeLeft ?? total) / total)) * 100).toFixed(1) + '%';
     const ptLabel = d.towerFoot ? '进球' : d.towerDeliver ? '送达'
-      : d.towerCrystal ? '耐久' : d.towerPaint ? '覆盖率' : d.towerCrown ? '加冕' : '背包';
+      : d.towerDrop ? '命中' : d.towerBridge ? '圈数' : d.towerCrown ? '加冕' : '背包';
     const ptVal = d.towerFoot ? (d.towerFootGoals || 0)
       : d.towerDeliver ? (d.towerDeliverScore || 0)
-        : d.towerCrystal ? `${d.towerCrystalMine ?? 0}/3`
-          : d.towerPaint ? `${d.towerPaintMine ?? 0}%`
+        : d.towerDrop ? (d.towerDropHits || 0)
+          : d.towerBridge ? (d.towerBridgeLaps || 0)
             : d.towerCrown ? (d.towerCrownMine || 0)
               : (d.towerCargoValue || 0);
     $('hud-progress-text').innerHTML =
@@ -2198,6 +2499,9 @@ export function updateHud(d) {
       + `<b class="pt-num">${ptLabel} <small>${ptVal}</small></b>`;
   } else {
     $('hud-progress-bar').style.width = (d.progress * 100).toFixed(1) + '%';
+    const bar = $('hud-progress-bar').parentElement;
+    const lapCount = String(Math.max(1, Number(d.laps) || 1));
+    if (bar.style.getPropertyValue('--laps') !== lapCount) bar.style.setProperty('--laps', lapCount);
     // 参照图：左边小标签「赛道进度」，右边一个大号斜体百分比，分两段才排得出来
     $('hud-progress-text').innerHTML =
       `<span class="pt-label">赛道进度</span>`
@@ -2215,7 +2519,9 @@ export function updateHud(d) {
   }
 
   // 左上角小地图（天梯是垂直场景，赛道俯视图无意义，直接不画）
-  if (d.minimap && !isTower) drawMinimap(d.minimap, d.fireCore, d.portal, isBoss);
+  // 大乱斗：画单路俯视图（本方半场蓝 / 敌方半场红）
+  if (d.arenaMinimap) drawArenaMinimap(d.arenaMinimap);
+  else if (d.minimap && !isTower) drawMinimap(d.minimap, d.fireCore, d.portal, isBoss);
 
   // 右下彩虹条显示漂移集气进度；右上氮气框只显示已集满的氮气包（最多两格）。
   const speedEl = $('hud-speed');
@@ -2229,7 +2535,7 @@ export function updateHud(d) {
     // 道具赛拿不到氮气瓶、也集不了气，但「框」必须留着（玩家要看到这个槽存在），
     // 换成灰铁空槽的样子；拾到氮气道具开始加速时才按真实进度点亮
     nitroWrap.classList.toggle('locked', !!d.nitroLocked);
-    nitroStock.classList.remove('hidden');
+    nitroStock.classList.toggle('hidden', !!d.nitroLocked);
     const charge = Math.max(0, Math.min(1, d.nitroCharge));
     $('nitro-fill').style.width = `${(charge * 100).toFixed(1)}%`;
     // 竞速/道具：右下集气条是六格方能量格，按 0~6 点亮（最后一格可半亮）
@@ -2272,11 +2578,19 @@ export function updateHud(d) {
   }
   if (cdText) {
     cd.classList.remove('hidden');
-    cd.textContent = cdText;
-    cd.style.fontSize = cdGo ? '110px' : '130px';
-    cd.style.color = cdGo ? '#7dff8a' : '#4fd0ff';
+    // 只有数字真的变了才换文字 / 重播弹跳动画：HUD 每帧刷新，
+    // 直接每帧写 textContent 会把动画一直掐在第 0 帧。
+    if (cd.textContent !== cdText) {
+      cd.textContent = cdText;
+      cd.classList.remove('pop');
+      void cd.offsetWidth;
+      cd.classList.add('pop');
+    }
+    cd.classList.toggle('go', cdGo);
   } else {
     cd.classList.add('hidden');
+    cd.classList.remove('go', 'pop');
+    if (cd.textContent) cd.textContent = '';
   }
 
   $('wrong-way').classList.toggle('hidden', !d.wrongWay);
@@ -2363,6 +2677,13 @@ export function updateHud(d) {
       // P1 / P2 标记：1/3 血是解禁走位的阈值（血条上有对应刻度线）；
       // 破韧期间临时切成金色“破韧倒计时”，提示玩家这是输出窗口
       const phaseEl = $('boss-phase');
+      const trial = d.boss.trial;
+      if (bossHud.classList.contains('inferno') !== !!trial) {
+        bossHud.classList.toggle('inferno', !!trial);
+        bossHud.querySelectorAll('.boss-hp .dia').forEach((mark, index) => {
+          mark.style.left = (trial ? [10, 30, 50, 75][index] : 20 * (index + 1)) + '%';
+        });
+      }
       const staggerBar = $('boss-stagger');
       const staggerFill = $('boss-stagger-fill');
       const breakTip = $('boss-break-tip');
@@ -2375,8 +2696,8 @@ export function updateHud(d) {
           phaseEl.classList.add('break');
         } else {
           const p1 = (d.boss.hp ?? 0) > 1 / 3;
-          phaseEl.textContent = p1 ? 'P1 固定战场' : 'P2 狂怒';
-          phaseEl.classList.toggle('rage', !p1);
+          phaseEl.textContent = trial ? trial.name : p1 ? 'P1 固定战场' : 'P2 狂怒';
+          phaseEl.classList.toggle('rage', trial ? trial.phase >= 3 : !p1);
           phaseEl.classList.remove('break');
         }
       }
@@ -2401,34 +2722,64 @@ export function updateHud(d) {
           if (left) left.textContent = Math.max(0, d.boss.staggerLeft || 0).toFixed(1);
         }
       }
-      // BOSS 状态条：只显示当前生效的 debuff，字体保持小号，避免遮挡画面
+      // BOSS 状态条：增益（二阶段/核心机制）在前，控制/虚弱在后；
+      // 增益用 buff 样式区分，常驻增益不画倒计时。
       const debuffEl = $('boss-debuffs');
       if (debuffEl) {
-        const list = d.boss.debuffs || [];
+        const list = [...(d.boss.buffs || []), ...(d.boss.debuffs || [])];
         debuffEl.classList.toggle('hidden', list.length === 0);
         debuffEl.replaceChildren(...list.map((x) => {
           const chip = document.createElement('span');
-          chip.className = 'boss-debuff';
-          chip.innerHTML = `${iconImg(STATUS_ICON[x.key], 'bd-ico') || x.icon} ${x.label} <b>${x.left}s</b>`;
+          chip.className = 'boss-debuff' + (x.buff || x.left === null ? ' buff' : '');
+          const left = Number.isFinite(x.left) ? ` <b>${x.left.toFixed(1)}s</b>` : '';
+          chip.innerHTML = `${iconImg(STATUS_ICON[x.key], 'bd-ico') || x.icon} ${x.label}${left}`;
           return chip;
         }));
       }
       // 底部技能轨道：J 主炮 / Ctrl 氮气；左下角长条：F 协同合击
       renderSkillTrack(d);
+      renderHeroSkillBar(d);
+      // 下车阶段道具槽让位给 1-6 技能槽（CSS 兜底，避免被道具栏渲染再显示回来）。
+      $('hud')?.classList.toggle('hero-on-foot', !!d.onFoot);
       renderComboBar(d);
       // 玩家列表：本人头像大字条 + 队友缩略小条
       const list = $('player-list');
       if (list && Array.isArray(d.party) && d.party.length) {
-        const ratio = (p) => Math.max(0, Math.min(1, p.hp / (p.maxHp || 100)));
+        const ratio = (v, max) => Math.max(0, Math.min(1, (v || 0) / (max || 1)));
         const tagText = (p) => (p.alive
           ? `复活 ×${p.revives}`
           : (p.revives > 0 ? '待救援' : '出局'));
         const avatar = (p) => `<span class="pl-avatar">${avatarMarkup(p.avatar, p.ai, p.id)}</span>`;
         const aiTag = (p) => (p.ai ? '<span class="pl-tag ai">AI</span>' : '');
         const readyTag = (p) => (p.ready ? '<span class="pl-tag ok">✓ 已准备</span>' : '');
+        // QQ 幻想左上角的角色/宠物血条：上=主条（赛艇耐久，红），右下=副条（角色血，绿+小头像）。
+        // 赛艇耐久归零后两条互换位置；耐久回满自动换回。颜色/身份跟着数据走，不跟位置走。
+        const duoBar = (kind, p, r, main, shieldR = 0) => {
+          const boat = kind === 'boat';
+          const icon = boat
+            ? '<span class="duo-ico boat">艇</span>'
+            : `<span class="duo-ico face">${avatarMarkup(p.avatar, p.ai, p.id)}</span>`;
+          // 药师护盾：叠在角色血条上的第二层绿色条（宽度按护盾/护盾上限）。
+          const shield = !boat && shieldR > 0
+            ? `<b class="pl-shield" style="width:${(shieldR * 100).toFixed(0)}%"></b>`
+            : '';
+          return `<span class="duo-bar ${main ? 'duo-main' : 'duo-sub'} ${boat ? 'kind-boat' : 'kind-char'}">`
+            + icon
+            + `<span class="duo-label">${boat ? '赛艇' : '角色'}</span>`
+            + `<span class="pl-hp duo-hp"><i class="${r <= 0.35 ? 'low' : ''}" `
+            + `style="width:${(r * 100).toFixed(0)}%"></i>${shield}</span>`
+            + '</span>';
+        };
+        const duoPair = (p) => {
+          const boatR = ratio(p.vehicleHp, p.vehicleMaxHp);
+          const charR = ratio(p.hp, p.maxHp);
+          const shieldR = ratio(p.shield, p.shieldMax || (p.maxHp || 1) * 0.3);
+          const boat = duoBar('boat', p, boatR, boatR > 0);
+          const char = duoBar('char', p, charR, boatR <= 0, shieldR);
+          return boatR > 0 ? boat + char : char + boat;
+        };
         const self = d.party.find((p) => p.me) || d.party[0];
         const mates = d.party.filter((p) => p !== self);
-        const selfR = ratio(self);
         const selfCls = ['pl-self'];
         if (!self.alive) selfCls.push('down');
         if (self.ready) selfCls.push('ready');
@@ -2436,23 +2787,18 @@ export function updateHud(d) {
           + avatar(self)
           + '<div class="pl-self-body">'
           + `<div class="pl-self-top"><span class="pl-name">${self.name}</span>`
-          + `${aiTag(self)}${readyTag(self)}</div>`
-          + '<div class="pl-self-bottom">'
-          + `<span class="pl-hp"><i class="${selfR <= 0.35 ? 'low' : ''}" `
-          + `style="width:${(selfR * 100).toFixed(0)}%"></i></span>`
-          + `<span class="pl-revive">${tagText(self)}</span>`
-          + '</div></div></div>';
+          + `${aiTag(self)}${readyTag(self)}<span class="pl-revive">${tagText(self)}</span></div>`
+          + `<div class="pl-self-bottom">${duoPair(self)}</div>`
+          + '</div></div>';
         if (mates.length) {
           html += '<div class="pl-mates">' + mates.map((p) => {
-            const r = ratio(p);
             const cls = ['pl-row'];
             if (!p.alive) cls.push('down');
             if (p.ready) cls.push('ready');
             return `<div class="${cls.join(' ')}">`
               + avatar(p)
               + `<span class="pl-name">${p.name}</span>`
-              + `<span class="pl-hp"><i class="${r <= 0.35 ? 'low' : ''}" `
-              + `style="width:${(r * 100).toFixed(0)}%"></i></span>`
+              + `<span class="duo-stack">${duoPair(p)}</span>`
               + `<span class="pl-tag">${tagText(p)}</span>`
               + '</div>';
           }).join('') + '</div>';
@@ -2460,7 +2806,9 @@ export function updateHud(d) {
         // 头像里可能有玩家上传的 dataURL，整段重绘太贵：只在内容真的变了才写 DOM
         const sig = d.party.map((p) => [
           p.id, p.name, p.avatar ? `${p.avatar.length}:${p.avatar.slice(-12)}` : '',
-          p.alive ? 1 : 0, p.revives, p.ready ? 1 : 0, Math.round(ratio(p) * 50),
+          p.alive ? 1 : 0, p.revives, p.ready ? 1 : 0,
+          Math.round(ratio(p.hp, p.maxHp) * 50),
+          Math.round(ratio(p.vehicleHp, p.vehicleMaxHp) * 50),
         ].join(':')).join('|');
         if (list.dataset.sig !== sig) {
           list.dataset.sig = sig;
@@ -2471,6 +2819,8 @@ export function updateHud(d) {
     } else {
       bossHud.classList.add('hidden');
       playerHud.classList.add('hidden');
+      $('hero-skill-bar')?.classList.add('hidden');
+      $('hud')?.classList.remove('hero-on-foot');
       $('skill-track')?.classList.add('hidden');
       $('combo-bar')?.classList.add('hidden');
       $('boss-stagger')?.classList.add('hidden');
@@ -2478,6 +2828,12 @@ export function updateHud(d) {
       $('death-panel')?.classList.add('hidden');
     }
     renderHexStrip(isBoss ? d : null);
+  }
+
+  // 终极竞技场：底部 6 技能栏复用怪物模式的下车技能栏（Shift 闪避 + 1-6 + R 大招）
+  if (isArena) {
+    renderHeroSkillBar(d);
+    hudRoot?.classList.toggle('hero-on-foot', !!d.onFoot);
   }
 
   // ---------- 低血红闪 / 受击反馈 ----------
@@ -2497,6 +2853,8 @@ export function updateHud(d) {
     const alpha = Math.min(1, low + hurt * 0.85);
     hurtEl.style.opacity = alpha > 0.01 ? alpha.toFixed(2) : 0;
   }
+  // 机制提醒：屏幕边缘染色 + 底部细读条 + 被咬时的脉冲
+  renderMechFeedback(d);
 
   // ---------- 阵亡面板 ----------
   // 怪物模式：被谁打死 / 本关承伤 / 承伤排名
@@ -2516,22 +2874,38 @@ export function updateHud(d) {
 
   // 幽灵差值 / 每圈评价 / 失败归因（BOSS、竞技场没有圈速与赛道，整块收掉）
   renderAssist(d, isBoss || isArena);
+  renderVoyageStatus(d.phase === 'racing' && !isBoss && !isArena && !isTower ? d.voyageStatus : null, d.mode === 'item');
 
   // 头顶飘字（道具反馈）：只有这一条独立通道，BOSS/竞技场没有道具对抗，整块关掉。
   // 【键鼠冲突提醒】它不接 pointer-events，停在字上照样能按道具键。
   boatTexts.render(isBoss || isArena ? null : d.floaters);
 }
 
-/**
- * 幽灵车 + 中央提示条。
- *
- * 2026-11-18 重做：撞墙归因、完美起步等系统提示、每圈评价**全部并进同一条**
- * （#assist-chip）——以前归因是 56px 大 emoji + 两字，圈评是 30px 两行大字，
- * 现在统一成参考图那种斜切发光条，只换左边条与发光色区分类别。
- * 抢占与排队在 Game.#notice 里做（归因 > 系统提示 > 圈评），这里只负责画。
- * 淡出不用 CSS 动画：ttl 每帧递减，opacity = ttl / 淡出窗口 ——
- * 这样重播同一句话不会被 animation 的 restart 规则吞掉（连撞两次只会闪一次）。
- */
+function renderVoyageStatus(status, hasItems) {
+  const panel = $('voyage-status');
+  if (!panel) return;
+  panel.hidden = !status;
+  if (!status) return;
+  if (panel.dataset.map !== status.map) panel.dataset.map = status.map;
+  if (panel.dataset.tone !== status.tone) panel.dataset.tone = status.tone;
+  panel.classList.toggle('above-items', hasItems);
+
+  const fields = {
+    'vs-event': status.event,
+    'vs-sector': status.sector,
+    'vs-alert': status.alert,
+    'vs-action': status.action,
+    'vs-controls': status.controls,
+    'vs-condition': status.condition,
+    'vs-gems': String(status.gems) + '/3',
+  };
+  for (const [id, value] of Object.entries(fields)) {
+    const field = $(id);
+    if (field.textContent !== value) field.textContent = value;
+  }
+}
+
+// 排队由 Game 管理，UI 按剩余时间淡出。
 function renderAssist(d, hideAll) {
   const strip = $('ghost-strip');
   const assist = $('hud-assist');
@@ -2561,13 +2935,10 @@ function renderAssist(d, hideAll) {
   // ---- 中央提示条：归因 / 系统提示 / 圈评共用同一个槽 ----
   const n = d.notice;
   if (n && n.ttl > 0 && n.main) {
-    chip.dataset.tone = n.tone || 'blue';
+    if (chip.dataset.tone !== (n.tone || 'blue')) chip.dataset.tone = n.tone || 'blue';
     chip.style.opacity = String(Math.min(1, n.ttl / 0.22));
     const main = $('ac-main');
     if (main.textContent !== n.main) main.textContent = n.main;
-    // 加粗层：同一串字再画一遍（系统字体没有 Black 级中文），详见 index.html 的 .ac-fat
-    const fat = $('ac-fat');
-    if (fat && fat.textContent !== n.main) fat.textContent = n.main;
     const sub = $('ac-sub');
     const subText = n.sub || '';
     if (sub.textContent !== subText) sub.textContent = subText;
@@ -2582,6 +2953,18 @@ function renderDeathPanel(d, arenaDeath = null) {
   // ---- 竞技场：1v1 没有救援/队友，只回答三件事：谁打的、还剩几条命、什么时候能回去 ----
   if (arenaDeath) {
     const left = Math.ceil(arenaDeath.respawnLeft || 0);
+    // 终极竞技场（大乱斗）：被击倒 → 复活时间按死亡次数递增（6/8/10…秒），没有「沉船/命数」
+    if (d.arenaPvp) {
+      const deadIco = iconImg('uiDead', 'dt-ico');
+      $('death-title').innerHTML = left > 0
+        ? `${deadIco}角色阵亡 · ${left}s 后复活`
+        : `${deadIco}角色阵亡 · 马上复活`;
+      $('death-hit').innerHTML = `被 <b>${escHtml(arenaDeath.source || '对手')}</b> 击败`;
+      $('death-meta').innerHTML = `本局击杀 <b>${d.arenaScoreMe || 0}</b>`
+        + ` · 死亡 <b>${d.arenaDeaths || 0}</b> · 复活后 1.5s 无敌`;
+      $('death-by').innerHTML = '';
+      return;
+    }
     const ringOut = !!arenaDeath.ringOut;
     // 标题图标：出局/沉船 = 骷髅，被撞出擂台 = 沉水（🌊 → 73_st_sink PNG）
     const deadIco = iconImg('uiDead', 'dt-ico');
@@ -2625,6 +3008,120 @@ function renderDeathPanel(d, arenaDeath = null) {
         + `<td class="num">${Math.round(r.dmg)}</td></tr>`).join('')
       + '</tbody></table>'
     : '';
+}
+
+// ---------- 全员团队大招 · 居中觉醒卡片过场 ----------
+// 屏幕正中竖排「每位参与者一张角色卡」：几人释放就几张卡（插画裁左侧角色区 + 大招名 + 玩家名）。
+// 不做上下黑边、不做大招那种横幅切片；只给背景加轻微模糊，卡片直接插进来。
+// 纯 DOM/CSS 叠层，不占 WebGL；重复触发先清旧节点。
+const TEAM_ULT_CARD = {
+  girl01: { src: '/ui/ultimate/avatar_girl01.png', ult: '雷狱一闪', theme: 'fire', hero: '女剑士' },
+  boy01: { src: '/ui/ultimate/avatar_boy01.png', ult: '陨星贯日', theme: 'ice', hero: '男弓手' },
+  yaoshi01: { src: '/ui/ultimate/avatar_yaoshi01.png', ult: '万华回生', theme: 'heal', hero: '药师' },
+  shushi01: { src: '/ui/ultimate/avatar_shushi01.png', ult: '血月龙卷', theme: 'poison', hero: '紫瞳' },
+};
+let teamUltTimer = null;
+export function showTeamUltCutscene(data) {
+  const old = $('team-ult-cutscene');
+  if (old) old.remove();
+  if (teamUltTimer) { clearTimeout(teamUltTimer); teamUltTimer = null; }
+  if (!data) return;
+  const dur = Math.max(0.6, Number(data.dur) || 3.0);
+  const raw = Array.isArray(data.cards) && data.cards.length
+    ? data.cards
+    : (Array.isArray(data.names) ? data.names.map((n) => ({ name: n, characterId: '' })) : []);
+  // 每人一张卡；角色 ID 识别不出时给一张中性卡（仍是参与者名字，不丢人）。
+  const cards = raw.map((c, i) => {
+    const cid = c?.characterId || '';
+    const art = TEAM_ULT_CARD[cid];
+    const name = escHtml(c?.name || '队友');
+    if (!art) {
+      return `<div class="tu-card tu-card-plain" style="--tu-i:${i}">
+        <div class="tu-card-art tu-card-art-plain"></div>
+        <div class="tu-card-meta"><span class="tu-card-ult">全员协同</span><span class="tu-card-name">${name}</span></div>
+      </div>`;
+    }
+    return `<div class="tu-card" data-theme="${art.theme}" style="--tu-i:${i}">
+      <div class="tu-card-art"><img src="${art.src}" alt="${art.hero}" draggable="false"></div>
+      <div class="tu-card-meta">
+        <span class="tu-card-hero">${art.hero}</span>
+        <span class="tu-card-ult">${art.ult}</span>
+        <span class="tu-card-name">${name}</span>
+      </div>
+    </div>`;
+  }).join('');
+  const el = document.createElement('div');
+  el.id = 'team-ult-cutscene';
+  el.className = 'tu-root';
+  el.innerHTML = `
+    <div class="tu-inner">
+      <div class="tu-kicker">TEAM AWAKENING · 全员协同</div>
+      <div class="tu-cards">${cards}</div>
+    </div>`;
+  (document.body || document.documentElement).appendChild(el);
+  teamUltTimer = setTimeout(() => {
+    const node = $('team-ult-cutscene');
+    if (node) node.remove();
+    teamUltTimer = null;
+  }, Math.ceil(dur * 1000) + 120);
+}
+
+// ---------- 四角色究极大招 · 觉醒横幅插入框 ----------
+// 左侧头像直接取自角色对应的插画，右侧大字用 HeroSkills.js 里的真实大招名。
+// 时间轴照着用户给的 HTML 演示：压暗/黑边 → 闪光 → 横幅左推入 → 微抖 → 扫光 → 保持 → 退场。
+const HERO_ULT_ART = {
+  girl01: { src: '/ui/ultimate/ult_girl.jpg', theme: 'fire' },
+  boy01: { src: '/ui/ultimate/ult_boy.jpg', theme: 'ice' },
+  yaoshi01: { src: '/ui/ultimate/ult_yaoshi.jpg', theme: 'heal' },
+  shushi01: { src: '/ui/ultimate/ult_shushi.jpg', theme: 'poison' },
+  // 磐盾「铁壁擎天」：用户 2026-12-14 发来的金色重甲横幅（角色 + 书法字），
+  // 用 gold 主题让 kicker/描边/扫光跟素材的金光一致。
+  tank01: { src: '/ui/ultimate/ult_tank.webp', theme: 'gold' },
+};
+let heroUltToken = 0;
+let heroUltTimer = null;
+
+export function showHeroUltCutscene(data) {
+  const old = $('hero-ult-cutscene');
+  if (old) old.remove();
+  if (heroUltTimer) { clearTimeout(heroUltTimer); heroUltTimer = null; }
+  const art = HERO_ULT_ART[data?.characterId];
+  if (!art) return;
+  const my = ++heroUltToken;
+  // 横幅 1.3s 先扫入再淡出；技能本体由 BossMode 时间轴在 castAt 起手，一直持续到 skillDur。
+  // 两者拆开：不能让横幅、刀光、骨骼动作在同一帧一起消失。
+  const bannerDur = Math.max(0.8, Number(data?.dur) || 1.3);
+  const castAt = Math.max(0, Number(data?.castAt) || 0);
+  const skillDur = Math.max(bannerDur, Number(data?.skillDur) || bannerDur + 1.1);
+  const name = escHtml(data?.name || '究极释放');
+  const el = document.createElement('div');
+  el.id = 'hero-ult-cutscene';
+  el.className = 'hu-root';
+  el.dataset.theme = art.theme;
+  el.dataset.castAt = String(castAt);
+  el.dataset.skillDur = String(skillDur);
+  el.style.setProperty('--hu-banner-dur', `${bannerDur}s`);
+  el.innerHTML = `
+    <div class="hu-dim"></div>
+    <div class="hu-lb hu-lb-top"></div><div class="hu-lb hu-lb-bottom"></div>
+    <div class="hu-flash"></div>
+    <div class="hu-banner">
+      <img class="hu-art" src="${art.src}" alt="究极大招" draggable="false">
+      <div class="hu-cover">
+        <div class="hu-copy">
+          <div class="hu-kicker">ULTIMATE AWAKENING · 究极释放</div>
+          <div class="hu-title">${name}</div>
+        </div>
+      </div>
+      <div class="hu-edge"></div><div class="hu-sheen"></div>
+    </div>`;
+  (document.body || document.documentElement).appendChild(el);
+  heroUltTimer = setTimeout(() => {
+    if (my !== heroUltToken) return;
+    const node = $('hero-ult-cutscene');
+    if (node) node.remove();
+    heroUltTimer = null;
+  }, Math.ceil(bannerDur * 1000) + 80);
 }
 
 // ---------- 怪物模式：过场 / 关卡结算 / 终局 ----------
@@ -2734,10 +3231,18 @@ function rankTableHtml(rows, valueKey, label, neon = false) {
     + '</tbody></table>';
 }
 
-/** 双榜（左输出 / 右承伤）：终局与阶段结算共用 */
+/** 双榜（左输出 / 右承伤）：终局与阶段结算共用；有治疗/救援时追加两榜 */
 function bossTablesHtml(data, neon = false) {
-  return `<div class="be-table"><h4>输出排名</h4>${rankTableHtml(data.damage, 'dmg', '伤害', neon)}</div>`
+  let html = `<div class="be-table"><h4>输出排名</h4>${rankTableHtml(data.damage, 'dmg', '伤害', neon)}</div>`
     + `<div class="be-table"><h4>承伤排名</h4>${rankTableHtml(data.taken, 'taken', '承伤', neon)}</div>`;
+  // 2026-12-13：治疗 / 救援只在真的有数据时出现，避免终局面板多出两张空表
+  if ((data.heal || []).some((r) => (r.heal || 0) > 0)) {
+    html += `<div class="be-table"><h4>治疗排名</h4>${rankTableHtml(data.heal, 'heal', '治疗', neon)}</div>`;
+  }
+  if ((data.rescue || []).some((r) => (r.rescue || 0) > 0)) {
+    html += `<div class="be-table"><h4>救援排名</h4>${rankTableHtml(data.rescue, 'rescue', '救援', neon)}</div>`;
+  }
+  return html;
 }
 
 /** 伤害来源竖列（终局左栏）：每条一行，数值右对齐不压名字 */
@@ -2767,6 +3272,10 @@ export function showBossStageResult(data) {
   const wiped = !!data.wiped;
   const totalDmg = (data.damage || []).reduce((sum, d) => sum + (d.dmg || 0), 0);
   const totalTaken = (data.taken || []).reduce((sum, d) => sum + (d.taken || 0), 0);
+  const totalHeal = (data.heal || []).reduce((sum, d) => sum + (d.heal || 0), 0);
+  const totalRescue = (data.rescue || []).reduce((sum, d) => sum + (d.rescue || 0), 0);
+  // MVP：只用当前阶段的输出/治疗/救援/承伤粗排，展示在标题行
+  const mvpLine = data.mvp ? ` · MVP ${escHtml(data.mvp.name)}${data.mvp.me ? '（你）' : ''}` : '';
   const unit = data.layer ? '层' : '关';
   $('br-head').textContent = wiped
     ? `第 ${data.stage} ${unit} · 全队阵亡`
@@ -2775,8 +3284,10 @@ export function showBossStageResult(data) {
   $('br-stats').textContent = wiped
     ? `全队阵亡 · 本层坚持 ${fmtTime(data.elapsed)}`
       + ` · 阶段总伤害 ${Math.round(totalDmg)} · 阶段总承伤 ${Math.round(totalTaken)}`
+      + ` · 治疗 ${Math.round(totalHeal)} · 救援 ${totalRescue} 次${mvpLine}`
     : `用时 ${fmtTime(data.elapsed)}`
-      + ` · 阶段总伤害 ${Math.round(totalDmg)} · 阶段总承伤 ${Math.round(totalTaken)}`;
+      + ` · 阶段总伤害 ${Math.round(totalDmg)} · 阶段总承伤 ${Math.round(totalTaken)}`
+      + ` · 治疗 ${Math.round(totalHeal)} · 救援 ${totalRescue} 次${mvpLine}`;
   $('br-tables').innerHTML = `<div class="be-tables">${bossTablesHtml(data, true)}</div>`;
   $('br-src').innerHTML = bossSourceLine(data);
   el.classList.toggle('wipe', wiped);
@@ -2869,6 +3380,18 @@ function hexBuildBody(hex) {
   }
   const cards = hexCardText(hex.cards) || '暂无';
   rows.push(`<div><span class="hb-k">已选卡牌（${(hex.cards || []).length}）</span>${cards}</div>`);
+  if (hex.mutations?.length) {
+    const muts = hex.mutations.map((m) => {
+      const cat = HEX_MUTATION_CATEGORIES[m.category]?.name || '变异';
+      const unit = String(m.unit || '');
+      const val = unit.includes('%')
+        ? `${Math.round((m.tier || 0) * 100)}${unit}`
+        : `${String((m.tier || 0).toFixed(2)).replace(/\.?0+$/, '')}${unit}`;
+      return `<span class="hb-hz" data-tip="${escHtml(`${cat} · ${m.stacks}/${m.max} 层 · 当前 ${val}`)}">`
+        + `${hexIco(m.icon)} ${escHtml(m.name)} ×${m.stacks}</span>`;
+    }).join(' · ');
+    rows.push(`<div><span class="hb-k">技能变异（${hex.mutations.length}）</span>${muts}</div>`);
+  }
   rows.push(`<div><span class="hb-k">seed</span>${(hex.seed >>> 0).toString(16).toUpperCase()}</div>`);
   return rows.join('');
 }
@@ -3021,6 +3544,8 @@ export function showHexEndless(data) {
     if (pvEl) pvEl.innerHTML = hexPreviewHtml(pv);
     $('he-go').disabled = !canPick;
     $('he-stop').disabled = !canPick;
+    const riskBtn = $('he-risk');
+    if (riskBtn) riskBtn.disabled = !canPick;
   }
   el.classList.remove('hidden');
 }
@@ -3095,8 +3620,8 @@ export function showArenaEnd(d) {
     gradeWhenLost: score,
     lines: [
       `对手：${d.foeName || '对手'}`,
-      `比分 ${score}（先到 ${d.rounds || 3} 分获胜）`,
-      won ? '回大厅换艘艇，再来一场' : '回大厅换个打法试试',
+      `击杀比分 ${score}（先到 ${d.rounds || 10} 杀获胜）`,
+      won ? '回大厅换个角色，再来一场' : '回大厅换个打法试试',
     ],
   });
 }
@@ -3211,7 +3736,7 @@ export function showSkyTowerEnd(d) {
   $('tr-board').innerHTML = (teamMode ? '<div class="tr-board-cap">个人排名（全员）</div>' : '')
     + trRowsHtml(scores, { meId: myId, showFalls: true });
 
-  const pts = me?.layerPts || {};
+  const pts = (teamMode ? myTeamRow?.layerPts : me?.layerPts) || {};
   let bestLayer = -1, bestPts = 0;
   for (const [layer, v] of Object.entries(pts)) {
     if ((Number(v) || 0) > bestPts) { bestPts = Number(v); bestLayer = Number(layer); }
@@ -3219,11 +3744,18 @@ export function showSkyTowerEnd(d) {
   const myFalls = Number(me?.falls) || 0;
   const myWins = Number(me?.layerWins) || 0;
   const timeText = fmtTime(Math.max(0, Number(d.elapsed) || 0));
+  const contributionLabels = {
+    goals: '进球', assists: '助攻', deliveries: '送达', intercepts: '拦截', defenseAssists: '塔防协攻',
+    passes: '传弹', crowns: '加冕',
+  };
+  const contributionText = Object.entries(contributionLabels)
+    .filter(([key]) => me?.contributions?.[key] > 0)
+    .map(([key, label]) => label + ' ' + me.contributions[key])
+    .join(' · ');
   const cells = teamMode ? [
-    { label: '队伍积分最多', tone: 't-sky', value: myTeamRow?.topPlayer
-      ? `${labelTeam(myTeamRow.team)} · ${myTeamRow.topPlayer.name} ${myTeamRow.topPlayer.score} 分` : '暂无记录' },
+    { label: '我的团队贡献', tone: 't-sky', value: contributionText || '本场无记录' },
     { label: '队伍 / 个人掉落', tone: 't-lemon', value: `${myTeamRow?.falls || 0} 次 · 我 ${myFalls} 次` },
-    { label: '用时 / 层第一', tone: 't-berry', value: `${timeText} · 我 ${myWins} 次` },
+    { label: '用时 / 队伍层第一', tone: 't-berry', value: `${timeText} · ${myTeamRow?.wins || 0} 次` },
   ] : [
     { label: '各层得分明细', tone: 't-sky', value: bestLayer >= 0
       ? `最高第 ${bestLayer + 1} 层 +${bestPts} 分` : '暂无记录' },
@@ -3292,6 +3824,91 @@ const MEDALS = [
   iconImg('uiMedalBronze', 'medal-ico') || '🥉',
 ];
 
+// ---------- 大乱斗单路小地图 ----------
+// 上半屏（+z）= 敌方红区，下半屏（-z）= 本方蓝区；
+// 玩家可按 myTeam 翻转上下，保证「我在下方」的直觉。
+function drawArenaMinimap(mm) {
+  const cv = $('minimap');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  if (!ctx) return;
+  const S = cv.width; // 200
+  const PAD = 8;
+  ctx.clearRect(0, 0, S, S);
+  const half = mm.half || 44;
+  const toX = (x) => S / 2 + x / half * (S / 2 - PAD);
+  // myTeam=0(蓝) → -z 在下方；myTeam=1(红) → 翻转，+z 在下方
+  const flip = mm.myTeam === 1 ? -1 : 1;
+  const toY = (z) => S / 2 + (z * flip) / half * (S / 2 - PAD);
+
+  // 底板
+  ctx.fillStyle = 'rgba(10,18,30,0.9)';
+  ctx.fillRect(0, 0, S, S);
+  // 本方半场（蓝，下方）/ 敌方半场（红，上方）
+  const grad = ctx.createLinearGradient(0, 0, 0, S);
+  grad.addColorStop(0, 'rgba(180,50,44,0.45)');   // 上=敌
+  grad.addColorStop(0.5, 'rgba(30,40,56,0.35)');
+  grad.addColorStop(1, 'rgba(50,110,210,0.45)');  // 下=我
+  ctx.fillStyle = grad;
+  ctx.fillRect(PAD, PAD, S - PAD * 2, S - PAD * 2);
+
+  // 单路（竖直石桥）
+  ctx.strokeStyle = 'rgba(200,220,240,0.25)';
+  ctx.lineWidth = 14;
+  ctx.beginPath();
+  ctx.moveTo(S / 2, toY(-half));
+  ctx.lineTo(S / 2, toY(half));
+  ctx.stroke();
+
+  // 草丛：小地图上也画成 LOL 的绿色灌木块，方便找掩体
+  for (const b of (mm.brush || [])) {
+    ctx.beginPath();
+    ctx.arc(toX(b.x), toY(b.z), (b.r || 3) / half * (S / 2 - PAD), 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(90,190,140,0.30)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(150,235,190,0.42)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // 中线与外框
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(PAD, S / 2); ctx.lineTo(S - PAD, S / 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(160,200,240,0.5)';
+  ctx.strokeRect(PAD, PAD, S - PAD * 2, S - PAD * 2);
+
+  // 塔 / 水晶
+  for (const t of (mm.towers || [])) {
+    ctx.fillStyle = t.alive ? (t.team === 1 ? '#ff6a5a' : '#6cb6ff') : 'rgba(120,130,140,0.5)';
+    ctx.fillRect(toX(t.x) - 3, toY(t.z) - 3, 6, 6);
+  }
+  for (const n of (mm.nexus || [])) {
+    ctx.save();
+    ctx.translate(toX(n.x), toY(n.z));
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = n.alive ? (n.team === 1 ? '#ff5a4a' : '#5aa8ff') : 'rgba(100,110,120,0.5)';
+    ctx.fillRect(-5, -5, 10, 10);
+    ctx.restore();
+  }
+  // 小兵（小点）
+  for (const m of (mm.minions || [])) {
+    ctx.fillStyle = m.team === 1 ? 'rgba(255,140,120,0.85)' : 'rgba(130,190,255,0.85)';
+    ctx.fillRect(toX(m.x) - 1.5, toY(m.z) - 1.5, 3, 3);
+  }
+  // 玩家头像点：自己最大最亮
+  for (const p of (mm.players || [])) {
+    if (!p.alive) continue;
+    ctx.beginPath();
+    ctx.arc(toX(p.x), toY(p.z), p.me ? 5 : 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = p.team === 1 ? '#ff7a68' : '#8fd0ff';
+    ctx.fill();
+    ctx.strokeStyle = p.me ? '#fff' : 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = p.me ? 2 : 1;
+    ctx.stroke();
+  }
+}
+
 // ---------- 左上角小地图 ----------
 const minimapState = {
   canvas: null, ctx: null, scale: 1, ox: 0, oy: 0, ready: false, gates: null,
@@ -3337,13 +3954,13 @@ function drawMinimap(mm, fireCore = null, portal = null, warm = false) {
       meStroke: 'rgba(13, 12, 10, 0.85)',
     }
     : {
-      track: '#2AF0D0',
+      track: '#fff9e8',
       trackGlow: 'rgba(42, 240, 208, 0.9)',
       gate: 'rgba(160, 200, 230, 0.6)',
       arrow: '#C9FF5A',
       arrowGlow: 'rgba(200, 255, 90, 0.9)',
-      meArrow: '#4fd0ff',
-      meStroke: '#ffffff',
+      meArrow: '#ff482b',
+      meStroke: '#fff9e8',
     };
   if (
     !minimapState.ready ||
@@ -3367,12 +3984,19 @@ function drawMinimap(mm, fireCore = null, portal = null, warm = false) {
     else ctx.lineTo(px, py);
   });
   ctx.closePath();
-  // 路线：发光主色，带柔和光晕（怪物模式是暖金，其余是青绿）
+  // 竞速使用深色描边，保证白色航线在天空和浪花上清晰可见。
   ctx.save();
-  ctx.shadowColor = C.trackGlow;
-  ctx.shadowBlur = 8;
+  if (warm) {
+    ctx.shadowColor = C.trackGlow;
+    ctx.shadowBlur = 8;
+  } else {
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#19192f';
+    ctx.lineWidth = 9;
+    ctx.stroke();
+  }
   ctx.strokeStyle = C.track;
-  ctx.lineWidth = 2.6;
+  ctx.lineWidth = warm ? 2.6 : 5;
   ctx.stroke();
   ctx.restore();
 
@@ -3470,6 +4094,13 @@ function drawMinimap(mm, fireCore = null, portal = null, warm = false) {
 
     ctx.save();
     ctx.translate(toX(me.x), toY(me.z));
+    if (!warm) {
+      ctx.fillStyle = '#19192f';
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.scale(1.55, 1.55);
+    }
     ctx.rotate(-me.heading);
     // 朝 +Z（画布下方）的箭头
     ctx.beginPath();
@@ -3505,6 +4136,12 @@ export function renderPodiumBoard(data) {
     if (data.subHtml) s.innerHTML = data.subHtml;
     else s.textContent = data.sub || '';
   }
+  // 组队单局比分：独立大字横条。个人赛 / 终局（已有队伍排名表）不显示。
+  const teamScore = $('podium-board-team');
+  if (teamScore) {
+    teamScore.classList.toggle('hidden', !data.teamScoreHtml);
+    if (data.teamScoreHtml) teamScore.innerHTML = data.teamScoreHtml;
+  }
   const body = $('podium-board-body');
   if (!body) return;
   const grid = data.grid || '46px 1fr 108px 96px 84px 62px';
@@ -3539,6 +4176,10 @@ export function renderResults(containerId, results, myId, opts = {}) {
     const pts = opts.showPoints && r.points != null
       ? `<span class="nr-score">+${r.points}<i>总 ${r.totalScore ?? 0}</i></span>`
       : '';
+    // 道具赛分项：命中 / 防御成功 / 被击
+    const itemStat = opts.showItemStats
+      ? `<span class="nr-itemstat"><b>${r.hit || 0}</b><i>${r.defend || 0}</i><em>${r.taken || 0}</em></span>`
+      : '';
     return `<div class="nr-row${r.id === myId ? ' me' : ''}">
       <span class="nr-medal">${medal}</span>
       <span class="nr-name">${dot}${r.style?.titleImg
@@ -3548,6 +4189,7 @@ export function renderResults(containerId, results, myId, opts = {}) {
       <span class="nr-val">${time}</span>
       <span class="nr-val">${best}</span>
       ${pts}
+      ${itemStat}
     </div>`;
   }).join('');
 }
@@ -3567,9 +4209,33 @@ export function showHexCards(info, onPick, onAction) {
     return;
   }
   const isCore = info.kind === 'core';
-  const defs = isCore ? HEX_CORES : HEX_CARDS;
+  // 三选一现在混排普通海克斯卡与技能变异卡，回查时两张表都要认
+  const defs = isCore ? HEX_CORES : [...HEX_CARDS, ...HEX_MUTATIONS];
   const cards = (info.cards || []).map((id) => defs.find((d) => d.id === id)).filter(Boolean);
-  const RARITY_NAME = { white: '白卡', blue: '蓝卡', gold: '金卡' };
+  const RARITY_NAME = { white: '白卡', blue: '蓝卡', gold: '金卡', mutation: '技能变异' };
+  const stacks = info.stacks || {};
+  // 底部 chips：本局生效的环境联动 + 已拿到的变异流派
+  const chips = [];
+  for (const s of info.synergies || []) {
+    chips.push(`<span class="hc-chip">${hexIco(s.icon)}${escHtml(s.name)}</span>`);
+  }
+  if (!isCore) {
+    const catCount = {};
+    for (const m of HEX_MUTATIONS) {
+      const n = stacks[m.id] || 0;
+      if (n > 0) catCount[m.category] = (catCount[m.category] || 0) + n;
+    }
+    for (const [key, n] of Object.entries(catCount)) {
+      const cat = HEX_MUTATION_CATEGORIES[key];
+      if (cat) {
+        const art = HEX_CATEGORY_ICONS.get(key);
+        const mark = art
+          ? `<img src="${art}" alt="" style="width:1em;height:1em;object-fit:contain;vertical-align:-2px">`
+          : cat.glyph;
+        chips.push(`<span class="hc-chip hc-chip-mut" style="--c:${cat.color}">${mark} ${escHtml(cat.name)} ×${n}</span>`);
+      }
+    }
+  }
   // 底部两枚铜章：左星章（危险/稀有度语汇）、右罗盘（海克斯语汇），都用新画的同风格图
   const SEAL_L = '/icons/hex/starRating.png';
   const SEAL_R = '/icons/hex/starCompass.png';
@@ -3579,16 +4245,33 @@ export function showHexCards(info, onPick, onAction) {
       <div class="hex-cards-head">${isCore ? '选择本局海克斯核心' : `第 ${info.stage} 关通关 · 三选一`}</div>
       <div class="hex-cards-row">
         ${cards.map((d) => {
-          const rar = d.rarity || 'core';
+          const isMut = !!getHexMutation(d.id);
+          const rar = isMut ? 'mutation' : (d.rarity || 'core');
+          const cat = isMut ? HEX_MUTATION_CATEGORIES[d.category] : null;
+          const have = Math.max(0, stacks[d.id] || 0);
+          const layers = Math.min(HEX_MUTATION_MAX_STACKS, have);
+          const sameCat = isMut
+            ? HEX_MUTATIONS
+              .filter((x) => x.category === d.category && x.id !== d.id && (stacks[x.id] || 0) > 0)
+              .map((x) => x.name)
+            : [];
+          const tags = [];
+          if (sameCat.length) tags.push(`与「${sameCat.join('、')}」联动`);
+          if (have > 0) tags.push(`已叠 ${have}/${isMut ? HEX_MUTATION_MAX_STACKS : 3} 层`);
+          const layerHtml = Array.from({ length: layers }, (_, i) =>
+            `<i class="hc-stack-layer" style="--i:${layers - i}" aria-hidden="true"></i>`).join('');
           return `
-          <button class="hex-card ${rar}" data-id="${d.id}"${info.allowPick === false ? ' disabled' : ''} type="button">
+          <button class="hex-card ${rar}${isMut ? ` ${d.category}` : ''}" data-id="${d.id}"${info.allowPick === false ? ' disabled' : ''} type="button">
+            ${layerHtml}
             <span class="hc-frame">
               <span class="hc-gem" aria-hidden="true"></span>
               <span class="hc-art"><img src="/icons/${d.icon}" alt="" draggable="false"></span>
               <span class="hc-scroll">
                 <b class="hc-name">${escHtml(d.name)}</b>
-                <span class="hc-desc">${escHtml(d.desc)}</span>
-                <em class="hc-kind">海克斯 · ${isCore ? '本局核心' : (RARITY_NAME[rar] || '卡牌')}</em>
+                <span class="hc-desc">${escHtml(d.desc)}${d.descFoot ? `<br>${escHtml(d.descFoot)}` : ''}</span>
+                ${tags.length ? `<em class="hc-syn">${escHtml(tags.join(' · '))}</em>` : ''}
+                <em class="hc-kind">${isMut ? `技能变异 · ${cat?.name || ''} · 第 ${Math.min(have + 1, HEX_MUTATION_MAX_STACKS)} 层`
+                  : `海克斯 · ${isCore ? '本局核心' : (RARITY_NAME[rar] || '卡牌')}${d.descFoot ? '' : ' · 仅赛艇'}`}</em>
               </span>
               <span class="hc-seal hc-seal-l" aria-hidden="true"><img src="${SEAL_L}" alt=""></span>
               <span class="hc-seal hc-seal-r" aria-hidden="true"><img src="${SEAL_R}" alt=""></span>
@@ -3596,6 +4279,7 @@ export function showHexCards(info, onPick, onAction) {
           </button>`;
         }).join('')}
       </div>
+      ${chips.length ? `<div class="hc-chips">${chips.join('')}</div>` : ''}
       <div class="hex-cards-foot">
         ${info.timeout ? `超时自动拿第一张 · 关卡倒计时会等你选完再走` : ''}${info.allowPick === false ? ' · 等待房主选择' : ''}${info.kind === 'card' && info.teamShared ? ' · 全队共享这张卡' : ''}
         ${info.extra?.reroll ? `<button class="hex-extra-btn" data-act="reroll" type="button">${hexIco('hex/reroll.png')}重掷（每局 1 次）</button>` : ''}

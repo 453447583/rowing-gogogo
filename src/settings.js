@@ -16,7 +16,7 @@ const KEY = 'rr-settings-v1';
 
 /** 默认值。新增设置项一律加在这里，读档时会用默认值补齐。 */
 export const SETTINGS_DEFAULTS = {
-  version: 3,
+  version: 4,
 
   // ---- 画面 ----
   quality: 'high',      // low | medium | high（引擎自带的三档）
@@ -36,6 +36,11 @@ export const SETTINGS_DEFAULTS = {
   // ---- 界面 ----
   hudScale: 1,          // HUD 文字/图标缩放 0.8~1.4
   uiScale: 1,           // 弹窗/对话框缩放 0.85~1.25
+  highContrast: false,  // 提升通用界面文字与边框对比度
+  itemWarningsAudio: true, // 道具来袭预警音
+  itemTextHints: true,  // 自己的道具使用/命中飘字
+  reduceItemFlash: false,
+  showLatency: true,
 
   // ---- 驾驶辅助（2026-11-18）----
   // 只留「每圈评价 / 失败归因」两项：它们是所有模式通用的即时反馈。
@@ -146,6 +151,10 @@ export class SettingsStore extends EventTarget {
       // 玩家自己调过的值保留，别把追求帧率的人硬拉回高负载。
       if (Number(saved.renderScale) === 1) this.data.renderScale = SETTINGS_DEFAULTS.renderScale;
       this.data.version = 3;
+      this.save();
+    }
+    if (v < 4) {
+      this.data.version = 4;
       this.save();
     }
   }

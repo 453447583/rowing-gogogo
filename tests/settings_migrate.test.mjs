@@ -44,8 +44,8 @@ const fresh = async () => import(`../src/settings.js?case=${++n}`);
     assert.equal(settings.get('volMaster'), 0.3);
     assert.equal(settings.get('hudScale'), 1.2);
   });
-  check('迁移后版本号写回 3 并落盘', () => {
-    assert.equal(JSON.parse(map.get(KEY)).version, 3);
+  check('迁移后版本号写回 4 并落盘', () => {
+    assert.equal(JSON.parse(map.get(KEY)).version, 4);
   });
   check('落盘内容里已经没有幽灵键（下次保存彻底清掉）', () => {
     settings.save();
@@ -59,8 +59,8 @@ const fresh = async () => import(`../src/settings.js?case=${++n}`);
 {
   const map = withStore({ version: 2, lapReview: false, ghost: true, renderScale: 1 });
   const { settings } = await fresh();
-  check('v2 存档迁移到 v3 并落盘', () => {
-    assert.equal(JSON.parse(map.get(KEY)).version, 3);
+  check('v2 存档迁移到 v4 并落盘', () => {
+    assert.equal(JSON.parse(map.get(KEY)).version, 4);
   });
   check('旧默认渲染分辨率 100% 被抬到 125%', () => {
     assert.equal(settings.get('renderScale'), 1.25);

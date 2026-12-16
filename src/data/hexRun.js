@@ -22,11 +22,17 @@ export const HEX_START_BOSS_SLOTS = 4;
 
 // 无尽 / 第 5 层起的随机池：和轮转池同一份（保留独立常量，方便以后单独调权重）
 export const HEX_ENDLESS_BOSSES = [...HEX_BOSS_ORDER];
+const HEX_THEME_STAGES = [1, 2, 3, 4, 6];
 
 // 无尽成长起点：第 5 层起每层血量 ×1.35、伤害 ×1.18。
 // 必须独立成常量 —— 不能再用「BOSS 池长度 / 关卡表长度」，否则池子从 4 头变 5 头时
 // 成长会整体后移一层（第 5 层本该 ×1.35，会变成 ×1.0）。
 export const HEX_ENDLESS_SCALE_FROM = 5;
+// 2026-12-13 高层数值收敛：前 3 个无尽层仍按指数叠，之后改线性，
+// 避免 8 层以后只剩「长时间站桩输出」的数值膨胀。
+export const HEX_ENDLESS_EXP_STEPS = 3;
+export const HEX_ENDLESS_HP_LINEAR = 0.28;
+export const HEX_ENDLESS_DMG_LINEAR = 0.12;
 
 // 危险评级上限（星星数）：最后追加进池的那头 BOSS 按第 6 关算
 const BOSS_DANGER_MAX = 6;
@@ -66,9 +72,11 @@ export const HEX_WEATHER_EFFECTS = {
   },
   blizzard: {
     id: 'blizzard', name: '白茫', icon: 'hex/blizzardWeather.png',
+    // 2026-12-13：原 6°（噩梦 ×1.5 = 9°）偏航几乎纯看脸，降到 3°，
+    // 噩梦下 4.5°，仍然「明显偏航」但能靠贴近/预判克服。
     desc: '白茫：视野大幅缩小，道具弹道明显偏航',
     mods: {},
-    aimSpread: 6,
+    aimSpread: 3,
   },
   starry: {
     id: 'starry', name: '月光', icon: 'hex/starryWeather.png',
@@ -325,41 +333,50 @@ export const HEX_RELICS = [
 export const HEX_CORES = [
   {
     id: 'pow', name: '火力狂欢', icon: 'hex/pow.png', desc: '全队造成伤害 +30%',
-    mods: { dmgMul: 1.3 },
+    descFoot: '下车：全队技能伤害 +15%',
+    mods: { dmgMul: 1.3, heroDmgMul: 1.15 },
   },
   {
     id: 'steel', name: '钢铁洪流', icon: 'hex/steel.png', desc: '全队受到伤害 -25%',
-    mods: { takenMul: 0.75 },
+    descFoot: '下车：移速 +12%、跳跃 +10%',
+    mods: { takenMul: 0.75, footSpeedMul: 1.12, footJumpMul: 1.1 },
   },
   {
     id: 'rich', name: '富甲一方', icon: 'hex/rich.png', desc: '每关开局额外获得 1 个随机道具',
-    mods: { starterItems: 1 },
+    descFoot: '下车：全队技能 CD -10%',
+    mods: { starterItems: 1, heroCdMul: 0.9 },
   },
   // 2026-11-22 流派核心：开局三选一从 8 张里抽，5 张是"决定打法"的流派，
   // 3 张基础（火力/钢铁/祝福）保留给想稳一点的组合。
   {
     id: 'overload', name: '爆破·过载', icon: 'hex/overload.png', desc: '每用一件道具，下次主炮伤害 +15%，最多叠 3 层（5 秒不叠就清空）',
-    mods: { overload: 1 },
+    descFoot: '下车：连续命中叠伤，最高 +30%',
+    mods: { overload: 1, comboStackPct: 0.03 },
   },
   {
-    id: 'detonate', name: '爆破·殉爆', icon: 'hex/detonate.png', desc: '沉船瞬间对 BOSS 炸 200 伤害（配上逆流屏障＝炸完还能爬起来）',
-    mods: { detonate: 200 },
+    id: 'detonate', name: '爆破·殉爆', icon: 'hex/detonate.png', desc: '沉船瞬间对 BOSS 造成其最大生命 1.5% 的伤害（配上逆流屏障＝炸完还能爬起来）',
+    descFoot: '下车：BOSS <30% 血时技能 +30%',
+    mods: { detonatePct: 0.015, bossLowHpBonus: 0.3 },
   },
   {
-    id: 'reflect', name: '铁壁·反伤', icon: 'hex/reflect.png', desc: '受击时反弹 20% 伤害给 BOSS',
-    mods: { reflectPct: 0.2 },
+    id: 'reflect', name: '铁壁·反伤', icon: 'hex/reflect.png', desc: '每累计受到 5 次伤害，对 BOSS 造成 150 固定伤害',
+    descFoot: '下车：技能范围 +12%',
+    mods: { reflectEvery: 5, reflectFlat: 150, skillRangeMul: 1.12 },
   },
   {
     id: 'combo', name: '潮汐·连击', icon: 'hex/combo.png', desc: '连续命中叠 5% 伤害，上限 50%；2 秒没命中就清零',
+    descFoot: '下车：技能命中也叠连击（每层 +5%）',
     mods: { comboStackPct: 0.05 },
   },
   {
-    id: 'rewind', name: '时间·回溯', icon: 'hex/rewind.png', desc: '时间锚触发时，额外把 BOSS 血条回退到 10 秒前',
-    mods: { rewind: 1 },
+    id: 'rewind', name: '时间·回溯', icon: 'hex/rewind.png', desc: '选到时立即获得 1 枚时间锚；时间锚触发时额外把 BOSS 血条回退到 10 秒前',
+    descFoot: '下车：技能 CD -8%',
+    mods: { rewind: 1, heroCdMul: 0.92 },
   },
   {
-    id: 'bless', name: '海神祝福', icon: 'hex/bless.png', desc: '每关开局回满血，且复活次数 +1',
-    mods: { healFull: true, revive: 1 },
+    id: 'bless', name: '海神祝福', icon: 'hex/bless.png', desc: '立即获得 1 次额外复活',
+    descFoot: '下车：冰封/毒时长 +0.6s，毒 DoT +20%',
+    mods: { revive: 1, statusDurAdd: 0.6, dotDpsMul: 1.2 },
   },
 ];
 
@@ -474,34 +491,129 @@ export const HEX_RARITY_WEIGHTS = { white: 60, blue: 30, gold: 10 };
 // 这样不需要改战斗框架，数值强弱完全由稀有度决定。
 export const HEX_CARDS = [
   // —— 白（常见，小幅数值） ——
-  { id: 'pierce', name: '穿甲弹头', icon: 'hex/pierce.png', rarity: 'white', desc: '造成伤害 +15%', mods: { dmgMul: 1.15 } },
-  { id: 'plate', name: '装甲板', icon: 'hex/plate.png', rarity: 'white', desc: '受到伤害 -12%', mods: { takenMul: 0.88 } },
-  { id: 'supply', name: '开局补给', icon: 'hex/supply.png', rarity: 'white', desc: '每关开局额外获得 1 个随机道具', mods: { starterItems: 1 } },
+  { id: 'pierce', name: '穿甲弹头', icon: 'hex/pierce.png', rarity: 'white', desc: '造成伤害 +15%', descFoot: '下车：技能伤害 +10%', mods: { dmgMul: 1.15, heroDmgMul: 1.1 } },
+  { id: 'plate', name: '装甲板', icon: 'hex/plate.png', rarity: 'white', desc: '受到伤害 -12%', descFoot: '下车：移速 +8%', mods: { takenMul: 0.88, footSpeedMul: 1.08 } },
+  { id: 'supply', name: '开局补给', icon: 'hex/supply.png', rarity: 'white', desc: '每关开局额外获得 1 个随机道具', descFoot: '下车：J/K 冷却 -10%', mods: { starterItems: 1, heroFootCdMul: 0.9 } },
   // 2026-11-22：换掉 5 张"只是数值不同"的白卡，改成真正改打法的机制卡
-  { id: 'staggerHunter', name: '破韧猎手', icon: 'hex/staggerHunter.png', rarity: 'white', desc: 'BOSS 跪地窗口内，你的伤害额外 +60%', mods: { staggerBonus: 0.6 } },
-  { id: 'armorPiercer', name: '破甲弹头', icon: 'hex/armorPiercer.png', rarity: 'white', desc: '无视 BOSS 正面装甲的减伤', mods: { pierceFront: 1 } },
-  { id: 'itemEcho', name: '道具回响', icon: 'hex/itemEcho.png', rarity: 'white', desc: '每用一件道具，3 秒内主炮射速翻倍', mods: { itemEcho: 3 } },
-  { id: 'shockFeedback', name: '雷击导引', icon: 'hex/shockFeedback.png', rarity: 'white', desc: '被雷击时向 BOSS 回放一道 30 伤害电弧', mods: { shockFeedback: 30 } },
-  { id: 'ration', name: '战备口粮', icon: 'hex/ration.png', rarity: 'white', desc: '每关开局额外获得 1 个随机道具', mods: { starterItems: 1 } },
-  { id: 'scout', name: '侦察改装', icon: 'hex/scout.png', rarity: 'white', desc: '造成伤害 +5%，受到伤害 -7%', mods: { dmgMul: 1.05, takenMul: 0.93 } },
+  { id: 'staggerHunter', name: '破韧猎手', icon: 'hex/staggerHunter.png', rarity: 'white', desc: 'BOSS 跪地窗口内伤害 +60%，未破韧时 +10%', descFoot: '下车：破韧窗口技能 +40%', mods: { staggerBonus: 0.6, staggerFallback: 0.1, heroStaggerBonus: 0.4 } },
+  { id: 'armorPiercer', name: '破甲弹头', icon: 'hex/armorPiercer.png', rarity: 'white', desc: '无视 BOSS 正面装甲的减伤', descFoot: '下车：技能范围 +8%', mods: { pierceFront: 1, skillRangeMul: 1.08 } },
+  { id: 'itemEcho', name: '道具回响', icon: 'hex/itemEcho.png', rarity: 'white', desc: '每用一件道具，3 秒内主炮射速翻倍', descFoot: '下车：技能 CD -8%', mods: { itemEcho: 3, heroCdMul: 0.92 } },
+  { id: 'shockFeedback', name: '雷击导引', icon: 'hex/shockFeedback.png', rarity: 'white', desc: '被核心机制伤害时，向 BOSS 回放一道 30 伤害电弧', descFoot: '下车：冰封 +0.8s、毒 DoT +50%', mods: { shockFeedback: 30, statusDurAdd: 0.8, dotDpsMul: 1.5 } },
+  { id: 'ration', name: '战备口粮', icon: 'hex/ration.png', rarity: 'white', desc: '被核心机制伤害 -30%', descFoot: '下车：跳跃 +8%', mods: { mechTakenMul: 0.7, footJumpMul: 1.08 } },
+  { id: 'scout', name: '侦察改装', icon: 'hex/scout.png', rarity: 'white', desc: '造成伤害 +5%，受到伤害 -7%', descFoot: '下车：移速 +10%、技能范围 +8%', mods: { dmgMul: 1.05, takenMul: 0.93, footSpeedMul: 1.1, skillRangeMul: 1.08 } },
   // —— 蓝（中等强度） ——
-  { id: 'weak', name: '弱点猎手', icon: 'hex/weak.png', rarity: 'blue', desc: '造成伤害 +22%', mods: { dmgMul: 1.22 } },
-  { id: 'critcore', name: '暴击核心', icon: 'hex/critcore.png', rarity: 'blue', desc: '造成伤害 +25%', mods: { dmgMul: 1.25 } },
-  { id: 'patch', name: '应急修复', icon: 'hex/patch.png', rarity: 'blue', desc: '受到伤害 -18%', mods: { takenMul: 0.82 } },
-  { id: 'quartermaster', name: '军需官', icon: 'hex/quartermaster.png', rarity: 'blue', desc: '每关开局额外获得 2 个随机道具', mods: { starterItems: 2 } },
-  { id: 'composite', name: '复合装甲', icon: 'hex/composite.png', rarity: 'blue', desc: '受到伤害 -22%', mods: { takenMul: 0.78 } },
-  { id: 'sharpshooter', name: '神射手', icon: 'hex/sharpshooter.png', rarity: 'blue', desc: '造成伤害 +28%', mods: { dmgMul: 1.28 } },
-  { id: 'veteran', name: '老兵经验', icon: 'hex/veteran.png', rarity: 'blue', desc: '造成伤害 +20%，受到伤害 -8%', mods: { dmgMul: 1.2, takenMul: 0.92 } },
-  { id: 'reserve', name: '备件箱', icon: 'hex/reserve.png', rarity: 'blue', desc: '每关开局额外获得 2 个随机道具', mods: { starterItems: 2 } },
-  { id: 'lowHpFury', name: '残血狂热', icon: 'hex/lowHpFury.png', rarity: 'blue', desc: '血量低于 35% 时，伤害 +80%', mods: { lowHpBonus: 0.8 } },
-  { id: 'lastStand', name: '逆流屏障', icon: 'hex/lastStand.png', rarity: 'blue', desc: '本局第一次沉船时，原地免死并回 30% 血', mods: { lastStand: 0.3 } },
+  { id: 'weak', name: '弱点猎手', icon: 'hex/weak.png', rarity: 'blue', desc: '造成伤害 +22%', descFoot: '下车：技能伤害 +12%', mods: { dmgMul: 1.22, heroDmgMul: 1.12 } },
+  { id: 'critcore', name: '暴击核心', icon: 'hex/critcore.png', rarity: 'blue', desc: '造成伤害 +25%', descFoot: '下车：冰封/毒时长 +0.5s', mods: { dmgMul: 1.25, statusDurAdd: 0.5 } },
+  { id: 'patch', name: '应急修复', icon: 'hex/patch.png', rarity: 'blue', desc: '受到伤害 -18%', descFoot: '下车：移速 +10%', mods: { takenMul: 0.82, footSpeedMul: 1.1 } },
+  { id: 'quartermaster', name: '军需官', icon: 'hex/quartermaster.png', rarity: 'blue', desc: '每关开局额外获得 2 个随机道具', descFoot: '下车：1~6 技能 CD -12%', mods: { starterItems: 2, heroCdMul: 0.88 } },
+  { id: 'composite', name: '复合装甲', icon: 'hex/composite.png', rarity: 'blue', desc: '受到伤害 -22%', descFoot: '下车：技能范围 +10%', mods: { takenMul: 0.78, skillRangeMul: 1.1 } },
+  { id: 'sharpshooter', name: '神射手', icon: 'hex/sharpshooter.png', rarity: 'blue', desc: '造成伤害 +28%', descFoot: '下车：技能伤害 +18%', mods: { dmgMul: 1.28, heroDmgMul: 1.18 } },
+  { id: 'veteran', name: '老兵经验', icon: 'hex/veteran.png', rarity: 'blue', desc: '造成伤害 +20%，受到伤害 -8%', descFoot: '下车：技能伤害 +10%、跳跃 +8%', mods: { dmgMul: 1.2, takenMul: 0.92, heroDmgMul: 1.1, footJumpMul: 1.08 } },
+  { id: 'reserve', name: '备件箱', icon: 'hex/reserve.png', rarity: 'blue', desc: '每关开局获得 3 秒护盾', descFoot: '下车：J/K 冷却 -15%', mods: { stageShield: 3, heroFootCdMul: 0.85 } },
+  { id: 'lowHpFury', name: '残血狂热', icon: 'hex/lowHpFury.png', rarity: 'blue', desc: 'BOSS 血量高于 70% 时，伤害 +40%', descFoot: '下车：BOSS <30% 血时技能 +50%', mods: { bossHighHpBonus: 0.4, bossLowHpBonus: 0.5 } },
+  { id: 'lastStand', name: '逆流屏障', icon: 'hex/lastStand.png', rarity: 'blue', desc: '本局第一次生命归零时，满血复活并获得 2 秒无敌', descFoot: '下车：BOSS <30% 血时技能 +30%', mods: { lastStand: 1, bossLowHpBonus: 0.3 } },
   // —— 金（稀有，高收益往往带代价） ——
-  { id: 'neptune', name: '海神庇佑', icon: 'hex/neptune.png', rarity: 'gold', desc: '立刻获得 1 次额外复活', mods: { revive: 1 } },
-  { id: 'bloodrage', name: '血怒', icon: 'hex/bloodrage.png', rarity: 'gold', desc: '造成伤害 +40%，但受到伤害 +25%', mods: { dmgMul: 1.4, takenMul: 1.25 } },
-  { id: 'glasscannon', name: '玻璃大炮', icon: 'hex/glasscannon.png', rarity: 'gold', desc: '造成伤害 +50%，但受到伤害 +20%', mods: { dmgMul: 1.5, takenMul: 1.2 } },
-  { id: 'berserk', name: '狂战核心', icon: 'hex/berserk.png', rarity: 'gold', desc: '造成伤害 +55%，但受到伤害 +30%', mods: { dmgMul: 1.55, takenMul: 1.3 } },
-  { id: 'aegis', name: '神盾', icon: 'hex/aegis.png', rarity: 'gold', desc: '受到伤害 -32%，但造成伤害 -10%', mods: { takenMul: 0.68, dmgMul: 0.9 } },
+  { id: 'neptune', name: '海神庇佑', icon: 'hex/neptune.png', rarity: 'gold', desc: '立刻获得 1 次额外复活', descFoot: '下车：技能 CD -15%', mods: { revive: 1, heroCdMul: 0.85 } },
+  { id: 'bloodrage', name: '血怒', icon: 'hex/bloodrage.png', rarity: 'gold', desc: '每受到一次伤害，伤害 +8%，最多叠 5 层（+40%）', descFoot: '下车：技能伤害 +30%，移速 -8%', mods: { rageStackPct: 0.08, rageMax: 5, heroDmgMul: 1.3, footSpeedMul: 0.92 } },
+  { id: 'glasscannon', name: '玻璃大炮', icon: 'hex/glasscannon.png', rarity: 'gold', desc: '造成伤害 +50%，但受到伤害 +20%', descFoot: '下车：技能伤害 +40%，CD +10%', mods: { dmgMul: 1.5, takenMul: 1.2, heroDmgMul: 1.4, heroCdMul: 1.1 } },
+  { id: 'berserk', name: '狂战核心', icon: 'hex/berserk.png', rarity: 'gold', desc: '造成伤害 +55%，但受到伤害 +30%', descFoot: '下车：技能伤害 +45%，移速 -10%', mods: { dmgMul: 1.55, takenMul: 1.3, heroDmgMul: 1.45, footSpeedMul: 0.9 } },
+  { id: 'aegis', name: '神盾', icon: 'hex/aegis.png', rarity: 'gold', desc: '受到伤害 -32%，但造成伤害 -10%', descFoot: '下车：冰封/毒时长 +1s', mods: { takenMul: 0.68, dmgMul: 0.9, statusDurAdd: 1 } },
 ];
+
+// ---------- 技能变异卡（P2）----------
+// 只进海克斯模式；第 2/4/6 关，精英/噩梦难度每关固定占三选一里的 1 个槽位。
+// 同类最多叠 3 层，数值按 tiers 线性递增（tiers[当前层数 - 1]）。
+// 全角色通用：命中 / 施法 / 受击入口统一结算，不区分女剑、男弓、药师、术士。
+export const HEX_MUTATION_MAX_STACKS = 3;
+
+export const HEX_MUTATION_CATEGORIES = {
+  trajectory: { name: '弹道', glyph: '➶', color: '#7fc7ff' },
+  burst: { name: '爆发', glyph: '✹', color: '#ffb15a' },
+  survival: { name: '生存', glyph: '✚', color: '#6ff0b8' },
+  tempo: { name: '节奏', glyph: '♪', color: '#c9a8ff' },
+};
+
+export const HEX_MUTATIONS = [
+  // —— 弹道 ——
+  {
+    id: 'mutSplit', name: '裂变弹', category: 'trajectory', icon: 'hex/mut/split.svg',
+    desc: '技能命中分裂 2 枚小弹，每枚造成 40% 伤害',
+    tiers: [0.4, 0.5, 0.6], unit: '% 小弹伤害',
+  },
+  {
+    id: 'mutHoming', name: '追踪弹', category: 'trajectory', icon: 'hex/mut/homing.svg',
+    desc: '技能命中后追加 1 枚锁定 BOSS 的追踪弹（25% 伤害）',
+    tiers: [0.25, 0.35, 0.45], unit: '% 追踪伤害',
+  },
+  {
+    id: 'mutEcho', name: '回响弹', category: 'trajectory', icon: 'hex/mut/echo.svg',
+    desc: '命中 0.3 秒后原地再爆一次，造成 60% 伤害',
+    tiers: [0.6, 0.75, 0.9], unit: '% 回响伤害',
+  },
+  // —— 爆发 ——
+  {
+    id: 'mutOverload', name: '过载核心', category: 'burst', icon: 'hex/mut/overload.svg',
+    desc: '命中点 1.5m 内爆炸，额外造成 30% 伤害',
+    tiers: [0.3, 0.4, 0.5], unit: '% 爆炸伤害',
+  },
+  {
+    id: 'mutChain', name: '连锁闪雷', category: 'burst', icon: 'hex/mut/chain.svg',
+    desc: '命中 25% 触发电弧链，对附近目标造成 35% 伤害',
+    tiers: [0.25, 0.35, 0.45], unit: '% 触发率',
+  },
+  {
+    id: 'mutEmber', name: '余烬', category: 'burst', icon: 'hex/mut/ember.svg',
+    desc: '命中挂 3 秒灼烧，共造成 60% 伤害',
+    tiers: [0.6, 0.8, 1.0], unit: '% 灼烧总伤',
+  },
+  // —— 生存 ——
+  {
+    id: 'mutLeech', name: '汲取', category: 'survival', icon: 'hex/mut/leech.svg',
+    desc: '技能伤害的 15% 转化为护盾',
+    tiers: [0.15, 0.2, 0.25], unit: '% 伤害转盾',
+  },
+  {
+    id: 'mutFirstAid', name: '战地急救', category: 'survival', icon: 'hex/mut/firstAid.svg',
+    desc: 'BOSS 破韧/击倒时全队回复 8% 生命',
+    tiers: [0.08, 0.11, 0.14], unit: '% 最大生命',
+  },
+  {
+    id: 'mutBulwark', name: '铁壁', category: 'survival', icon: 'hex/mut/bulwark.svg',
+    desc: '格挡 / 闪避窗口 +0.2 秒',
+    tiers: [0.2, 0.35, 0.5], unit: ' 秒窗口',
+  },
+  // —— 节奏 ——
+  {
+    id: 'mutTempo', name: '疾奏', category: 'tempo', icon: 'hex/mut/tempo.svg',
+    desc: '1~6 技能冷却 -15%',
+    tiers: [0.15, 0.25, 0.35], unit: '% 冷却缩减',
+  },
+  {
+    id: 'mutCharge', name: '蓄能', category: 'tempo', icon: 'hex/mut/charge.svg',
+    desc: '技能命中时，其他技能冷却 -0.2 秒',
+    tiers: [0.2, 0.3, 0.4], unit: ' 秒减 CD',
+  },
+  {
+    id: 'mutTwin', name: '双发', category: 'tempo', icon: 'hex/mut/twin.svg',
+    desc: '每第 3 次施放追加 40% 伤害',
+    tiers: [0.4, 0.55, 0.7], unit: '% 追加伤害',
+  },
+];
+
+export const HEX_MUTATION_BY_ID = Object.fromEntries(
+  HEX_MUTATIONS.map((m) => [m.id, m]),
+);
+
+export function getHexMutation(id) {
+  return HEX_MUTATION_BY_ID[id] || null;
+}
+
+/** 取当前层数对应的数值（层数从 1 开始；未拥有返回 0） */
+export function hexMutationTier(id, stacks) {
+  const def = getHexMutation(id);
+  const n = Math.max(0, Math.min(HEX_MUTATION_MAX_STACKS, stacks | 0));
+  return n > 0 ? def.tiers[n - 1] : 0;
+}
 
 // ---------- 跨体系联动（2026-11-22）----------
 // 关卡规则 / BOSS 前缀 / 天气 / 危险物 / 场地修饰 / 核心 各自独立随机，
@@ -986,10 +1098,9 @@ export function buildRunPlan(seedInput, stageCount = 4) {
   const stages = [];
   for (let i = 0; i < count; i++) {
     const stage = i + 1;
-    // 前 4 层取环上的连续 4 头；第 5 层起完全随机，无尽天梯不设固定循环
     const bossId = stage <= rotateSlots
       ? rotated[stage - 1]
-      : pickOne(rng, HEX_ENDLESS_BOSSES);
+      : pickOne(rng, HEX_ENDLESS_BOSSES.filter((id) => id !== stages[i - 1]?.bossId));
     // 危险评级按 BOSS 原本属于第几关：新 BOSS 追加在池尾，natural 是 5 星
     const originStage = HEX_BOSS_ORDER.indexOf(bossId) + 1 || BOSS_DANGER_MAX;
     // 层数越高词缀越多：第 1~2 层 1 条、第 3~4 层 2 条、第 5 层起 3 条（PRD P4）
@@ -1053,8 +1164,8 @@ export function buildRunPlan(seedInput, stageCount = 4) {
     }
     // L3：场景主题与天气各自独立随机。主题池加入第 6 关金色圣阳海（6），
     // 让海克斯也能随机到金色布景；道具/阵型池没有 6 时回落到第 2 套（浅海）。
-    const THEME_STAGES = [1, 2, 3, 4, 6];
-    const themeStage = THEME_STAGES[Math.floor(rng() * THEME_STAGES.length)];
+    const recentThemes = stages.slice(-3).map((entry) => entry.themeStage);
+    const themeStage = pickOne(rng, HEX_THEME_STAGES.filter((id) => !recentThemes.includes(id)));
     // 场景道具用独立随机流，避免影响主序列（续层重算时前几层保持一致）
     const props = rollHexProps(
       makeRng((seed ^ Math.imul(stage, 0x27d4eb2d)) >>> 0), themeStage, stage,
@@ -1144,12 +1255,15 @@ export function sanitizeHexEntry(entry) {
 export const HEX_ADD_KEYS = new Set([
   'starterItems', 'revive', 'hazardAdd',
   // 卡牌 / 核心
-  'overload', 'detonate', 'reflectPct', 'comboStackPct', 'rewind',
-  'staggerBonus', 'lowHpBonus', 'pierceFront', 'itemEcho', 'shockFeedback', 'lastStand',
+  'overload', 'detonatePct', 'reflectEvery', 'reflectFlat', 'comboStackPct', 'rewind',
+  'staggerBonus', 'staggerFallback', 'bossHighHpBonus', 'pierceFront', 'itemEcho',
+  'shockFeedback', 'lastStand', 'stageShield', 'rageStackPct', 'rageMax',
   // 跨体系联动
   'boxShield', 'staggerWindow', 'thunderRadiusAdd', 'conductT',
   'poisonBossDot', 'vortexSlow', 'firstItemInvuln', 'hazardPostInvuln',
   'meteorWarnAdd', 'castRecovery', 'quietLayer',
+  // 下车角色双态卡（加算位）
+  'statusDurAdd', 'bossLowHpBonus', 'heroStaggerBonus',
 ]);
 
 export function mergeMods(ids, pool) {
@@ -1157,7 +1271,10 @@ export function mergeMods(ids, pool) {
     bossHpMul: 1, bossDmgMul: 1, bossCdMul: 1, bossSpeedMul: 1,
     playerDmgMul: 1, playerTakenMul: 1, playerSpeedMul: 1,
     healRate: 1, boxRate: 1, starterItems: 0, revive: 0,
-    dmgMul: 1, takenMul: 1, healFull: false, hazardAdd: 0,
+    dmgMul: 1, takenMul: 1, healFull: false, hazardAdd: 0, mechTakenMul: 1,
+    // 下车角色双态卡（乘算位，默认 1 才不会把未抽到的卡算成无效）
+    heroDmgMul: 1, heroCdMul: 1, heroFootCdMul: 1,
+    footSpeedMul: 1, footJumpMul: 1, skillRangeMul: 1, dotDpsMul: 1,
   };
   for (const k of HEX_ADD_KEYS) out[k] = 0;
   for (const id of ids || []) {

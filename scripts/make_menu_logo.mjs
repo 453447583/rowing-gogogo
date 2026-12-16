@@ -4,6 +4,7 @@
 // 口径（用户 2026-11-24 拍板："完全按照图上的左上角标题"）：
 //   奶白 → 橙金的竖向渐变字面 + 深紫黑粗描边 + 斜体 + 右下硬阴影 + 字面里的水平切痕速度纹。
 //   不要迷彩色块、不要背光（上一版被否）。
+// 2026-12-05 改名为「狂澜竞渡」：四个字，和最初的四字排版一致。
 // 依然离线渲染成图片而不是 DOM 真字：CSS 描边在不同浏览器上会盖住渐变填充（发黑事故），
 // 烘成 PNG 后任何机器显示一致；Noto Sans SC 900 是 OFL 许可，渲染结果可商用。
 import { spawn } from 'node:child_process';
@@ -14,12 +15,14 @@ import sharp from 'sharp';
 
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const FONT = "'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', sans-serif";
-const TEXT = '激流勇进';
+const TEXT = '狂澜竞渡';
 
 // ---------- 几何 ----------
 const W = 1400; const H = 430; const F = 300; const X = 116; const Y = 330; const SKEW = -10;
 const SW = 28;            // 深色描边（居中，向外露 ~14）
 const SHADOW = { dx: 12, dy: 15, color: '#170710', opacity: .5 };  // 右下硬阴影
+// 四个字的统一推进宽度（300px × 4 + 字距）
+const TEXT_ADVANCE = F * 4 + 8;
 
 function rng(seed) {
   let a = seed >>> 0;
@@ -53,7 +56,7 @@ function streaks(seed) {
   return s;
 }
 
-const T = (attrs) => `<text x="${X}" y="${Y}" font-family="${FONT}" font-size="${F}" font-weight="900" letter-spacing="2" ${attrs}>${TEXT}</text>`;
+const T = (attrs) => `<text x="${X}" y="${Y}" font-family="${FONT}" font-size="${F}" font-weight="900" letter-spacing="0" textLength="${TEXT_ADVANCE}" lengthAdjust="spacing" ${attrs}>${TEXT}</text>`;
 
 function logoSvg() {
   const grad = `

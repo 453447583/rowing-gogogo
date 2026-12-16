@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
 const $ = (s) => document.querySelector(s);
 
@@ -80,6 +81,8 @@ const state = {
 };
 
 const loader = new GLTFLoader();
+// 项目模型统一用 EXT_meshopt_compression，没有解码器会直接解析失败。
+loader.setMeshoptDecoder(MeshoptDecoder);
 
 // 候选路径：方便从不同根目录下打开都能取到模型
 // ?model=/models/xxx.glb 可指定任意模型，默认回落到 crab.glb

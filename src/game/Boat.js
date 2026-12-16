@@ -1,14 +1,32 @@
 import * as THREE from 'three';
-import { createGLTFLoader } from './gltfLoader.js';
+import { loadBoatModel as loadModel } from './gltfLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { waveHeight, waveSlope, waveVerticalRate, waveAmpSum } from '../utils/waves.js';
 import { makeBubbleMaterial } from '../utils/bubbleMaterial.js';
 import { boatHandling } from '../data/boats.js';
+import { BOAT_DRIVER_SEATS } from '../data/characters.js';
 import { makeContactShadowTexture } from './Textures.js';
 import { measureModelBox } from './modelBounds.js';
 import { paintModel } from '../data/paintTint.js';
+import { cloneProp, loadProp } from './propLoader.js';
+import { SHOP_MAP } from '../data/shop.js';
 import { fallbackHullOutline, convexHull2D, simplifyOutline, outlineExtents } from '../utils/hull.js';
 import { audio } from '../audio/AudioEngine.js';
+
+/**
+ * 驾驶人模型的贴图属于角色自己，不属于船。
+ * CharacterRig 的 root 在 attachTo 后是船体 modelRoot 的子节点，船体做各种临时材质
+ * （海草隐身 / 幽灵 / 幻影 / 受击染色）时如果顺手遍历到角色，角色就会拿到 clone 出来的
+ * 青白透明材质；艇毁下车后角色被 detachToWorld 搬出船体，船体再也遍历不到它，
+ * 那些临时材质就成了永久贴图 —— 表现就是「隐身时切角色，整个人变白模」。
+ * 所以所有船体材质遍历都必须先过这一关。
+ */
+function isCharacterMesh(obj) {
+  for (let p = obj; p; p = p.parent) {
+    if (p.userData?.__characterRig) return true;
+  }
+  return false;
+}
 
 // ---------- 船体手感：全局兜底值（逐船在 data/boats.js 的 BOAT_HANDLING 里覆盖）----------
 // 这几个数决定"肉"的程度，改这里 = 全船队一起变：
@@ -24,6 +42,32 @@ export const HULL_YAW_SCALE = 0.82;
 export const HULL_YAW_TAU = 0.34;
 export const HULL_COAST_DRAG = 0.33;
 export const HULL_COAST_QUAD = 1.0;
+
+// 船头挂件的实体模型（Tripo 生成后用 gltf-transform 压到游戏规格：meshopt + 2048 贴图）。
+// 糖/弓/法杖三件都走 GLB；模型缺失或加载失败时自动回落到原来的程序化几何。
+// 法杖是 Tripo 高模减面 + meshopt + 2048 WebP 后的版本（见 scripts/props/optimize_ornament_glb.mjs），
+// 减面比例和贴图尺寸都留了余量，避免出现「宏色场平滑」那种磨皮/色带问题。
+export const ORNAMENT_GLB = {
+  candy: '/models/props/orn_cherry.glb?v=2',
+  bow: '/models/props/orn_bow.glb?v=2',
+  staff: '/models/props/orn_staff.glb?v=1',
+  // 术士船头挂件：直接复用 BossMode 里角色手持的暗影法杖（已减面 + meshopt）
+  staff_warlock: '/models/hero_warlock_staff.glb',
+  // 深渊系列宠物：灵魂灯灵（deng.glb 减面 + meshopt）
+  pet_soul_lamp: '/models/props/pet_soul_lamp.glb',
+  // 随船宠物：挂在驾驶位左右上方的静态 GLB；后续模型加骨骼动作时走同一条加载路径
+  pet_otter: '/models/props/pet_otter.glb',
+  pet_whale: '/models/props/pet_whale.glb',
+  pet_cat: '/models/props/pet_cat.glb',
+};
+const ORNAMENT_HEIGHT = { candy: 0.70, bow: 0.55, staff: 0.90, staff_warlock: 0.90, pet_otter: 0.72, pet_whale: 0.68, pet_cat: 0.70, pet_soul_lamp: 0.55 };
+// 模型原始的"展示面"朝向：糖和法杖的正脸在 +Z，弓的弓身平面朝向 +X。
+// 追尾镜头在船尾 -Z 方向，所以要转到 -Z，玩家才看得到正脸。
+// 宠物额外回一点角度，追尾镜头里看到的是 3/4 侧脸，不是纯后脑勺。
+export const ORNAMENT_ROT_Y = {
+  candy: Math.PI, bow: Math.PI / 2, staff: Math.PI, staff_warlock: Math.PI,
+  pet_otter: Math.PI * 0.82, pet_whale: Math.PI * 0.82, pet_cat: Math.PI * 0.82, pet_soul_lamp: Math.PI * 0.82,
+};
 
 // ---------- 贴墙脱困（2026-11-17）----------
 // 病根：船头顶在护栏上 → 墙把法向速度吃掉 → |vf|≈0 → 转向速度曲线 lowCut≈0
@@ -185,32 +229,77 @@ export function collectNitroCharge(charge, bottles, amount) {
 // 赛艇：GLB 模型（划桨动画）+ 程序化后备艇体 + 街机物理 + 尾迹浪花
 // 约定：艇头朝 +Z，heading=0 时前向量为 (0,0,1)
 
-function makeLabelTexture(name, color) {
+function makeLabelTexture(name, color, isLocal = false, fillColor = '#ffffff') {
   // 2026-11-17：按用户参考图重做名字牌 —— 白字更大更粗、深色描边更实，
   // 画布分辨率翻倍（256×64 → 512×128），远离时不会再糊成一团。
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
+  // 2026-12-08 用户反馈名字太扁太窄：画布从 512×128 提到 768×240，
+  // 字号 44→64，字距加宽 5px；Sprite 仍按 3.2:1 比例放大，避免横向压扁。
+  canvas.width = 768;
+  canvas.height = 240;
   const ctx = canvas.getContext('2d');
   const text = name.slice(0, 10);
-  ctx.font = 'bold 44px "Microsoft YaHei", "PingFang SC", sans-serif';
+  const cx = 384;
+  const cy = 124;
+  const family = '"YouYuan", "Yuanti SC", "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
-  // 先铺一圈深色描边 + 软阴影，保证在亮水面/白色浪花上仍有清晰轮廓；
-  // 不加底板，保持参考图那种"字直接浮在船上"的干净感。
-  ctx.shadowColor = 'rgba(0, 8, 18, 0.7)';
-  ctx.shadowBlur = 10;
-  ctx.shadowOffsetY = 3;
-  ctx.strokeStyle = 'rgba(3, 12, 22, 0.92)';
-  ctx.lineWidth = 7;
-  ctx.strokeText(text, 256, 68);
-  // 填字时去掉 shadow，否则阴影会盖在字上发灰
-  ctx.shadowColor = 'transparent';
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, 256, 68);
+  ctx.miterLimit = 2;
+  // Chrome/Edge 支持 canvas 字距；不支持时保持默认，不影响渲染。
+  if ('letterSpacing' in ctx) ctx.letterSpacing = '6px';
+  // 字号 74 起步；长名字自动缩一档，保证 10 个字也不会顶出画布。
+  let fontSize = 74;
+  const setFont = () => { ctx.font = `800 ${fontSize}px ${family}`; };
+  setFont();
+  while (fontSize > 44 && ctx.measureText(text).width > 724) {
+    fontSize -= 2;
+    setFont();
+  }
+
+  if (isLocal) {
+    // 2026-12-08 按图 3 ③「场景内头顶名」重做本地玩家名牌：
+    // 深色模糊托底 + 白描边 + 4px 粉色硬影 + 竖向 6 色糖果渐变。
+    // 其他玩家/AI 仍用白字，避免整场比赛都是彩字。
+    ctx.save();
+    ctx.strokeStyle = 'rgba(6, 20, 45, 0.42)';
+    ctx.lineWidth = 14;
+    ctx.shadowColor = 'rgba(6, 20, 45, 0.5)';
+    ctx.shadowBlur = 12;
+    ctx.strokeText(text, cx, cy);
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 7;
+    // 名字只保留纯白 + 深色柔影，不再叠粉色硬影（会把白字染成粉边）
+    ctx.shadowColor = 'rgba(6, 20, 45, 0.55)';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 4;
+    ctx.strokeText(text, cx, cy);
+    ctx.restore();
+
+    // 2026-12-09 用户口径：大小、字距、白描边都不动，只把填色固定为纯白。
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, cx, cy);
+  } else {
+    // 先铺一圈深色描边 + 软阴影，保证在亮水面/白色浪花上仍有清晰轮廓；
+    // 不加底板，保持参考图那种"字直接浮在船上"的干净感。
+    ctx.shadowColor = 'rgba(0, 8, 18, 0.7)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 4;
+    ctx.strokeStyle = 'rgba(3, 12, 22, 0.92)';
+    ctx.lineWidth = 9;
+    ctx.strokeText(text, cx, cy + 2);
+    // 填字时去掉 shadow，否则阴影会盖在字上发灰
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = fillColor;
+    ctx.fillText(text, cx, cy + 2);
+  }
+
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
@@ -330,18 +419,6 @@ function getMistTexture() {
   mistTexture = new THREE.CanvasTexture(canvas);
   mistTexture.colorSpace = THREE.SRGBColorSpace;
   return mistTexture;
-}
-
-// GLB 模型缓存：同一模型多艘艇共享加载结果（用 clone 实例化）
-const modelCache = new Map();
-function loadModel(url) {
-  if (!modelCache.has(url)) {
-    const loader = createGLTFLoader();
-    modelCache.set(url, new Promise((resolve, reject) => {
-      loader.load(url, resolve, undefined, reject);
-    }));
-  }
-  return modelCache.get(url);
 }
 
 export class Boat {
@@ -475,6 +552,9 @@ export class Boat {
     // 划桨状态
     this.strokePhase = 0;
     this.mixer = null;
+    this.modelRoot = null;
+    this.hidden = false;
+    this._modelReadyCbs = [];
     this.rowAction = null;
     this.oars = []; // 程序化桨 { node, baseX, baseY, baseZ, phase }
     // 多动作角色（牛来号）：动画状态机 + 表情形态键
@@ -503,6 +583,8 @@ export class Boat {
     this.collisionRoll = 0;
     // 受击抖动剩余时长（BossMode 扣血时写入；每帧衰减，叠加在最终位姿上）
     this.hitShake = 0;
+    // 未完赛过场：本地艇专属乏力姿态（只叠最终位姿，不改物理 / 名次 / 服务端状态）
+    this.dnfPose = null; // { t, dur }
     // 撞墙反弹冷却：一次碰撞只在触发瞬间结算一次回弹，避免位置纠正帧
     // 连续触发导致速度被反复清零（这正是以前"撞墙像空气墙、只能倒退"的原因）。
     this.wallHitCooldown = 0;
@@ -595,11 +677,13 @@ export class Boat {
 
     if (!this.isGhost) {
       this.label = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: makeLabelTexture(playerName, def.color),
+        // 云端天梯组队：敌方名牌走红色填字（opts.labelColor），队友/自己保持白色
+        map: makeLabelTexture(playerName, def.color, this.isLocal, opts.labelColor || '#ffffff'),
         transparent: true, depthTest: false,
       }));
-      // 名字牌放大一档：参考图里名字明显比船身小件大，且离船顶留一点空隙
-      this.label.scale.set(4.6, 1.45, 1);
+      // 名字牌放大一档：参考图里名字明显比船身小件大，且离船顶留一点空隙。
+      // 768×240 的贴图按 3.2:1 上屏，和画布比例一致，字不会被横向压窄。
+      this.label.scale.set(5.8, 1.81, 1);
       this.label.position.y = 3.7;
       this.group.add(this.label);
     }
@@ -734,11 +818,29 @@ export class Boat {
         this.#clearBodyTint();          // 天使也清掉燃烧/冰霜染色
         this.#exitVoidShadow();         // 天使庇佑也恢复影子原色
         this.capsizeTimer = 0;          // 鱼雷翻船
-        this.group.visible = true;
+        if (!this.hidden) this.group.visible = true;
         this.#clearBubbleWrap();
         this.boostTimer = Math.max(this.boostTimer, 1.2);
         break;
     }
+  }
+
+  /** GLB 装配完成后回调；已经装配好就立即执行。 */
+  onModelReady(fn) {
+    if (typeof fn !== 'function') return;
+    if (this.modelRoot) fn(this.modelRoot);
+    else this._modelReadyCbs.push(fn);
+  }
+
+  /** 艇毁消失 / 复活恢复：尾迹和水雾挂在 scene 上，必须一起收掉。 */
+  setVisible(v) {
+    this.hidden = !v;
+    this.group.visible = !!v;
+    if (v) return;
+    if (this.contactShadow) this.contactShadow.visible = false;
+    for (const w of this.wakePool || []) { w.sprite.visible = false; w.crest.visible = false; w.life = 0; }
+    for (const m of this.mistPool || []) { if (m.sprite) m.sprite.visible = false; }
+    for (const s of this.splashPool || []) { if (s.sprite) s.sprite.visible = false; }
   }
 
   #buildMesh(def) {
@@ -867,6 +969,181 @@ export class Boat {
     paintModel(THREE, root, hex, boatId);
   }
 
+  /**
+   * 船头挂件 / 随船宠物：商城里 equip.ornament 的实体模型。
+   * 糖 / 弓 / 法杖挂船头；pet_* 挂驾驶位左右上方，并带轻微浮动摇摆。
+   * 挂在真实船体根节点上：不动 GLB、不加碰撞、不参与物理；船体横滚/俯仰时跟着一起晃。
+   */
+  #buildBowOrnament(wrap, key, box, size) {
+    const item = SHOP_MAP[key];
+    if (!item || item.type !== 'ornament' || !wrap) return;
+    const old = wrap.getObjectByName('bow-ornament');
+    if (old) {
+      // GLB 克隆与 loadProp 缓存共享几何/材质，不能跟着挂件一起 dispose，
+      // 否则下一艘船再挂同款就会拿到已销毁的资源（黑模/报错）。
+      old.userData.loadToken = null;
+      old.userData.petMixer?.stopAllAction?.();
+      this.petRoot = null;
+      this.petMixer = null;
+      if (!old.userData.glbOrnament) {
+        old.traverse((o) => {
+          if (!o.isMesh) return;
+          o.geometry?.dispose();
+          const ms = Array.isArray(o.material) ? o.material : [o.material];
+          for (const m of ms) m?.dispose?.();
+        });
+      }
+      old.removeFromParent();
+    }
+    // 船头：模型长轴 +Z 是船头；从正上方打一条射线拿真实甲板高度，避免悬空。
+    // 宠物不走船头：按驾驶座挂点，飘在角色左上 / 右上后方，追尾镜头里一眼能看到。
+    const isPet = String(item.shape || '').startsWith('pet_');
+    let z = box.max.z - size.z * 0.075;
+    let y;
+    let petX = 0;
+    if (isPet) {
+      const seat = BOAT_DRIVER_SEATS[this.def?.id] || { x: 0, y: 0.92, z: -0.45 };
+      // 船体局部坐标：角色面朝 +Z，追尾镜头在 -Z，所以屏幕右侧对应局部 -X。
+      const side = item.petSide === 'left' ? 1 : -1;
+      petX = (seat.x || 0) + side * 0.54;
+      z = (seat.z ?? -0.45) + 0.12;
+      y = (seat.y ?? 0.92) + 0.64;
+    } else {
+      wrap.updateWorldMatrix(true, true);
+      const origin = new THREE.Vector3(0, box.max.y + size.y + 2, z).applyMatrix4(wrap.matrixWorld);
+      const dir = new THREE.Vector3(0, -1, 0).transformDirection(wrap.matrixWorld);
+      const hit = new THREE.Raycaster(origin, dir).intersectObject(wrap, true)[0];
+      y = hit ? wrap.worldToLocal(hit.point.clone()).y : box.max.y * 0.42;
+    }
+
+    const root = new THREE.Group();
+    root.name = 'bow-ornament';
+    root.position.set(petX, y, z);
+    wrap.add(root);
+    if (isPet) {
+      this.petRoot = root;
+      this.petBaseY = y;
+      this.petPhase = 0;
+    }
+
+    // 程序化兜底：GLB 加载失败 / 法杖仍然用它
+    const buildProcedural = () => {
+      const accent = new THREE.Color(item.color);
+      const metal = new THREE.MeshStandardMaterial({ color: 0x2a3340, metalness: 0.86, roughness: 0.34 });
+      const shell = new THREE.MeshStandardMaterial({
+        color: accent, metalness: 0.45, roughness: 0.38,
+        emissive: accent.clone().multiplyScalar(0.16),
+      });
+      const glow = new THREE.MeshStandardMaterial({
+        color: accent, emissive: accent, emissiveIntensity: 1.5, metalness: 0.2, roughness: 0.3,
+      });
+      const add = (geo, mat, x, yy, zz, rx = 0, ry = 0) => {
+        const m = new THREE.Mesh(geo, mat);
+        m.position.set(x, yy, zz);
+        m.rotation.set(rx, ry, 0);
+        m.castShadow = false;
+        m.receiveShadow = false;
+        root.add(m);
+        return m;
+      };
+      // 共用底座：一小截深色金属座
+      add(new THREE.CylinderGeometry(0.075, 0.10, 0.055, 12), metal, 0, 0.027, 0);
+      if (isPet) {
+        // 宠物 GLB 加载失败：一颗发光小球，至少不出现一根突兀的法杖
+        add(new THREE.SphereGeometry(0.14, 16, 12), shell, 0, 0.16, 0);
+        add(new THREE.TorusGeometry(0.10, 0.012, 8, 22), glow, 0, 0.16, 0, 1.3);
+      } else if (item.shape === 'candy') {
+        add(new THREE.CylinderGeometry(0.012, 0.012, 0.30, 6), metal, 0, 0.20, 0);
+        add(new THREE.SphereGeometry(0.115, 16, 12), shell, 0, 0.44, 0);
+        // 白色糖纹：一圈小圆环套在糖球上
+        add(new THREE.TorusGeometry(0.082, 0.013, 8, 22), metal, 0, 0.44, 0, 0.5);
+      } else if (item.shape === 'bow') {
+        // 半圆弓身（XY 平面）+ 发光弓弦
+        add(new THREE.TorusGeometry(0.23, 0.017, 8, 24, Math.PI), metal, 0, 0.33, 0);
+        add(new THREE.CylinderGeometry(0.004, 0.004, 0.46, 4), glow, 0, 0.33, 0);
+        add(new THREE.SphereGeometry(0.022, 8, 6), shell, -0.23, 0.33, 0);
+        add(new THREE.SphereGeometry(0.022, 8, 6), shell, 0.23, 0.33, 0);
+      } else {
+        // 法杖：杖身 + 杖尖圣光球 + 光环
+        add(new THREE.CylinderGeometry(0.016, 0.021, 0.46, 8), metal, 0, 0.26, 0);
+        add(new THREE.SphereGeometry(0.075, 16, 12), glow, 0, 0.51, 0);
+        add(new THREE.TorusGeometry(0.105, 0.012, 8, 22), shell, 0, 0.51, 0, 0.35);
+      }
+    };
+
+    const glbUrl = ORNAMENT_GLB[item.shape];
+    if (!glbUrl) {
+      buildProcedural();
+      return;
+    }
+    root.userData.glbOrnament = true;
+    const token = {};
+    root.userData.loadToken = token;
+
+    // 宠物：模型可能带骨骼 / 动画（用户后续会补动作），所以单独走 SkeletonUtils 克隆，
+    // 有动画就自动循环第一段；没有动画时靠 #updateRowing 里的浮动/摇摆让它是活的。
+    if (isPet) {
+      loadProp(glbUrl).then((gltf) => {
+        if (root.userData.loadToken !== token || root.parent !== wrap) return;
+        const hasSkin = gltf.scene.getObjectByProperty('isSkinnedMesh', true) !== undefined;
+        const model = hasSkin ? cloneSkinned(gltf.scene) : gltf.scene.clone(true);
+        // 按高度归一化，水平居中、底部贴 0（等价 cloneProp 的 by:'height'）
+        model.updateMatrixWorld(true);
+        const b0 = new THREE.Box3().setFromObject(model);
+        const s0 = b0.getSize(new THREE.Vector3());
+        model.scale.multiplyScalar((ORNAMENT_HEIGHT[item.shape] || 0.55) / Math.max(0.001, s0.y));
+        model.updateMatrixWorld(true);
+        const b1 = new THREE.Box3().setFromObject(model);
+        const c = b1.getCenter(new THREE.Vector3());
+        model.position.x -= c.x;
+        model.position.z -= c.z;
+        model.position.y -= b1.min.y;
+        model.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          o.receiveShadow = false;
+          o.userData.ornamentShared = true;
+          const ms = Array.isArray(o.material) ? o.material : [o.material];
+          for (const m of ms) if (m) m.__shared = true;
+        });
+        model.rotation.y = ORNAMENT_ROT_Y[item.shape] || 0;
+        root.add(model);
+        if (gltf.animations?.length) {
+          const mixer = new THREE.AnimationMixer(model);
+          mixer.clipAction(gltf.animations[0]).play();
+          root.userData.petMixer = mixer;
+          this.petMixer = mixer;
+        }
+      }).catch(() => {
+        if (root.userData.loadToken !== token || root.parent !== wrap) return;
+        buildProcedural();
+      });
+      return;
+    }
+
+    cloneProp(glbUrl, ORNAMENT_HEIGHT[item.shape] || 0.7, { by: 'height' })
+      .then((model) => {
+        // 船已经换装 / 被回收时，晚到的模型直接丢掉
+        if (root.userData.loadToken !== token || root.parent !== wrap) return;
+        model.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          o.receiveShadow = false;
+          // 与 loadProp 缓存共享几何/材质：整船析构时不能跟着 dispose
+          o.userData.ornamentShared = true;
+          const ms = Array.isArray(o.material) ? o.material : [o.material];
+          for (const m of ms) if (m) m.__shared = true;
+        });
+        // 转到面向追尾镜头（船尾 -Z）
+        model.rotation.y = ORNAMENT_ROT_Y[item.shape] || 0;
+        root.add(model);
+      })
+      .catch(() => {
+        if (root.userData.loadToken !== token || root.parent !== wrap) return;
+        buildProcedural();
+      });
+  }
+
   #setupGlbModel(gltf, def) {
     // 带蒙皮的模型（例如牛来号）必须用 SkeletonUtils 克隆，
     // 否则多艘同款船会共享同一副骨骼，动作会互相串。
@@ -959,6 +1236,11 @@ export class Boat {
 
     this.group.add(wrap);
     this.modelRoot = wrap;
+    // 船头挂件（商城角色标志物）：挂在真实船体根节点上，跟着横滚/俯仰一起动。
+    if (def.ornament) this.#buildBowOrnament(wrap, def.ornament, fittedBox, fittedSize);
+    // 角色驾驶座要挂在真实船体根节点上（不能用 group：group 还有视觉旋转和水线偏移）。
+    // GLB 是异步加载的，加载完成时统一回调一次。
+    for (const cb of this._modelReadyCbs.splice(0)) cb(wrap);
     // 氮气喷口锚点：tripo 导出的船体被合并成单节点，没有 nozzle/engine 节点可挂，
     // 这里按实际包围盒在船尾取「左 / 中 / 右」三点。锚点挂在 group 上，
     // 所以横滚、俯仰、腾空都会跟着船体走，特效不会漂在船外。
@@ -1044,7 +1326,7 @@ export class Boat {
     if (!root) return;
     const tint = new THREE.Color(0xbfefff);
     root.traverse((obj) => {
-      if (!obj.isMesh || obj.userData.__ghostMat) return;
+      if (!obj.isMesh || isCharacterMesh(obj) || obj.userData.__ghostMat) return;
       obj.userData.__ghostMat = true;
       obj.castShadow = false;
       obj.receiveShadow = false;
@@ -1089,7 +1371,7 @@ export class Boat {
     const tint = new THREE.Color(kind === 'burn' ? 0xff5a2a : 0xbfe9ff);
     const burn = kind === 'burn';
     root.traverse((obj) => {
-      if (!obj.isMesh || obj.userData.__bodyHitTint || obj.userData.__voidShadow) return;
+      if (!obj.isMesh || isCharacterMesh(obj) || obj.userData.__bodyHitTint || obj.userData.__voidShadow) return;
       obj.userData.__bodyHitTint = true;
       obj.userData.__bodyHitOrig = obj.material;
       const dress = (m) => {
@@ -1135,7 +1417,7 @@ export class Boat {
     if (!root) return;
     const tint = new THREE.Color(0xbfefff);
     root.traverse((obj) => {
-      if (!obj.isMesh || obj.userData.__voidShadow) return;
+      if (!obj.isMesh || isCharacterMesh(obj) || obj.userData.__voidShadow) return;
       obj.userData.__voidShadow = true;
       obj.userData.__voidOrigMat = obj.material;
       const dress = (m) => {
@@ -1196,7 +1478,7 @@ export class Boat {
     const tint = new THREE.Color(0xbfefff);
     this._kelpStealthMats = [];
     root.traverse((obj) => {
-      if (!obj.isMesh || obj.userData.__voidShadow || obj.userData.__ghostMat
+      if (!obj.isMesh || isCharacterMesh(obj) || obj.userData.__voidShadow || obj.userData.__ghostMat
         || obj.userData.__bodyHitTint || obj.userData.__kelpStealth) return;
       obj.userData.__kelpStealth = true;
       obj.userData.__kelpOrigMat = obj.material;
@@ -1258,6 +1540,17 @@ export class Boat {
    */
   #updateRowing(dt, throttle) {
     const moving = this.speed > 0.8;
+
+    // 随船宠物：轻微上下浮动 + 左右摇摆（不参与物理），骨骼动画由模型自带的 clip 驱动。
+    if (this.petRoot) {
+      this.petPhase = (this.petPhase || 0) + dt;
+      const s = Math.sin(this.petPhase * 1.9);
+      const s2 = Math.sin(this.petPhase * 1.15 + 0.8);
+      this.petRoot.position.y = this.petBaseY + s * 0.035;
+      this.petRoot.rotation.z = s2 * 0.05;
+      this.petRoot.rotation.y = s2 * 0.06;
+    }
+    if (this.petMixer) this.petMixer.update(dt);
 
     // 多动作角色：按状态在 走路 / 氮气冲刺 / 领奖台跳舞 之间交叉淡化
     if (this.animMap) {
@@ -2091,7 +2384,7 @@ export class Boat {
     this.#exitVoidShadow();
     this.capsizeTimer = 0;
     this.capsizeDur = 0;
-    this.group.visible = true;
+    if (!this.hidden) this.group.visible = true;
     // 氮气条/瓶子：只有"开新一局"才清空，脱困类复位要留着（见上）
     if (!opts.keepNitro) {
       this.nitroCharge = 0;
@@ -2139,7 +2432,7 @@ export class Boat {
     this.faultGrace = 0;
     this.surfaceLandingY = null;
     this.gateHint = null;
-    this.group.visible = true;
+    if (!this.hidden) this.group.visible = true;
     this.splashTimer = 0;
     this.bubbleLiftTimer = 0;
     this.bubbleFalling = false;
@@ -2247,6 +2540,20 @@ export class Boat {
   }
 
   /**
+   * 未完赛过场（DNF）：只启动一段视觉乏力姿态。
+   * 不写 finished / phase / 成绩，服务端对其他玩家的状态完全不变。
+   */
+  startDnfPose(duration = 4.5) {
+    this.dnfPose = { t: 0, dur: Math.max(0.5, duration) };
+    this.cancelDriftForCollision?.();
+    this.boostTimer = 0;
+  }
+
+  clearDnfPose() {
+    this.dnfPose = null;
+  }
+
+  /**
    * 本地物理推进
    * @param {number} dt
    * @param {{throttle:number, steer:number, boost:boolean}} input
@@ -2263,6 +2570,10 @@ export class Boat {
     // 松油门贴墙就该老老实实停住（不然会变成无动力自滑）。
     this.throttleInput = input ? (input.throttle || 0) : 0;
     this.hitShake = Math.max(0, this.hitShake - dt);
+    if (this.dnfPose) {
+      this.dnfPose.t += dt;
+      if (this.dnfPose.t >= this.dnfPose.dur) this.dnfPose = null;
+    }
     // 每帧清零：本帧硬物撞击的法向速度（applyMechs 的撞碎判定要读它）
     this.heavyImpactSpeed = 0;
     // 泡泡蜻蜓：被关进异世界的 3 秒 —— 变透明影子、位置冻结（本地玩家在看 CSS 幻境），
@@ -2780,7 +3091,7 @@ export class Boat {
     const cruiseTop = cruiseTopOf(def) * (miniBoosting ? MINI_BOOST_TOP_RATIO : 1)
       * slowMul * (this.speedMul || 1);
     const boostTop = boostTopOf(def) * (this.speedMul || 1);
-    const maxSpeed = boosting ? boostTop * slowMul : cruiseTop;
+    const maxSpeed = (boosting ? boostTop * slowMul : cruiseTop) * (this.voyagePower ?? 1);
     // 本帧的极速上限（m/s）：HUD/探针都读这个，别再各处自己推算。
     this.topSpeed = maxSpeed;
 
@@ -3355,13 +3666,14 @@ export class Boat {
 
     // 接触阴影：贴在当地波高上（避免被浪峰切掉一半），腾空/沉没/异世界时隐藏
     if (this.contactShadow) {
-      const onWater = !this.airborne && this.sinkY > -0.8 && this.voidTimer <= 0;
+      const onWater = !this.hidden && !this.airborne && this.sinkY > -0.8 && this.voidTimer <= 0;
       this.contactShadow.visible = onWater;
       if (onWater) {
+        this.contactShadow.material.opacity = 0.4 * THREE.MathUtils.smoothstep(this.sinkY, -0.8, 0);
         // 阴影贴在水面上，而不是跟着船一起抬高（大浪里船被托到浪峰之上时，
         // 跟着船走会让圆盘悬空，看起来像一块浮在空中的黑影）
         this.contactShadow.position.set(
-          this.pos.x, (this.iceRideY ?? h) + this.sinkY + 0.08, this.pos.z,
+          this.pos.x, (this.iceRideY ?? h) + 0.08, this.pos.z,
         );
         this.contactShadow.rotation.y = this.heading;
       }
@@ -3372,7 +3684,7 @@ export class Boat {
     // 小喷时船头兴奋上抬
     const boostPitch = this.miniBoostTimer > 0 ? -0.09 : 0;
     // 潜水纵倾：下潜低头（+）/ 上浮抬头（-）
-    const divePitch = -this.diveVel * 0.12;
+    const divePitch = this.riverPitch ?? (-this.diveVel * 0.12);
     if (this.airborne || this.onCoaster) {
       // 腾空/轨道姿态：机头随垂直速度俯仰（爬升抬头、下坠俯冲），转向压侧倾
       const pitch = THREE.MathUtils.clamp(
@@ -3419,6 +3731,16 @@ export class Boat {
       this.group.rotation.x += Math.cos(t * 47) * amp * 0.06;
     }
 
+    // 未完赛过场：船身慢慢卸力下沉 + 轻微左右晃，像跑跑卡丁车没冲线时的乏力收尾。
+    // 放在最后叠加，和受击抖动同理 —— 前面的波浪/漂移姿态每帧都在 lerp，夹在中间会被抹平。
+    if (this.dnfPose) {
+      const k = Math.min(1, this.dnfPose.t / this.dnfPose.dur);
+      const sag = THREE.MathUtils.smoothstep(k, 0.08, 0.62);
+      this.group.position.y -= sag * 0.26;
+      this.group.rotation.z += Math.sin(this.dnfPose.t * 2.6) * 0.10 * sag;
+      this.group.rotation.x += sag * 0.07;
+    }
+
     // 鱼雷翻船：整船绕纵轴翻到侧面（±180°）再翻回来，同时抬离水面。
     // 放在最后叠加，和受击抖动同理 —— 前面的姿态每帧都在 lerp，夹在中间会被抹平。
     // 本地艇和远程艇都走 #applyPose，所以这里一处就够两端都看得到。
@@ -3434,7 +3756,9 @@ export class Boat {
     // 掉出赛道：坠落最后一段整船闪烁（QQ 飞车掉峡谷那种"闪回"）。
     // blinkTimer 由 Game 每帧按剩余的坠落时间写进来，归零后自动恢复可见；
     // 写在这里而不是 Game 里，是因为远程艇也走 #applyPose，一处就够两端同步。
-    if (this.blinkTimer > 0) {
+    if (this.hidden) {
+      this.group.visible = false;
+    } else if (this.blinkTimer > 0) {
       this.group.visible = Math.floor(this.blinkTimer * 14) % 2 === 0;
     } else if (!this.group.visible) {
       this.group.visible = true;
@@ -3680,7 +4004,7 @@ export class Boat {
   setGhostAlpha(k) {
     const a = Math.max(0, Math.min(1, k));
     this.group.traverse((obj) => {
-      if (obj.isMesh && obj.material && obj.userData.__ghostMat) {
+      if (obj.isMesh && !isCharacterMesh(obj) && obj.material && obj.userData.__ghostMat) {
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of mats) if (m && m.transparent) m.opacity = 0.45 * a;
       }
@@ -3751,7 +4075,7 @@ export class Boat {
       // 新口径：受击艇在别人眼里是留在赛道原地冻结的透明影子（不再整艘消失），
       // 位置回放因对方本地已冻结、不再上报快照而自然停在最后一点；
       // 材质透明由 #enterVoidShadow 负责，这里只保证可见，计时结束换回原色。
-      this.group.visible = true;
+      if (!this.hidden) this.group.visible = true;
       if (this.voidTimer <= 0) this.#exitVoidShadow();
     }
     if (this.shieldTimer > 0) this.shieldTimer -= dt;
@@ -3924,8 +4248,14 @@ export class Boat {
 
   dispose() {
     this.scene.remove(this.group);
+    if (this.contactShadow) {
+      this.scene.remove(this.contactShadow);
+      this.contactShadow.geometry.dispose();
+      this.contactShadow.material.dispose();
+      this.contactShadow = null;
+    }
     this.group.traverse((obj) => {
-      if (obj.isMesh) {
+      if (obj.isMesh && !obj.userData.ornamentShared) {
         obj.geometry.dispose();
         if (obj.material && !obj.material.__shared) obj.material.dispose();
       }

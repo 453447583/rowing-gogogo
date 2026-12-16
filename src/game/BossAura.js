@@ -1,16 +1,15 @@
+import { astralMap, bandGeometry, runeBand } from './AstralArt.js';
 import * as THREE from 'three';
 import { getBossAura } from '../data/bossAuras.js';
 
 // 5 头 BOSS 的专属包围光环。
-// 全部程序化生成（Canvas 符文贴图 + Ring/Plane/Points/Line），不依赖新美术资源。
-//
 // 结构：
 //   root      挂在 boss.group 上，跟着 BOSS 走/转向（地面法阵、环绕粒子、爆发）
 //   column    挂在 scene 上，按世界坐标跟随 BOSS，并每帧面向相机（背后竖向法阵）
 //
 // 只做画面表现，不参与任何命中/伤害判定。
 
-const RUNE_CACHE = new Map();
+
 const DISC_CACHE = new Map();
 let SOFT_TEX = null;
 
@@ -60,344 +59,6 @@ function discTexture(key = 'dark') {
   return tex;
 }
 
-function circle(ctx, r) {
-  ctx.beginPath();
-  ctx.arc(0, 0, r, 0, Math.PI * 2);
-  ctx.stroke();
-}
-
-function ticks(ctx, r0, r1, n, width = 1.6) {
-  ctx.lineWidth = width;
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * Math.PI * 2;
-    const long = i % 4 === 0;
-    const rr = long ? r1 : r0 + (r1 - r0) * 0.32;
-    ctx.beginPath();
-    ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
-    ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
-    ctx.stroke();
-  }
-}
-
-function diamond(ctx, x, y, r) {
-  ctx.beginPath();
-  ctx.moveTo(x, y - r);
-  ctx.lineTo(x + r * 0.6, y);
-  ctx.lineTo(x, y + r);
-  ctx.lineTo(x - r * 0.6, y);
-  ctx.closePath();
-  ctx.stroke();
-}
-
-function polygon(ctx, r, n, rot = 0) {
-  ctx.beginPath();
-  for (let i = 0; i < n; i++) {
-    const a = rot + (i / n) * Math.PI * 2;
-    const x = Math.cos(a) * r;
-    const y = Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-  ctx.stroke();
-}
-
-/** 生成一张 512 的白色符文贴图（颜色由材质 color 染色） */
-function makeRuneTexture(style, kind) {
-  const key = `${style}:${kind}`;
-  if (RUNE_CACHE.has(key)) return RUNE_CACHE.get(key);
-  if (typeof document === 'undefined') return null;
-  const S = 512;
-  const c = document.createElement('canvas');
-  c.width = c.height = S;
-  const ctx = c.getContext('2d');
-  ctx.translate(S / 2, S / 2);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-  ctx.fillStyle = 'rgba(255,255,255,0.95)';
-  const R = S * 0.44;
-
-  if (kind === 'ground') {
-    ctx.lineWidth = 5;
-    circle(ctx, R);
-    ctx.lineWidth = 2.2;
-    circle(ctx, R * 0.84);
-    circle(ctx, R * 0.56);
-    ticks(ctx, R * 0.86, R * 0.99, 64, 1.8);
-    for (let i = 0; i < 12; i++) {
-      const a = (i / 12) * Math.PI * 2;
-      diamond(ctx, Math.cos(a) * R * 0.7, Math.sin(a) * R * 0.7, R * 0.035);
-    }
-
-    if (style === 'lava') {
-      for (let i = 0; i < 12; i++) {
-        ctx.save();
-        ctx.rotate((i / 12) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.arc(0, -R * 0.72, R * 0.14, Math.PI * 0.16, Math.PI * 0.84);
-        ctx.stroke();
-        ctx.restore();
-      }
-      for (let i = 0; i < 8; i++) {
-        ctx.save();
-        ctx.rotate((i / 8) * Math.PI * 2 + 0.2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.92, 0);
-        ctx.quadraticCurveTo(R * 1.04, -R * 0.07, R * 1.13, 0);
-        ctx.quadraticCurveTo(R * 1.04, R * 0.07, R * 0.92, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-      polygon(ctx, R * 0.42, 6, Math.PI / 6);
-    } else if (style === 'flame') {
-      for (let i = 0; i < 24; i++) {
-        ctx.save();
-        ctx.rotate((i / 24) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.86, 0);
-        ctx.quadraticCurveTo(R * 0.98, -R * 0.05, R * 1.08, 0);
-        ctx.quadraticCurveTo(R * 0.96, R * 0.06, R * 0.86, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-      polygon(ctx, R * 0.46, 6, 0);
-      polygon(ctx, R * 0.34, 3, -Math.PI / 2);
-      polygon(ctx, R * 0.34, 3, Math.PI / 2);
-    } else if (style === 'thunder') {
-      for (let i = 0; i < 8; i++) {
-        ctx.save();
-        ctx.rotate((i / 8) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.7, 0);
-        ctx.lineTo(R * 0.86, -R * 0.06);
-        ctx.lineTo(R * 0.92, R * 0.04);
-        ctx.lineTo(R * 1.1, -R * 0.08);
-        ctx.stroke();
-        ctx.restore();
-      }
-      polygon(ctx, R * 0.42, 3, -Math.PI / 2);
-      polygon(ctx, R * 0.42, 3, Math.PI / 2);
-      for (let i = 0; i < 6; i++) {
-        ctx.save();
-        ctx.rotate((i / 6) * Math.PI * 2 + Math.PI / 6);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.3, 0);
-        ctx.lineTo(R * 0.4, -R * 0.1);
-        ctx.lineTo(R * 0.5, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-    } else if (style === 'blood') {
-      for (let i = 0; i < 16; i++) {
-        ctx.save();
-        ctx.rotate((i / 16) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.9, 0);
-        ctx.quadraticCurveTo(R * 1.03, -R * 0.08, R * 1.12, R * 0.02);
-        ctx.quadraticCurveTo(R * 1.0, R * 0.08, R * 0.9, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-      // 新月
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.arc(0, 0, R * 0.34, Math.PI * 0.25, Math.PI * 1.75);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(R * 0.13, 0, R * 0.26, Math.PI * 0.3, Math.PI * 1.7, true);
-      ctx.stroke();
-      for (let i = 0; i < 12; i++) {
-        ctx.save();
-        ctx.rotate((i / 12) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.5, 0);
-        ctx.lineTo(R * 0.58, -R * 0.04);
-        ctx.stroke();
-        ctx.restore();
-      }
-    } else { // holy
-      ctx.lineWidth = 4;
-      polygon(ctx, R * 0.62, 3, -Math.PI / 2);
-      ctx.save();
-      ctx.rotate(Math.PI);
-      polygon(ctx, R * 0.62, 3, -Math.PI / 2);
-      ctx.restore();
-      for (let i = 0; i < 12; i++) {
-        ctx.save();
-        ctx.rotate((i / 12) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.88, 0);
-        ctx.lineTo(R * 1.1, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-      for (let i = 0; i < 6; i++) {
-        const a = (i / 6) * Math.PI * 2;
-        ctx.beginPath();
-        ctx.arc(Math.cos(a) * R * 0.62, Math.sin(a) * R * 0.62, R * 0.04, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
-  } else {
-    // 竖立法阵：外圈 + 中央纹章
-    ctx.lineWidth = 5;
-    circle(ctx, R);
-    ctx.lineWidth = 2;
-    circle(ctx, R * 0.86);
-    ticks(ctx, R * 0.87, R * 0.99, 32, 3);
-    for (let i = 0; i < 8; i++) {
-      ctx.save();
-      ctx.rotate((i / 8) * Math.PI * 2);
-      diamond(ctx, 0, -R * 0.74, R * 0.045);
-      ctx.restore();
-    }
-
-    if (style === 'lava' || style === 'flame') {
-      // 龙眼 / 火门
-      if (style === 'lava') {
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, R * 0.24, R * 0.12, 0, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(0, -R * 0.12);
-        ctx.lineTo(0, R * 0.12);
-        ctx.lineWidth = 6;
-        ctx.stroke();
-        for (let i = 0; i < 10; i++) {
-          ctx.save();
-          ctx.rotate((i / 10) * Math.PI * 2);
-          ctx.beginPath();
-          ctx.moveTo(R * 0.4, 0);
-          ctx.quadraticCurveTo(R * 0.52, -R * 0.08, R * 0.64, 0);
-          ctx.quadraticCurveTo(R * 0.52, R * 0.08, R * 0.4, 0);
-          ctx.stroke();
-          ctx.restore();
-        }
-      } else {
-        ctx.lineWidth = 5;
-        // 拱门
-        ctx.beginPath();
-        ctx.moveTo(-R * 0.34, R * 0.5);
-        ctx.lineTo(-R * 0.34, -R * 0.04);
-        ctx.arc(0, -R * 0.04, R * 0.34, Math.PI, 0);
-        ctx.lineTo(R * 0.34, R * 0.5);
-        ctx.stroke();
-        polygon(ctx, R * 0.24, 6, Math.PI / 6);
-        for (let i = 0; i < 6; i++) {
-          const a = (i / 6) * Math.PI * 2;
-          ctx.beginPath();
-          ctx.moveTo(Math.cos(a) * R * 0.5, Math.sin(a) * R * 0.5);
-          ctx.quadraticCurveTo(
-            Math.cos(a) * R * 0.62, Math.sin(a) * R * 0.62 - R * 0.08,
-            Math.cos(a) * R * 0.74, Math.sin(a) * R * 0.74,
-          );
-          ctx.stroke();
-        }
-      }
-    } else if (style === 'thunder') {
-      // 四支雷枪 + 中央折线闪电
-      ctx.lineWidth = 4;
-      for (let i = 0; i < 4; i++) {
-        ctx.save();
-        ctx.rotate((i / 4) * Math.PI * 2 + Math.PI / 4);
-        ctx.beginPath();
-        ctx.moveTo(0, -R * 0.5);
-        ctx.lineTo(R * 0.06, -R * 0.68);
-        ctx.lineTo(0, -R * 0.64);
-        ctx.lineTo(-R * 0.06, -R * 0.68);
-        ctx.closePath();
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(0, -R * 0.42);
-        ctx.lineTo(0, -R * 0.2);
-        ctx.stroke();
-        ctx.restore();
-      }
-      ctx.lineWidth = 6;
-      ctx.beginPath();
-      ctx.moveTo(-R * 0.08, -R * 0.34);
-      ctx.lineTo(R * 0.08, -R * 0.1);
-      ctx.lineTo(-R * 0.06, R * 0.02);
-      ctx.lineTo(R * 0.1, R * 0.3);
-      ctx.stroke();
-      polygon(ctx, R * 0.44, 3, -Math.PI / 2);
-    } else if (style === 'blood') {
-      // 血月 + 荆棘
-      ctx.globalAlpha = 0.22;
-      ctx.beginPath();
-      ctx.arc(0, 0, R * 0.4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.arc(0, 0, R * 0.4, Math.PI * 0.2, Math.PI * 1.8);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(R * 0.16, 0, R * 0.3, Math.PI * 0.28, Math.PI * 1.72, true);
-      ctx.stroke();
-      for (let i = 0; i < 14; i++) {
-        ctx.save();
-        ctx.rotate((i / 14) * Math.PI * 2);
-        ctx.beginPath();
-        ctx.moveTo(R * 0.52, 0);
-        ctx.quadraticCurveTo(R * 0.68, -R * 0.1, R * 0.8, 0);
-        ctx.stroke();
-        ctx.restore();
-      }
-      for (let i = 0; i < 5; i++) {
-        ctx.beginPath();
-        ctx.moveTo(-R * 0.3 + i * R * 0.15, R * 0.42);
-        ctx.lineTo(-R * 0.3 + i * R * 0.15, R * 0.58);
-        ctx.stroke();
-      }
-    } else { // holy
-      // 六翼光轮
-      ctx.lineWidth = 4;
-      polygon(ctx, R * 0.5, 3, -Math.PI / 2);
-      ctx.save();
-      ctx.rotate(Math.PI);
-      polygon(ctx, R * 0.5, 3, -Math.PI / 2);
-      ctx.restore();
-      for (const side of [-1, 1]) {
-        for (let i = 0; i < 3; i++) {
-          ctx.save();
-          ctx.scale(side, 1);
-          ctx.beginPath();
-          ctx.moveTo(R * 0.26, -R * 0.08 + i * R * 0.16);
-          ctx.quadraticCurveTo(R * 0.55, -R * 0.34 + i * R * 0.18, R * 0.88, -R * 0.16 + i * R * 0.2);
-          ctx.quadraticCurveTo(R * 0.56, -R * 0.1 + i * R * 0.18, R * 0.26, -R * 0.08 + i * R * 0.16);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-      for (let i = 0; i < 3; i++) {
-        ctx.save();
-        ctx.rotate((i / 3) * Math.PI * 2 + Math.PI / 2);
-        ctx.beginPath();
-        ctx.moveTo(0, -R * 0.14);
-        ctx.lineTo(0, -R * 0.34);
-        ctx.stroke();
-        ctx.restore();
-      }
-      // 碎裂圣环：断开的几段
-      for (let i = 0; i < 5; i++) {
-        ctx.beginPath();
-        ctx.arc(0, 0, R * 0.68, (i / 5) * Math.PI * 2, (i / 5) * Math.PI * 2 + 0.7);
-        ctx.stroke();
-      }
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  RUNE_CACHE.set(key, tex);
-  return tex;
-}
-
-// ---------- 光环本体 ----------
-
 export class BossAura {
   constructor({ scene, group, def, getCamera, hexVariant = false }) {
     this.scene = scene;
@@ -408,8 +69,9 @@ export class BossAura {
     this.hexOn = !!hexVariant;
     this.R = def.radius || 5;
     this.H = def.height || 7;
-    this.RUNE = makeRuneTexture(this.cfg.style, 'ground');
-    this.COLUMN_RUNE = makeRuneTexture(this.cfg.style, 'column');
+    const hostile = ['blood', 'flame', 'lava'].includes(this.cfg.style);
+    this.RUNE = astralMap(hostile ? 'omen' : 'sanctum');
+    this.COLUMN_RUNE = astralMap(hostile ? 'crest' : 'sanctum');
 
     this.time = Math.random() * 10;
     this.phase = 1;
@@ -446,9 +108,7 @@ export class BossAura {
         depthWrite: false, blending: THREE.NormalBlending,
         side: THREE.DoubleSide, fog: false,
       });
-      const geo = this.RUNE
-        ? new THREE.PlaneGeometry(this.R * layer.scale, this.R * layer.scale)
-        : new THREE.RingGeometry(this.R * layer.scale * 0.4, this.R * layer.scale * 0.5, 96);
+      const geo = new THREE.PlaneGeometry(this.R * layer.scale, this.R * layer.scale);
       const mesh = new THREE.Mesh(geo, mat);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = dy;
@@ -486,7 +146,7 @@ export class BossAura {
         depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
       });
       const inner = Math.max(0.1, this.R * ring.radius - this.R * ring.width);
-      const mesh = new THREE.Mesh(new THREE.RingGeometry(inner, this.R * ring.radius, 128), mat);
+      const mesh = runeBand(bandGeometry(inner, this.R * ring.radius, 128), mat);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = 0.02;
       mesh.renderOrder = 3;
@@ -503,7 +163,7 @@ export class BossAura {
         color: p?.color ?? this.cfg.tint, transparent: true, opacity: 0,
         depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
       });
-      const mesh = new THREE.Mesh(new THREE.RingGeometry(0.965, 1, 128), mat);
+      const mesh = runeBand(bandGeometry(0.965, 1, 128), mat);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = 0.04 + i * 0.004;
       mesh.renderOrder = 4;
@@ -864,9 +524,7 @@ export class BossAura {
       depthWrite: false, blending: THREE.NormalBlending, side: THREE.DoubleSide, fog: false,
     });
     const scale = this.R * (this.cfg.ground.outer.scale + 0.8);
-    const geo = this.RUNE
-      ? new THREE.PlaneGeometry(scale, scale)
-      : new THREE.RingGeometry(scale * 0.42, scale * 0.5, 96);
+    const geo = new THREE.PlaneGeometry(scale, scale);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = 0.03;

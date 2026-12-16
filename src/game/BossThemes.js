@@ -182,6 +182,8 @@ export class BossThemes {
     this.current = theme.id;
     this.stage = stage;
     this.rockLayout = theme.rocks.layout;
+    // 换主题先撤掉上一关的装饰海草隐身区；本关若有新海草会在 #buildTropical 里重报。
+    this.arena?.setDecorKelpZones?.([]);
 
     this.env.setWeather(theme.weather);
     // RealSky 模式下天空随主题天气自动换（雾/太阳/云都由 setWeather 接管），
@@ -278,12 +280,14 @@ export class BossThemes {
     return s;
   }
 
-  #riseSprite(tex, color, opacity, scale, span, speed) {
+  #riseSprite(tex, color, opacity, scale, span, speed, opts = {}) {
     const s = this.#sprite(tex, color, opacity, scale);
-    s.position.y = this.rng() * span;
-    this.risers.push({
-      mesh: s, baseY: 0, span, speed, opacity,
-    });
+    // 默认行为保持原样（从 y=0 起随机高度）；火山口喷发要传 baseY，
+    // 否则升到 span 后会掉回海面，看起来不是从山顶喷出来。
+    const baseY = opts.baseY ?? 0;
+    const phase = opts.phase ?? this.rng();
+    s.position.y = baseY + phase * span;
+    this.risers.push({ mesh: s, baseY, span, speed, opacity });
     return s;
   }
 
@@ -315,79 +319,100 @@ export class BossThemes {
   // ---------- 第一关：火山熔岩海 ----------
   #buildVolcano() {
     const rng = this.rng;
-    // 远景火山：五座高低错落、集中在出生点正前方 ±64° 的扇形里排成一片。
-    // 距离必须收到 190~260m —— 雾密度 0.0066，放到 300m 开外会被雾吃干净（看不清）。
-    const rockMat = this.#std({ color: 0x1d1614, roughness: 1.0, metalness: 0.02 });
-    // 扇形收在 ±40° 内：追尾镜头的横向视野约 ±45°，张太开会拍到画外去
-    const VOLC = [
-      { deg: -40, dist: 250, h: 56 },
-      { deg: -20, dist: 215, h: 78 },
-      { deg: 0, dist: 192, h: 96 },
-      { deg: 20, dist: 225, h: 64 },
-      { deg: 40, dist: 255, h: 84 },
-    ];
-    for (let i = 0; i < VOLC.length; i++) {
-      const spec = VOLC[i];
-      const a = Math.PI + THREE.MathUtils.degToRad(spec.deg); // 正前方 = -Z
-      const dist = spec.dist;
-      const h = spec.h;
-      const r = h * 0.8;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(r, h, 7), rockMat);
-      cone.position.set(Math.cos(a) * dist, h / 2 - 12, Math.sin(a) * dist);
-      this.group.add(cone);
-      // 火山口熔岩光
-      if (h < 70) continue;
+    // 远景火山：五座高低错落，铺在出生镜头正前方（镜头在 +Z 朝 -Z 看）。
+    // 2026-12-13 修复：旧公式 `a = PI + deg; z = sin(a)*dist` 实际把 deg=0 放到了
+    // +Z（镜头背后），只剩一座在 289m 外被雾吃掉，所以玩家看不到火山。
+    // 正确口径：deg=0 → x=0/z=-dist；正 deg 向镜头右侧（+X）偏。
+    // 雾密度 0.0066：距离压到 105~160m，透过率约 0.24~0.60，山体才看得清。
+    // 模型宽高比约 2.6:1，按目标宽度归一化；熔岩口/烟柱/火星锚点跟着顶面高度。
+    const volcanoSlots = [];
+    // 模型原生宽高比 2:0.76；归一化按宽度后把 Y 拉 1.75 倍，实际高度≈h，
+    // 这样熔岩口/烟柱/火星锚点直接用 -12+h，和原程序化锥体完全对齐。
+    const volcanoTopY = (h) => -12 + h;
+    const volcanoPos = (spec) => {
+      const a = THREE.MathUtils.degToRad(spec.deg);
+      return { x: Math.sin(a) * spec.dist, z: -Math.cos(a) * spec.dist };
+    };
+    const addCrater = (spec, x, z, speed, phase) => {
+      const big = spec.h >= 45;
       const crater = new THREE.Mesh(
-        new THREE.CircleGeometry(r * 0.17, 18),
+        new THREE.CircleGeometry(spec.h * (big ? 0.2 : 0.16), 20),
         new THREE.MeshBasicMaterial({
-          color: 0xff5a1e, transparent: true, opacity: 0.85,
-          blending: THREE.AdditiveBlending, depthWrite: false,
+          color: big ? 0xff5a1e : 0xe04a18, transparent: true,
+          opacity: big ? 0.9 : 0.72,
+          blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
         }),
       );
       crater.rotation.x = -Math.PI / 2;
-      crater.position.set(cone.position.x, h - 13, cone.position.z);
+      crater.position.set(x, volcanoTopY(spec.h) + 0.4, z);
       this.group.add(crater);
-      this.pulsers.push({ mat: crater.material, base: 0.7, amp: 0.18, speed: 1.6 + i * 0.4, phase: i });
-    }
-
-    // 开场镜头右侧（+X 那侧）补三座同款火山锥，两侧都有山才有"山谷包围"感
-    const VOLC_RIGHT = [
-      { deg: -28, dist: 270, h: 52 },
-      { deg: 2, dist: 238, h: 86 },
-      { deg: 32, dist: 264, h: 64 },
+      this.pulsers.push({ mat: crater.material, base: big ? 0.7 : 0.55, amp: 0.18, speed, phase });
+    };
+    // 2026-12-13 布局再修正：用户要的是绕整个圆形竞技场左右分布，
+    // 不是出生镜头正前方一排。deg 以场地中心为原点，0=正前方(-Z)，
+    // 每 45° 一座绕满一圈：45/90/135 在右半场，225/270/315 在左半场，
+    // 0/180 分别在前后中轴。转身、绕场都能看到火山，不再挤在一个扇区。
+    const VOLC = [
+      { deg: 0, dist: 128, h: 56 },
+      { deg: 45, dist: 138, h: 46 },
+      { deg: 90, dist: 132, h: 52 },
+      { deg: 135, dist: 142, h: 42 },
+      { deg: 180, dist: 128, h: 56 },
+      { deg: 225, dist: 138, h: 46 },
+      { deg: 270, dist: 132, h: 52 },
+      { deg: 315, dist: 142, h: 42 },
     ];
-    for (const spec of VOLC_RIGHT) {
-      const a = THREE.MathUtils.degToRad(spec.deg);
-      const r = spec.h * 0.8;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(r, spec.h, 7), rockMat);
-      cone.position.set(Math.cos(a) * spec.dist, spec.h / 2 - 12, Math.sin(a) * spec.dist);
-      this.group.add(cone);
-      if (spec.h > 70) {
-        const crater = new THREE.Mesh(
-          new THREE.CircleGeometry(r * 0.17, 18),
-          new THREE.MeshBasicMaterial({
-            color: 0xff5a1e, transparent: true, opacity: 0.85,
-            blending: THREE.AdditiveBlending, depthWrite: false,
-          }),
-        );
-        crater.rotation.x = -Math.PI / 2;
-        crater.position.set(cone.position.x, spec.h - 13, cone.position.z);
-        this.group.add(crater);
-        this.pulsers.push({ mat: crater.material, base: 0.7, amp: 0.18, speed: 2 + spec.deg * 0.05, phase: spec.deg });
-      }
+    for (let i = 0; i < VOLC.length; i++) {
+      const spec = VOLC[i];
+      const { x, z } = volcanoPos(spec);
+      volcanoSlots.push({
+        // 实测 GLB 内部节点已把模型底面对齐到局部 y=0（不是几何 bbox 中心），
+        // 所以根节点的 y 直接就是山脚高度；抬 h/2 会让山体悬空在海面上。
+        x, z, y: -12, ry: rng() * Math.PI * 2,
+        normalize: spec.h * 1.5, stretch: [1, 1.75, 1],
+      });
+      addCrater(spec, x, z, 1.4 + i * 0.22, i * 0.9);
     }
+    // 模型本身非常暗（深褐近黑），远景再叠雾会只剩一团黑影；
+    // 给实例材质加一点暖色自发光，保留原贴图纹理的同时让山体轮廓和火山口读得出来。
+    // 尺寸修正后模型已经足够醒目，不需要额外自发光/关雾（会把整屏泛白）。
+    this.#addDecorInstances('/models/props/volcano_cone.glb', volcanoSlots, 'volcano-cone');
 
     const smokeTex = radialTexture();
     for (const spec of VOLC) {
-      if (spec.h < 70) continue;
-      const a = Math.PI + THREE.MathUtils.degToRad(spec.deg);
+      if (spec.h < 45) continue;
+      const { x, z } = volcanoPos(spec);
       for (let k = 0; k < 5; k++) {
-        const s = this.#riseSprite(smokeTex, 0x35201a, 0.3, 40 + rng() * 26, 110, 5 + rng() * 4);
-        s.position.set(
-          Math.cos(a) * spec.dist + (rng() - 0.5) * 26,
-          spec.h - 10 + k * 18,
-          Math.sin(a) * spec.dist + (rng() - 0.5) * 26,
-        );
+        // 必须把 baseY 绑到山顶，否则 smoke 升到 span 后会掉回海面。
+        const s = this.#riseSprite(smokeTex, 0x35201a, 0.3, 40 + rng() * 26, 110, 5 + rng() * 4, {
+          baseY: volcanoTopY(spec.h) + 2, phase: k / 5,
+        });
+        s.position.x = x + (rng() - 0.5) * 26;
+        s.position.z = z + (rng() - 0.5) * 26;
+      }
+    }
+
+    // 山顶火光喷发：每座火山 3 枚加色柔光，沿各自山顶高度循环上溅并淡出。
+    // 旧的火星粒子太细太散，单看像天上飘火花，看不出"从火山口喷出来"。
+    const glowTex = radialTexture();
+    for (const spec of VOLC) {
+      const { x, z } = volcanoPos(spec);
+      // 外层橙红烟光 + 内层亮黄核心，两层错开相位才有"溅出来"的层次。
+      for (let k = 0; k < 4; k++) {
+        const s = this.#riseSprite(glowTex, 0xff3d08, 0.58, spec.h * 0.75, spec.h * 1.25, spec.h * 0.3, {
+          baseY: volcanoTopY(spec.h) + 1, phase: (k + rng() * 0.5) / 4,
+        });
+        s.position.x = x + (rng() - 0.5) * spec.h * 0.3;
+        s.position.z = z + (rng() - 0.5) * spec.h * 0.3;
+        s.material.fog = false;
+      }
+      for (let k = 0; k < 3; k++) {
+        const s = this.#riseSprite(glowTex, 0xffd084, 0.95, spec.h * 0.32, spec.h * 0.95, spec.h * 0.38, {
+          baseY: volcanoTopY(spec.h) + 2, phase: (k + rng() * 0.4) / 3,
+        });
+        s.position.x = x + (rng() - 0.5) * spec.h * 0.14;
+        s.position.z = z + (rng() - 0.5) * spec.h * 0.14;
+        s.material.fog = false;
       }
     }
 
@@ -448,15 +473,14 @@ export class BossThemes {
     // 旧版是 (rng-0.5)*150 整片随机撒，看起来像"天上凭空冒火花"，看不出从哪来的。
     const sparkSources = [];
     for (const spec of VOLC) {
-      if (spec.h < 70) continue;
-      const a = Math.PI + THREE.MathUtils.degToRad(spec.deg);
+      const { x, z } = volcanoPos(spec);
       sparkSources.push({
-        x: Math.cos(a) * spec.dist,
-        z: Math.sin(a) * spec.dist,
-        y: spec.h - 13,
-        spread: spec.h * 0.09,
-        rise: 26,
-        weight: 2,
+        x,
+        z,
+        y: volcanoTopY(spec.h) - 2,
+        spread: spec.h * 0.16,
+        rise: 18 + spec.h * 0.55,
+        weight: 4,
       });
     }
     for (const spec of this.rockLayout) {
@@ -476,7 +500,7 @@ export class BossThemes {
       return sparkSources[0];
     };
     const sparkPts = this.#particles(
-      140, 0xff7a30, 0.55, 0.85,
+      260, 0xffb050, 0.85, 1.0,
       () => {
         const src = pickSource();
         const a = rng() * Math.PI * 2;
@@ -486,7 +510,7 @@ export class BossThemes {
           x: src.x + Math.cos(a) * rad,
           y: src.y + rng() * 3,
           z: src.z + Math.sin(a) * rad,
-          sp: 2 + rng() * 5,
+          sp: 3 + rng() * 7,
         };
       },
       (data, pos, geo, time, dt) => {
@@ -513,6 +537,11 @@ export class BossThemes {
       if (!pts) continue;
       pts.material.map = softDot;
       pts.material.needsUpdate = true;
+    }
+    // 火星是远景喷发信号，别被雾压掉；火山灰仍保留雾融进环境。
+    if (sparkPts) {
+      sparkPts.material.fog = false;
+      sparkPts.material.needsUpdate = true;
     }
   }
 
@@ -590,7 +619,14 @@ export class BossThemes {
         scale: 1.0 + rng() * 1.0,
       });
     }
-    this.#addDecorInstances('/models/hazards/hazard_kelp.glb', kelpSlots, 'kelp', { float: true });
+    // 2026-12-12 换混元3D 深海海草（有体积蓝绿带状叶），替代原面片 hazard_kelp；
+    // 新模型约 1.0m 高，用 normalize=2.6 拉到与原海草相近的视觉尺度。
+    // 模型换了但玩法不能丢：这些可见海草同样进隐身判定（半透明 + BOSS 断锁定）。
+    // 半径按实际 scale 估，船压到叶丛上就触发，不会覆盖整片外圈海域。
+    this.arena?.setDecorKelpZones?.(kelpSlots.map((s) => ({
+      x: s.x, z: s.z, r: 2.2 + (s.scale ?? 1) * 0.9,
+    })));
+    this.#addDecorInstances('/models/props/sea_kelp.glb', kelpSlots, 'kelp', { float: true, normalize: 2.6 });
 
     // 木船残骸的位置不再放大型道具：shipwreck.glb 露出水面只剩一根斜插的木板，
     // 而 12m 的礁石/残骸没有碰撞体（会穿模），所以这块留给上面的礁盘。
@@ -777,6 +813,16 @@ export class BossThemes {
     }
     this.#addDecorInstances('/models/props/iceberg_large.glb', largeBergs, 'iceberg-large');
     this.#addDecorInstances('/models/props/iceberg_small.glb', smallBergs, 'iceberg-small');
+
+    // 第五关「圣辉雪原」专属地标（2026-12-13 混元3D）：
+    // 只做远景视觉锚点，不进 decorColliders，判定/碰撞完全不变。
+    if (this.stage === 5) {
+      this.#addDecorInstances('/models/props/seraph_landmark.glb', [
+        { x: 0, z: -150, y: -6, ry: 0, normalize: 46 },
+        { x: -102, z: -105, y: -6, ry: 0.7, normalize: 28 },
+        { x: 102, z: -105, y: -6, ry: -0.7, normalize: 28 },
+      ], 'seraph-landmark');
+    }
 
     // 场内漂浮碎冰：按原 Icosahedron 的直径（5~10m）缩 iceberg_small
     const chunkSlots = [];
@@ -984,17 +1030,27 @@ export class BossThemes {
     }
 
     // ===== 宇宙星球海洋：写实行星 / 金冠 / 金树林 / 金火山 / 流星雨 =====
-    // 三颗写实行星：默认镜头朝 -Z，按屏幕横向 -35° / 0° / +35° 均匀铺在天空
-    // 中线两侧，大中小三档尺寸形成层次；左右两颗压到圣阳高度（画面中部），
-    // 中间那颗抬高到圣阳上方，避开日盘。
+    // 赛场天空环：四颗星球以竞技场圆心为轴，按 90° 均匀挂在天空里，不再固定贴着
+    // 玩家初始朝向。半径 235m、高度 ~100m，从场内任意位置看都落在仰角 20° 左右的
+    // 天空中部。90° 间隔小于默认水平视场(约 94°)+星球自身视角，所以不管赛艇绕到
+    // 哪一侧、镜头朝哪，画面里至少有一颗；四颗高度略有错落，不会像一排挂灯。
+    const skyR = 235;
+    const skySpot = (deg, y) => {
+      const a = (deg * Math.PI) / 180;
+      return { x: Math.sin(a) * skyR, y, z: -Math.cos(a) * skyR };
+    };
     this.#addPlanet('/models/planets/planet_afroditi.glb', {
-      x: -205, y: 88, z: -240, size: 74, rx: 0.05, ry: -0.35, spin: 0.018,
+      ...skySpot(-25, 88), size: 78, rx: 0.05, ry: -0.35, spin: 0.018,
     });
     this.#addPlanet('/models/planets/planet_earth.glb', {
-      x: 0, y: 168, z: -335, size: 54, rx: 0.03, ry: 0.5, spin: 0.014,
+      ...skySpot(65, 94), size: 56, rx: 0.03, ry: 0.5, spin: 0.014,
     });
     this.#addPlanet('/models/planets/purple_planet.glb', {
-      x: 208, y: 92, z: -240, size: 42, rx: 0.08, ry: 0.2, spin: 0.026,
+      ...skySpot(155, 84), size: 46, rx: 0.08, ry: 0.2, spin: 0.026,
+    });
+    // 第四颗复用小行星模型补上最后一个 90° 空档，保证 360° 没有看不到星球的朝向。
+    this.#addPlanet('/models/planets/purple_planet.glb', {
+      ...skySpot(245, 90), size: 50, rx: 0.02, ry: -0.9, spin: 0.022,
     });
 
     // 黄金巨冠：远景浮空的金冠遗迹，作为「圣阳王座」的意象
@@ -1047,78 +1103,6 @@ export class BossThemes {
       this.#addDecorInstances('/models/magma/volcanic_pillar.glb', pillars, 'gold-pillar', {
         normalize: 24, tint: 0xffbe4a,
       });
-    }
-
-    // 金色火山：比第一关的熔岩火山更高更亮，火山口喷金色光柱
-    const goldRockMat = this.#std({
-      color: 0x33240e, roughness: 0.95, metalness: 0.06,
-      emissive: 0xffa020, emissiveIntensity: 0.1,
-    });
-    const GOLD_VOLC = [
-      { deg: -34, dist: 262, h: 68 },
-      { deg: -12, dist: 228, h: 92 },
-      { deg: 10, dist: 236, h: 78 },
-      { deg: 32, dist: 268, h: 62 },
-    ];
-    this.goldCraters = [];
-    for (let i = 0; i < GOLD_VOLC.length; i++) {
-      const spec = GOLD_VOLC[i];
-      const a = Math.PI + THREE.MathUtils.degToRad(spec.deg);
-      const r = spec.h * 0.82;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(r, spec.h, 7), goldRockMat);
-      cone.position.set(Math.cos(a) * spec.dist, spec.h / 2 - 12, Math.sin(a) * spec.dist);
-      this.group.add(cone);
-      const crater = new THREE.Mesh(
-        new THREE.CircleGeometry(r * 0.18, 18),
-        new THREE.MeshBasicMaterial({
-          color: 0xffe08a, transparent: true, opacity: 0.9,
-          blending: THREE.AdditiveBlending, depthWrite: false,
-        }),
-      );
-      crater.rotation.x = -Math.PI / 2;
-      crater.position.set(cone.position.x, spec.h - 13, cone.position.z);
-      this.group.add(crater);
-      this.pulsers.push({
-        mat: crater.material, base: 0.78, amp: 0.16, speed: 1.4 + i * 0.3, phase: i,
-      });
-      // 火山口金色喷发：同一条粒子里的粒子各自绑定火山，循环上升
-      this.goldCraters.push({ x: crater.position.x, z: crater.position.z, y: spec.h - 13 });
-    }
-
-    // 金色火山喷发粒子：从每个火山口向上抛洒金屑
-    if (this.goldCraters.length) {
-      const craters = this.goldCraters;
-      this.#particles(
-        260, 0xffd77a, 0.9, 0.9,
-        () => {
-          const c = craters[Math.floor(rng() * craters.length)];
-          return {
-            x: c.x + (rng() - 0.5) * 10,
-            y: c.y + rng() * 8,
-            z: c.z + (rng() - 0.5) * 10,
-            rise: 6 + rng() * 12,
-            drift: (rng() - 0.5) * 4,
-            life: rng(),
-            crater: c,
-          };
-        },
-        (data, pos, geo, time, dt) => {
-          for (let i = 0; i < data.length; i++) {
-            const d = data[i];
-            d.y += d.rise * dt;
-            d.x += d.drift * dt;
-            d.life += dt * 0.16;
-            if (d.life > 1) {
-              d.life = 0;
-              d.x = d.crater.x + (rng() - 0.5) * 10;
-              d.y = d.crater.y + rng() * 4;
-              d.z = d.crater.z + (rng() - 0.5) * 10;
-            }
-            pos[i * 3] = d.x; pos[i * 3 + 1] = d.y; pos[i * 3 + 2] = d.z;
-          }
-          geo.attributes.position.needsUpdate = true;
-        },
-      );
     }
 
     // 金色流星雨：斜向坠落的金色光点，落到海面后回到高空循环
@@ -1239,13 +1223,19 @@ export class BossThemes {
    * opts.tint：给实例材质染色（金树林/金陨岩复用同一批 GLB）。染色会克隆材质，
    *   克隆体登记到 ownedMats，换关时只释放材质、不碰共享贴图。
    */
-  #addDecorInstances(url, slots, name, { float = false, normalize = 0, tint = null } = {}) {
+  #addDecorInstances(url, slots, name, {
+    float = false, normalize = 0, tint = null, emissive = null,
+    emissiveIntensity = 0.18, stretch = null, noFog = false,
+  } = {}) {
     if (!slots.length) return;
     const group = this.group;
     loadDecorScene(url).then((src) => {
       if (!src || !group || !group.parent) return;
       let maxDim = 0;
-      if (normalize) {
+      // 顶层 normalize 和逐槽位 normalize 都必须触发包围盒测量。
+      // 之前只判断顶层参数，火山锥把目标尺寸写在 slot 上，maxDim 一直是 0，
+      // 缩放系数退化成 1，2 米原始模型直接变成 0.7 米小土包，玩家当然看不到。
+      if (normalize || slots.some((s) => s.normalize)) {
         const size = new THREE.Box3().setFromObject(src).getSize(new THREE.Vector3());
         maxDim = Math.max(size.x, size.y, size.z) || 1;
       }
@@ -1253,24 +1243,33 @@ export class BossThemes {
         const root = src.clone(true);
         root.position.set(s.x, s.y ?? 0, s.z);
         root.rotation.set(s.rx || 0, s.ry || 0, s.rz || 0);
-        // scale 支持数字或 [x,y,z]：木桩这类要"细长"的件不能等比放大
+        // scale 支持数字或 [x,y,z]：木桩这类要"细长"的件不能等比放大。
+        // stretch 在归一化之后再乘，用来修正模型原生宽高比（火山锥要拉高才像山）。
         const target = s.normalize ?? normalize;
-        if (Array.isArray(s.scale)) root.scale.set(s.scale[0], s.scale[1], s.scale[2]);
-        else if (target && maxDim) root.scale.setScalar((s.scale ?? 1) * (target / maxDim));
-        else root.scale.setScalar(s.scale ?? 1);
+        const st = s.stretch ?? stretch;
+        const k = target && maxDim ? (s.scale ?? 1) * (target / maxDim) : (s.scale ?? 1);
+        if (Array.isArray(st)) root.scale.set(k * st[0], k * st[1], k * st[2]);
+        else root.scale.setScalar(k);
         root.name = name;
         root.traverse((o) => {
           if (!o.isMesh) return;
           o.castShadow = true;
           o.receiveShadow = true;
-          if (tint != null) {
+          if (tint != null || emissive != null) {
             const paint = (m) => {
               const c = m.clone();
-              if (c.color) c.color.setHex(tint);
+              if (tint != null && c.color) c.color.setHex(tint);
               if (c.emissive) {
-                c.emissive.setHex(tint);
-                c.emissiveIntensity = Math.max(c.emissiveIntensity || 0, 0.18);
+                if (emissive != null) {
+                  c.emissive.setHex(emissive);
+                  c.emissiveIntensity = emissiveIntensity;
+                } else if (tint != null) {
+                  c.emissive.setHex(tint);
+                  c.emissiveIntensity = Math.max(c.emissiveIntensity || 0, 0.18);
+                }
               }
+              // 远景山体专用：雾会把 150m 外的自发光也压成暗红，关掉雾保留轮廓。
+              if (noFog) c.fog = false;
               this.ownedMats.push(c);
               return c;
             };
@@ -1295,6 +1294,8 @@ export class BossThemes {
   }
 
   #clear() {
+    // 换关/退出时撤掉主题海草隐身区；新主题在 #buildTropical 里重新上报。
+    this.arena?.setDecorKelpZones?.([]);
     // 金色主题专属的前侧补光（见 #buildSeraph）
     if (this.fillLight) {
       this.scene.remove(this.fillLight);

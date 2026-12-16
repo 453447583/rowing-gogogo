@@ -64,6 +64,23 @@ export const BOSS_SKILLS = {
     fxScale: 1.3, fxScale2: 1.7,
     hitFx: 'fxClawSlash', hitFxScale: 0.85,
   },
+  // 2026-12-08 火龙近战连招（Blender 新骨骼 biteCombo）：
+  // 贴脸时不再只剩尾扫，补一记短前摇的正面撕咬/翼拍；数值低于远程技能。
+  biteCombo: {
+    id: 'biteCombo', name: '裂颚连咬', kind: 'cone', angle: 78, range: 18,
+    sfx: 'boss_tail_sweep',
+    damage: 16, cooldown: 10, telegraph: 1.25, visual: 'fire',
+    anim: 'biteCombo', fx: ['fxClawSlash'], fxScale: 1.5,
+    hitFx: 'fxClawSlash', hitFxScale: 1.0,
+  },
+  // 2026-12-08 雷骑士近战连招（Blender 新骨骼 rushCombo）：正面双段回斩。
+  rushCombo: {
+    id: 'rushCombo', name: '雷霆回斩', kind: 'cone', angle: 105, range: 22,
+    sfx: 'boss_sword_slash',
+    damage: 15, cooldown: 10, telegraph: 1.2, visual: 'thunder', element: 'thunder',
+    anim: 'rushCombo', fx: ['fxSwordLightning'], fxScale: 1.6,
+    hitFx: 'fxClawSlash', hitFxScale: 1.0,
+  },
   sweep: {
     id: 'sweep', name: '尾扫冲击', kind: 'ring', radius: 20,
     sfx: 'boss_tail_sweep',
@@ -278,6 +295,8 @@ export const BOSS_SKILLS = {
     cooldown: 23, telegraph: 2.0, visual: 'thunder', element: 'thunder',
     anim: 'jumpSlam', fx: [], fxScale: 1.2,
     hitFx: 'fxBoltStorm', hitFxScale: 1.3,
+    // 下车角色可以靠起跳躲掉（2026-12-12 用户口径：全游戏仅三招可跳跃回避）
+    jumpSafe: true,
   },
   rage: {
     id: 'rage', name: '狂怒', kind: 'buff', duration: 10,
@@ -294,7 +313,7 @@ export const BOSS_SKILLS = {
     radius: 64, duration: 2.8, power: 13, damage: 14,
     cooldown: 15, telegraph: 1.8, visual: 'blood',
     anim: 'pull', fx: ['fxBigVortex'], fxScale: 1.3,
-    hitFx: 'hit', hitFxScale: 2,
+    hitFx: 'fxMagicDark', hitFxScale: 0.42,
   },
   // 血幕降临：全屏大招。多人的解法是**任意两艘赛艇贴靠**（物理接触），
   // 只剩一人时改躲场地中央的「安全柱」。没解的玩家全体扣血。
@@ -359,6 +378,8 @@ export const BOSS_SKILLS = {
     // 抬身前压 + 双翼下砸（fd_skills.glb），砸下去的瞬间三根水柱破水
     anim: 'riftSlam', fx: ['fxMagic1Water'], fxScale: 1.2,
     hitFx: 'fxWaterImpact', hitFxScale: 1.0,
+    // 下车角色可以靠起跳躲掉（全游戏仅三招可跳跃回避）
+    jumpSafe: true,
   },
   // 第一关 · 熔岩追猎（第 5 招）：全场唯一"追着人跑"的技能。
   // 一道带热浪扭曲的光柱锁住一艘赛艇，红圈以 trackSpeed 追船，
@@ -478,6 +499,8 @@ export const BOSS_SKILLS = {
     icon: 'holy', sfx: 'boss_herald_slam', hitKind: 'launched',
     fx: ['fxHolySandstorm'], fxScale: 5.0,
     hitFx: 'fxMagicThunder', hitFxScale: 2.6,
+    // 下车角色可以靠起跳躲掉（全游戏仅三招可跳跃回避）
+    jumpSafe: true,
   },
   abyssRoar: {
     id: 'abyssRoar', name: '深渊咆哮', kind: 'ring', radius: 20,
@@ -604,6 +627,34 @@ export const BOSS_SKILLS = {
     fx: ['fxHoly1'], fxScale: 1.6,
     hitFx: 'fxHolySandstorm', hitFxScale: 1.8,
     toast: '⑨ 圣痕·分摊！被标记者 3 秒后爆炸，靠近队友会提前引爆',
+  },
+  // ---------- 4~6 关追加 · Blender 新骨骼连招 ----------
+  // 三关各补一记贴脸连招：数值低于各自大招，但前摇短、覆盖正面大扇形，
+  // 逼玩家在 BOSS 抬手瞬间横向拉开，而不是无脑后撤。
+  // 动作来自 scripts/build-boss-combo-anims.py（bd_combo / ab_combo / seraph_combo）。
+  bloodRend: {
+    id: 'bloodRend', name: '裂魂连斩', kind: 'cone', angle: 96, range: 20,
+    sfx: 'boss_blood_curse',
+    damage: 17, cooldown: 10, telegraph: 1.2, visual: 'blood',
+    anim: 'bloodRend', fx: ['fxBlow1'], fxScale: 1.4,
+    hitFx: 'fxMagicDark', hitFxScale: 0.9,
+    toast: '🩸 裂魂连斩！血魔贴身双段横斩，往侧后拉',
+  },
+  heraldJudgement: {
+    id: 'heraldJudgement', name: '裁决连斩', kind: 'cone', angle: 102, range: 22,
+    icon: 'holy', sfx: 'boss_herald_sweep', hitKind: 'spin',
+    damage: 18, cooldown: 11, telegraph: 1.25, visual: 'blood',
+    anim: 'judgeCombo', fx: ['fxMagic1Holy'], fxScale: 1.6,
+    hitFx: 'fxPartsHit1', hitFxScale: 1.0,
+    toast: '😈 裁决连斩！传令官贴脸两段圣斩，绕背或侧移',
+  },
+  seraphSunEdge: {
+    id: 'seraphSunEdge', name: '圣阳连斩', kind: 'cone', angle: 100, range: 24,
+    icon: 'skSeraphAmbush', sfx: 'boss_seraph_ambush', hitKind: 'spin',
+    damage: 19, cooldown: 11, telegraph: 1.25, visual: 'holy',
+    anim: 'sunCombo', fx: ['fxSwordSacred'], fxScale: 1.4,
+    hitFx: 'fxHoly1', hitFxScale: 1.2,
+    toast: '⑨ 圣阳连斩！金刃三连，注意正面扇形',
   },
 };
 
@@ -881,8 +932,13 @@ export const BOSSES = {
       wingBlast: 'fd_ground_wingblast',
       // 新做的骨骼动作包（fd_skills.glb）：裂隙喷发下砸 / 召唤门展翼 / 阶段转换
       riftSlam: 'fd_rift_slam', gateCall: 'fd_gate_call', enrage: 'fd_enrage',
+      // 下车女近战打出的新形态：重伤塌翼 / 挑飞收翼离地（fd_status.glb）
+      heavyWound: 'fd_heavy_wound', launch: 'fd_launch',
+      // 2026-12-08 Blender 新做（fd_combo.glb）：潮汐起手立身咆哮 / 近战撕咬连招
+      tideRise: 'fd_tide_rise', biteCombo: 'fd_bite_combo',
     },
-    clipModels: ['/monsters/fd_anims.glb', '/monsters/fd_anims2.glb', '/monsters/fd_skills.glb'],
+    clipModels: ['/monsters/fd_anims.glb', '/monsters/fd_anims2.glb',
+      '/monsters/fd_skills.glb', '/monsters/fd_status.glb', '/monsters/fd_combo.glb'],
     // sweepDeep = 第一关专属尾扫（T2_Spear1 火星 + 火带），与二/三关的 sweep 区分
     // wingShockGround = 地面版裂空翼击（振翅 → 声爆环）
     // rift = 裂隙喷发（圈内三根水柱，教学用）
@@ -892,7 +948,7 @@ export const BOSSES = {
     //   diveCombo = 双段俯冲（红圈持续追船，锁定后连砸两次）
     //   flameSweep = 熔岩龙息扫射（火舌左右横扫 + 熔岩带）
     //   magmaChess = 熔火棋盘（HP ≤ 55% 才进池的棋盘走位）
-    skills: ['flame', 'sweepDeep', 'wingShockGround', 'rift', 'hunterBeam', 'flameSweep', 'diveCombo', 'magmaChess'],
+    skills: ['flame', 'sweepDeep', 'wingShockGround', 'rift', 'hunterBeam', 'flameSweep', 'diveCombo', 'magmaChess', 'biteCombo'],
     // 第一关：纯单挑。不召唤小怪，靠场地熔岩柱逼走位，重点打绕背弱点
     staggerMax: 260,
     summon: [],
@@ -902,6 +958,7 @@ export const BOSSES = {
     phaseShift: {
       anim: 'enrage',
       theme: 'fire',
+      name: '熔岩狂热',
       banner: '🐲 深渊火龙进入【熔岩狂热】！移速 +25%、出招 -15%：立刻跑出 30m 红圈',
       fx: [
         { t: 0.0, key: 'fxUpdraft', at: 'self', y: 0.5, scale: 3.2 },
@@ -918,6 +975,13 @@ export const BOSSES = {
         groundFx: { fx: 'fxMeteor', scale: 1.2, y: 0.8 },
         every: 9, first: 4,
       },
+    },
+    // 2026-12-08 核心机制「熔岩潮汐」：外圈周期性化为熔岩，把玩家往内圈赶。
+    // 赛艇阶段只掉少量血；英雄阶段不下血，改成移速压制。
+    mechanic: {
+      id: 'lavaTide', name: '熔岩潮汐', icon: '🌋',
+      cycle: 21, first: 10, warn: 3.2, duration: 6.5,
+      dim: 32, dmg: 7, heroSlow: 0.78, anim: 'tideRise',
     },
     intro: '海面骤然灼热，巨影自浪涛中升起。',
   },
@@ -941,8 +1005,13 @@ export const BOSSES = {
       fly: 'fd_fly_loop', wingBlast: 'fd_fly_blast', flyDive: 'fd_fly_dive',
       // 新做的骨骼动作包（fd_skills.glb）：召唤门展翼 / 阶段转换
       gateCall: 'fd_gate_call', enrage: 'fd_enrage',
+      // 与深渊火龙同一副骨架，重伤 / 挑飞共用 fd_status.glb 的两段 clip
+      heavyWound: 'fd_heavy_wound', launch: 'fd_launch',
+      // 2026-12-08 Blender 新做（fd_combo.glb）：热浪起手 / 翼拍近战连招
+      heatRise: 'fd_heat_rise', biteCombo: 'fd_wing_combo',
     },
-    clipModels: ['/monsters/fd_anims.glb', '/monsters/fd_anims2.glb', '/monsters/fd_skills.glb'],
+    clipModels: ['/monsters/fd_anims.glb', '/monsters/fd_anims2.glb',
+      '/monsters/fd_skills.glb', '/monsters/fd_status.glb', '/monsters/fd_combo.glb'],
     // 追加的 overheat 排最后：喷火/尾扫/俯冲都在冷却时才轮到“锁 J”，
     // 不会一开场就连续缴械，节奏是“打一阵 → 被压一轮火力”。
     // flameInferno 已换成 lavaTsunami（熔岩海啸）：第二关不再和第一关共用喷火吐息
@@ -952,7 +1021,7 @@ export const BOSSES = {
     //   infernoBeam = 焚海龙息横扫（240° 旋转火柱，掩体可挡）
     //   twinTsunami = 双浪熔岩海啸（两堵错开 9m 的火墙）
     //   scaleRainX = 陨火龙鳞连袭（三轮龙鳞，第三轮收缩）
-    skills: ['lavaTsunami', 'sweep', 'dive', 'overheat', 'wingShockAir', 'scaleRain', 'summonGate', 'infernoBeam', 'twinTsunami', 'scaleRainX'],
+    skills: ['lavaTsunami', 'sweep', 'dive', 'overheat', 'wingShockAir', 'scaleRain', 'summonGate', 'infernoBeam', 'twinTsunami', 'scaleRainX', 'biteCombo'],
     // 第二关：召唤海。三波小怪持续涌来，击杀会掉道具箱，主打清杂与双人分工。
     // 原本的机兵（beast）换成海底甲壳蟹 + 水母：螃蟹近战顶前排，水母远程放电，
     // 两种怪的远近分工正好对应第二关“边躲龙息边清杂”的节奏。
@@ -968,6 +1037,7 @@ export const BOSSES = {
     phaseShift: {
       anim: 'enrage',
       theme: 'fire',
+      name: '焚海日轮',
       banner: '🐉 炎狱火龙化身【焚海日轮】！日轮八向喷火，出招 -15%',
       fx: [
         { t: 0.0, key: 'fxFireRune', at: 'self', y: 0.08, scale: 4.2 },
@@ -983,6 +1053,13 @@ export const BOSSES = {
         every: 10, first: 5,
       },
     },
+    // 2026-12-08 核心机制「焚海热浪」：全场持续灼烧，只有 3 根冷却柱内安全。
+    // 赛艇阶段按秒掉血；英雄阶段改成移速压制（英雄不下血）。
+    mechanic: {
+      id: 'heatWave', name: '焚海热浪', icon: '🔥',
+      cycle: 23, first: 12, warn: 3.0, duration: 7,
+      safeR: 5.4, safeCount: 3, dmg: 8, heroSlow: 0.82, anim: 'heatRise',
+    },
     intro: '余烬未熄，第二头火龙自火焰中踏出。',
   },
   knight_thunder: {
@@ -993,7 +1070,8 @@ export const BOSSES = {
     // 上传的 站立/走路/挥砍/咆哮/奔跑 5 段 + Blender 新做的 重劈/回旋/引雷/倒地/踱步 5 段。
     // Boss.js 会用这里的同名 clip 覆盖本体的静帧。
     clipModels: ['/monsters/dk_anims.glb', '/monsters/dk_slam.glb', '/monsters/dk_hit_fixed.glb',
-      '/monsters/dk_skills.glb'],
+      '/monsters/dk_skills.glb', '/monsters/dk_launch.glb', '/monsters/dk_getup.glb',
+      '/monsters/dk_combo.glb'],
     hp: 5500, radius: 4.6, height: 7.0, speed: 6.4, turnRate: 1.3, waterSink: 0.3,
     fxTheme: 'ice',
     anims: {
@@ -1024,13 +1102,19 @@ export const BOSSES = {
       hurt: 'dk_hit',
       // Blender 新做（dk_skills.glb）：雷霆棋盘举斧引雷 5.6s / 阶段转换举斧咆哮
       gridCast: 'dk_grid_thunder', enrage: 'dk_enrage',
+      // 下车女近战挑飞：双手前伸→后甩，腰腹回收，整只后仰倒退（dk_launch.glb）
+      launch: 'dk_launch',
+      // F 协同打倒后起身：趴地撑手→单膝跪→站起（dk_getup.glb）
+      getUp: 'dk_getup',
+      // 2026-12-08 Blender 新做（dk_combo.glb）：雷狱磁场拄斧展开 / 近战双段回斩
+      fieldCast: 'dk_field_cast', rushCombo: 'dk_rush_combo',
     },
     // 新增瞬影斩（突脸）与跳劈震地（三段 AOE），配合雷霆横扫形成高压技能组
     // gridThunder = 雷霆棋盘（终盘 HP ≤ 1/3 才解锁的棋盘走位大招）
     staggerMax: 400,
     // 破韧时把 dk_death 冻在 0.95s（刚单膝跪倒、还没扑地）的姿势
     staggerHold: 0.95,
-    skills: ['slash', 'blinkSlash', 'slam', 'charge', 'thunder', 'sweep', 'gridThunder'],
+    skills: ['slash', 'blinkSlash', 'slam', 'charge', 'thunder', 'sweep', 'gridThunder', 'rushCombo'],
     // 第三关：暴风雪里的冰霜企鹅，替换掉原本召唤的血魔（血魔是第四关的 BOSS）。
     // 场上只留 1 只岩窟兽 + 1 只企鹅：召唤物太多时技能弹幕全被挡住，
     // 玩家根本看不清 BOSS 的蓄力，也判断不出小怪有没有卡住。
@@ -1041,6 +1125,7 @@ export const BOSSES = {
     phaseShift: {
       anim: 'enrage',
       theme: 'thunder',
+      name: '雷狱瞬影',
       banner: '⚔️ 雷霆龙骑士进入【雷狱瞬影】！移速 +30%、瞬影斩更频繁',
       fx: [
         { t: 0.0, key: 'fxBoltStorm', at: 'self', y: 0.55, scale: 2.2 },
@@ -1056,6 +1141,13 @@ export const BOSSES = {
         fx: ['fxArcBolt'], fxScale: 1.2, hitFx: 'fxClawSlash', hitFxScale: 1.0,
         every: 8, first: 4,
       },
+    },
+    // 2026-12-08 核心机制「雷狱磁场」：场上竖起 4 根雷柱，靠近会被电击并挂「感电」。
+    // 感电：雷伤 +30% / 英雄技能冷却 +30%，赛艇与英雄阶段都有压力。
+    mechanic: {
+      id: 'thunderField', name: '雷狱磁场', icon: '⚡',
+      cycle: 20, first: 10, warn: 2.4, duration: 6,
+      pillarCount: 4, pillarR: 5.2, dmg: 9, shock: 3.5, anim: 'fieldCast',
     },
     intro: '雷云压顶，甲胄铿锵，雷霆龙骑士落雷登场。',
   },
@@ -1086,15 +1178,22 @@ export const BOSSES = {
       hurt: 'bd_hit',              // 新做：受击后仰回弹
       // Blender 新做（bd_skills.glb）：血月激光双臂平举拧身慢扫 / 阶段转换展翼咆哮
       laserCast: 'bd_laser_sweep', enrage: 'bd_enrage',
+      // 挑飞后仰：双臂前伸再后甩、腰腹回收、头后仰、尾巴惯性抽打
+      launch: 'bd_launch',
+      // F 协同打倒后起身：趴地撑手→单膝跪→站起（bd_getup.glb）
+      getUp: 'bd_getup',
+      // 4 关核心机制 / 贴脸连招（bd_combo.glb）
+      mechRise: 'bd_blood_rise', bloodRend: 'bd_blood_rend',
     },
-    clipModels: ['/monsters/bd_anims.glb', '/monsters/bd_skills.glb'],
+    clipModels: ['/monsters/bd_anims.glb', '/monsters/bd_skills.glb', '/monsters/bd_launch.glb',
+      '/monsters/bd_getup.glb', '/monsters/bd_combo.glb'],
     // 保留落雷（唯一与第三关同名的技能），其余全部是第四关专属：
     // 吸取 / 瞬移突袭 / 暗影缠触 / 喷雪花 / 水柱
     // 「血幕降临」（kind: 'screen' 的全屏大招）已按玩家要求从本关移除：
     // 单发 40 点、范围 92m，试玩时无解。技能定义仍保留在 BOSS_SKILLS 里，
     // 安全柱 / 贴靠判定那套代码也没删，想恢复只要把 'screen' 加回这个数组。
     // laserSweep = 血月激光（贴海面 360° 旋转光束）
-    skills: ['thunder', 'pull', 'blink', 'shadowTendrils', 'frostBreath', 'geyser', 'laserSweep'],
+    skills: ['thunder', 'pull', 'blink', 'shadowTendrils', 'frostBreath', 'geyser', 'laserSweep', 'bloodRend'],
     // 第四关：只留两只巨鲸鲨的远程压制，不再召唤血魔。
     // 终盘阶段玩家已经要同时躲激光 + 吸取 + 水柱，再塞 4 只血魔没有操作空间。
     summon: [
@@ -1104,6 +1203,7 @@ export const BOSSES = {
     // 二阶段变身「血月猎场」：血雾收拢、血色月刃环绕，地面留下持续血蚀
     phaseShift: {
       anim: 'enrage',
+      name: '血月猎场',
       theme: 'blood',
       banner: '🩸 暗夜血魔张开【血月猎场】！血雾缠身，出招 -18%',
       fx: [
@@ -1121,6 +1221,13 @@ export const BOSSES = {
         every: 8, first: 4,
       },
     },
+    // 核心机制「血月低语」：血雾漫场，停下来的船会被吞噬。
+    // 赛艇阶段每秒结算一次「这一秒是否移动过」；英雄阶段只压移速、不扣血。
+    mechanic: {
+      id: 'bloodWhisper', name: '血月低语', icon: '🩸',
+      cycle: 23, first: 12, warn: 3.0, duration: 6.5,
+      dmg: 6, moveDist: 5, heroSlow: 0.8, anim: 'mechRise',
+    },
     intro: '黑暗吞没了整片海，血魔自深渊爬出——终焉之战。',
   },
   // 第五头 BOSS：4 关经典流程里是第 5 关；海克斯里从第 1 层起就参与轮转
@@ -1134,7 +1241,8 @@ export const BOSSES = {
     // 朝向已用渲染截图核对：模型原始正面（脸/胸）朝 +Z，玩家也在 +Z 侧，
     // 不能再加 Math.PI，否则整只 BOSS 会背对玩家。
     modelRotationY: 0,
-    clipModels: ['/monsters/ab_anims.glb'],
+    clipModels: ['/monsters/ab_anims.glb', '/monsters/ab_launch.glb', '/monsters/ab_getup.glb',
+      '/monsters/ab_combo.glb'],
     // ab_anims.glb 是自建骨骼包：绑定姿态塌陷、根位移按厘米导出（把整只 BOSS 顶到 60m 高空，
     // 玩家看到的就是“透明/看不见”）。加载后先清洗根位移轨道，再用 idle 姿态重新归一化。
     fixRootMotion: true,
@@ -1164,16 +1272,23 @@ export const BOSSES = {
       // 瞬狱斩：前摇蹲身收翼 / 落点横斩
       blinkCast: 'ab_blink_cast',
       blinkSlash: 'ab_blink_slash',
+      // 挑飞后仰：双手前伸后甩、腰腹回收、六翼镜像后掠
+      launch: 'ab_launch',
+      // F 协同打倒后起身：趴地撑手→单膝跪→站起（ab_getup.glb）
+      getUp: 'ab_getup',
+      // 5 关核心机制 / 贴脸连招（ab_combo.glb）
+      mechRise: 'ab_mech_fall', judgeCombo: 'ab_judge_combo',
     },
     // 破韧时把 ab_stagger 冻在 0.9s（单膝跪稳那一段，起身前）
     staggerHold: 0.9,
     skills: ['abyssCharge', 'abyssSweep', 'abyssBlinkSlash', 'abyssSlam', 'abyssRoar',
-      'abyssSpikes', 'abyssSword', 'abyssHeraldGate'],
+      'abyssSpikes', 'abyssSword', 'abyssHeraldGate', 'heraldJudgement'],
     staggerMax: 360,
     summon: [],
     // 二阶段变身「圣裁光轮」：六翼尽展、圣光柱与光轮辐射，光轮裁决坠落
     phaseShift: {
       anim: 'enrage',
+      name: '圣裁光轮',
       theme: 'holy',
       banner: '😈 深渊传令官展开【圣裁光轮】！六翼尽展，光轮裁决坠落',
       fx: [
@@ -1192,6 +1307,13 @@ export const BOSSES = {
         every: 9, first: 4,
       },
     },
+    // 核心机制「堕翼禁言」：传令官六翼合拢，全场被圣言封印，无法使用英雄技能。
+    // 赛艇阶段每秒掉一次血；英雄阶段不扣血，只禁技能 + 压移速（6 秒窗口）。
+    mechanic: {
+      id: 'fallenSilence', name: '堕翼禁言', icon: '🔇',
+      cycle: 22, first: 12, warn: 2.6, duration: 5.5,
+      dmg: 5, silence: 6, heroSlow: 0.85, anim: 'mechRise',
+    },
     intro: '圣光自深海裂口垂落，六翼残破的传令官展开双臂——它来宣判。',
   },
   // 第六关最终 BOSS：圣翼裁决者（seraph_ascendant.glb，约 10.1 万三角面）。
@@ -1205,7 +1327,8 @@ export const BOSSES = {
     id: 'seraph_ascendant', name: '圣翼裁决者', icon: '✦', title: '终焉·金色圣阳',
     model: '/monsters/seraph_ascendant.glb',
     modelRotationY: -Math.PI / 2,
-    clipModels: ['/monsters/seraph_anims_v3.glb'],
+    clipModels: ['/monsters/seraph_anims_v3.glb', '/monsters/seraph_launch.glb',
+      '/monsters/seraph_getup.glb', '/monsters/seraph_combo.glb'],
     hp: 8200, radius: 4.8, height: 8.6, speed: 7.0, turnRate: 1.35, waterSink: 0.25,
     fxTheme: 'holy',
     anims: {
@@ -1230,21 +1353,30 @@ export const BOSSES = {
       death: 'sr_death',
       stagger: 'sr_stagger',
       blinkCast: 'sr_blink_cast',
-      blinkSlash: 'sr_charge_slash',
+      // 瞬狱斩落刀段：旧版拿 chargeSlash 顶替，和"圣步·残影"那招撞动作；
+      // v3 动画包里有专门的 sr_blink_slash，落刀就是落刀，两段式读得出来。
+      blinkSlash: 'sr_blink_slash',
       // 第六关追加的三段手部动作（2026-12-02）：
       // handseal 连续结印、aircast 空中悬停蓄力、chargeSlash 近身冲砍
       handseal: 'sr_handseal',
       aircast: 'sr_aircast',
       chargeSlash: 'sr_charge_slash',
+      // 挑飞后仰：按真实手臂链瞄向前伸→后甩，腰腹回收、头后仰、腿部拖后
+      launch: 'sr_launch',
+      // F 协同打倒后起身：趴地撑手→单膝跪→站起（seraph_getup.glb）
+      getUp: 'sr_getup',
+      // 6 关核心机制 / 贴脸连招（seraph_combo.glb）
+      mechRise: 'sr_sun_rise', sunCombo: 'sr_sun_combo',
     },
     staggerMax: 320,
     staggerHold: 0.9,
     skills: ['seraphAmbush', 'seraphGrab', 'seraphSeal', 'seraphOrbs',
-      'seraphClones', 'seraphRings', 'seraphBrand'],
+      'seraphClones', 'seraphRings', 'seraphBrand', 'seraphSunEdge'],
     summon: [],
     // 二阶段「圣阳降临」：六翼展开、金色圣阳光柱落下，进入高压阶段
     phaseShift: {
       anim: 'enrage',
+      name: '圣阳降临',
       theme: 'holy',
       banner: '⑨ 圣翼裁决者展开【圣阳降临】！金色圣阳压向海面',
       fx: [
@@ -1264,6 +1396,13 @@ export const BOSSES = {
         hitFx: 'fxHoly1', hitFxScale: 2.2,
         every: 10, first: 4,
       },
+    },
+    // 核心机制「圣阳灼世」：圣阳把海面烤成金色火海，只有三根圣阳阴影柱内安全。
+    // 赛艇阶段圈外持续掉血；英雄阶段不扣血，只压移速 + 屏幕被圣光刺得发白。
+    mechanic: {
+      id: 'solarScorch', name: '圣阳灼世', icon: '☀',
+      cycle: 24, first: 13, warn: 3.0, duration: 6.5,
+      safeR: 5.6, safeCount: 3, dmg: 8, heroSlow: 0.78, anim: 'mechRise',
     },
     intro: '金色的海面裂开一道天光，六翼裁决者自圣阳中降临——这是最后一战。',
   },
@@ -1322,6 +1461,8 @@ export const BOSS_MINIONS = {
     bubbleSpeed: 6.2, bubbleTurn: 0.5, bubbleLife: 10,
     procedural: false,
     anims: {
+      // 待机：停火冷却时鼓鳃缓游，不再一直复用 swim 循环
+      idle: 'whale_shark_idle',
       move: 'whale_shark_swim', attack: 'whale_shark_bite',
       cast: 'whale_shark_spit', die: 'whale_shark_die',
     },
@@ -1367,6 +1508,8 @@ export const BOSS_MINIONS = {
     anims: {
       idle: 'crab_idle', move: 'crab_walk', attack: 'crab_attack',
       cast: 'crab_skill', die: 'crab_die',
+      // 举盾格挡：炮弹命中时短暂举钳挡一下，不再只有挨打飘字
+      block: 'crab_block',
     },
   },
   // 深海电水母（第二关）：33 骨，但只有 idle/cast/die 三段，没有单独的移动/近战动作。
@@ -1422,7 +1565,7 @@ export const BOSS_ARENA = {
   id: 'boss-arena',
   name: '怪物竞技场',
   icon: '🐉',
-  desc: '封闭的圆形海面，五头巨兽盘踞其间',
+  desc: '封闭的圆形海面，六头巨兽盘踞其间',
   laps: 1,
   style: 'arena',
   // 竞技场不再建远景山脊：四周改由 ArenaStadium 的环形看台围合出「真正的竞技场」。

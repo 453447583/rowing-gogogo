@@ -1,0 +1,10 @@
+{
+    "res":  {
+                "Burst01_2.png":  "Texture/Burst01_2.png",
+                "Splash01.png":  "Texture/Splash01.png",
+                "Sword002.png":  "Texture/Sword002.png",
+                "Particle02.png":  "Texture/Particle02.png",
+                "Particle01.png":  "Texture/Particle01.png",
+                "fire.png":  "Texture/aura/fire-assets/fire.png"
+            }
+}

@@ -158,6 +158,15 @@ try {
   const core = await B.waitWhere('arenaCore', () => true);
   ok(core.z === -6.4, 'arenaCore 核心位置到达客机', core);
 
+  // ---- 大乱斗单路：兵线快照（房主→客机）/ 对 NPC 伤害（客机→房主）----
+  A.send({ t: 'arenaWave', wave: 3, minions: [[1, 0, 0, 1.2, -30, 300]], towers: [], nexus: [5000, 4800], inhib: [1, 1], relics: [1, 0, 1, 0] });
+  const wave = await B.waitWhere('arenaWave', (m) => m.wave === 3);
+  ok(wave?.minions?.[0]?.[4] === -30 && wave?.nexus?.[1] === 4800, 'arenaWave 兵线快照到达客机', wave);
+
+  B.send({ t: 'arenaLaneHit', target: 'tw_red_0', dmg: 40, from: B.id });
+  const laneHit = await A.waitWhere('arenaLaneHit', (m) => m.target === 'tw_red_0');
+  ok(laneHit?.dmg === 40 && laneHit?.from === B.id, 'arenaLaneHit 对 NPC 伤害到达房主', laneHit);
+
   A.send({ t: 'arenaRing', id: B.id, by: A.id, s: { [A.id]: 1, [B.id]: 0 } });
   const ring = await B.waitWhere('arenaRing', () => true);
   ok(ring.s?.[A.id] === 1, 'arenaRing 撞出计分到达客机', ring);

@@ -24,7 +24,7 @@
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { createGLTFLoader } from './gltfLoader.js';
+import { createGLTFLoader, flattenGlbGeometry } from './gltfLoader.js';
 import {
   sampleCenterline, sampleAt, lakeStadiumLayout,
   lakeStadiumDisabledByUrl, inStadiumFootprint,
@@ -153,7 +153,7 @@ export function planGuideSigns(mapDef, opts = {}) {
   const { colliders = [], heightAt = () => 0, flip = false } = opts;
   const layout = sampleCenterline(mapDef, 2);
   const { samples, total } = layout;
-  const stadium = mapDef.id === 'lake' && !lakeStadiumDisabledByUrl()
+  const stadium = mapDef.id === 'lake' && !mapDef.voyage && !lakeStadiumDisabledByUrl()
     ? lakeStadiumLayout(mapDef)
     : null;
   const shortcuts = mapDef.shortcuts || [];
@@ -396,7 +396,7 @@ export function createGuideSigns(scene, mapDef, opts = {}) {
         const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
         if (!mat || seen.has(mat)) return;
         seen.add(mat);
-        const geo = obj.geometry.clone();
+        const geo = flattenGlbGeometry(obj.geometry.clone());
         geo.applyMatrix4(obj.matrixWorld);
         geo.computeBoundingSphere();
         const mesh = new THREE.InstancedMesh(geo, mat, roots.length);

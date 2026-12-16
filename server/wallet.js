@@ -30,10 +30,10 @@ function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function blank(uid) {
+export function createBlankPlayer(uid) {
   return {
     uid, n: '', pts: 0, earned: 0, spent: 0,
-    inv: {}, equip: { frame: '', title: '', fx: '', paint: '', nitroFx: '', badges: [] },
+    inv: {}, equip: { frame: '', title: '', fx: '', paint: '', nitroFx: '', ornament: '', pose: '', badges: [] },
     seen: {}, log: [], day: { date: '', earned: 0 },
     at: 0,
   };
@@ -68,16 +68,18 @@ export function sanitizeWalletOp(raw, { homeClock = false } = {}) {
     op.item = key;
   } else if (kind === 'equip') {
     const slot = String(raw.slot ?? '');
-    if (!['frame', 'title', 'fx', 'paint', 'badge', 'nitroFx'].includes(slot)) return null;
+    if (!['frame', 'title', 'fx', 'paint', 'badge', 'nitroFx', 'ornament', 'pose'].includes(slot)) return null;
     if (!ITEM_RE.test(String(raw.item ?? ''))) return null;
-    // 喷射尾焰是新槽：只认本类商品，别把头像框塞进尾焰槽（老槽沿用原校验）
+    // 喷射尾焰 / 船头挂件 / 登场姿势是新槽：只认本类商品，别把头像框塞进尾焰槽（老槽沿用原校验）
     if (slot === 'nitroFx' && SHOP_MAP[String(raw.item)]?.type !== 'nitroFx') return null;
+    if (slot === 'ornament' && SHOP_MAP[String(raw.item)]?.type !== 'ornament') return null;
+    if (slot === 'pose' && SHOP_MAP[String(raw.item)]?.type !== 'pose') return null;
     op.slot = slot;
     op.item = String(raw.item);
   } else if (kind === 'unequip') {
     // 卸下：单槽位不需要 item；徽章一次摘一枚，必须带 key（同 key 只出现一次）
     const slot = String(raw.slot ?? '');
-    if (!['frame', 'title', 'fx', 'paint', 'badge', 'nitroFx'].includes(slot)) return null;
+    if (!['frame', 'title', 'fx', 'paint', 'badge', 'nitroFx', 'ornament', 'pose'].includes(slot)) return null;
     op.slot = slot;
     if (slot === 'badge') {
       if (!ITEM_RE.test(String(raw.item ?? ''))) return null;
@@ -114,7 +116,7 @@ export function createWallet({ store, db }) {
   function apply(raw, { localOnly = false, homeClock = false } = {}) {
     const op = sanitizeWalletOp(raw, { homeClock });
     if (!op) return { ok: false, reason: 'bad-op' };
-    const p = players[op.uid] || (players[op.uid] = blank(op.uid));
+    const p = players[op.uid] || (players[op.uid] = createBlankPlayer(op.uid));
     if (p.seen?.[op.id]) return { ok: false, duplicate: true, player: p };
     p.seen ||= {};
     p.log ||= [];
@@ -149,7 +151,7 @@ export function createWallet({ store, db }) {
     } else if (op.kind === 'equip') {
       p.inv ||= {};
       if ((Number(p.inv[op.item]) || 0) < 1) return { ok: false, reason: 'not-owned', player: p };
-      p.equip ||= { frame: '', title: '', fx: '', paint: '', nitroFx: '', badges: [] };
+      p.equip ||= { frame: '', title: '', fx: '', paint: '', nitroFx: '', ornament: '', pose: '', badges: [] };
       if (op.slot === 'badge') {
         // 徽章是"最多同时戴 3 枚"的收藏槽：再点一次摘下来，满了拒绝
         const list = Array.isArray(p.equip.badges) ? p.equip.badges : [];
@@ -164,7 +166,7 @@ export function createWallet({ store, db }) {
       remember(p, op, `装备 ${SHOP_MAP[op.item]?.name || op.item}`, localOnly);
     } else if (op.kind === 'unequip') {
       // 背包里的「取消装备」：单槽直接清空，徽章按 key 摘一枚
-      p.equip ||= { frame: '', title: '', fx: '', paint: '', nitroFx: '', badges: [] };
+      p.equip ||= { frame: '', title: '', fx: '', paint: '', nitroFx: '', ornament: '', pose: '', badges: [] };
       const key = op.slot === 'badge' ? op.item : (p.equip[op.slot] || '');
       if (op.slot === 'badge') {
         const list = Array.isArray(p.equip.badges) ? p.equip.badges : [];
@@ -195,7 +197,7 @@ export function createWallet({ store, db }) {
 
   function snapshot(uid, name = '') {
     const p = get(uid);
-    if (!p) return { uid: cleanUid(uid), n: name, pts: 0, earned: 0, spent: 0, inv: {}, equip: { frame: '', title: '' }, log: [], at: 0 };
+    if (!p) return { uid: cleanUid(uid), n: name, pts: 0, earned: 0, spent: 0, inv: {}, equip: { frame: '', title: '' }, log: [], ach: null, at: 0 };
     return {
       uid: p.uid, n: name || p.n || '',
       pts: Number(p.pts) || 0,
@@ -204,6 +206,8 @@ export function createWallet({ store, db }) {
       inv: { ...(p.inv || {}) },
       equip: { ...(p.equip || { frame: '', title: '' }) },
       log: (p.log || []).slice(0, 12),
+      // 成就状态跟账号走：线上 / LAN 共用同一份 players[uid].ach。
+      ach: p.ach || null,
       at: Number(p.at) || 0,
     };
   }

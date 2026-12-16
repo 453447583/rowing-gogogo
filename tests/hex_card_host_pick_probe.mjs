@@ -235,31 +235,34 @@ try {
 
   console.log('\n[A6-A7] 房主选卡 → 全队共享，客机跟随');
   {
+    const HERO_KEYS = ['dmgMul','takenMul','heroDmgMul','heroCdMul','heroFootCdMul',
+      'footSpeedMul','footJumpMul','skillRangeMul','dotDpsMul','statusDurAdd','bossLowHpBonus','heroStaggerBonus'];
     const pick = await j(`(()=>{const h=${B('host1')};
       const id=h.hexCardOffer.cards[0];
-      const before={};for(const [k,v] of h.hexBuffs) before[k]=v.dmgMul;
+      const keys=${JSON.stringify(HERO_KEYS)};
+      const snap=(b)=>Object.fromEntries([...b.hexBuffs].map(([k,v])=>[k,keys.map(x=>v[x])]));
       h.pickHexPick(id);
-      const after={};for(const [k,v] of h.hexBuffs) after[k]=v.dmgMul;
-      return JSON.stringify({id, before, after,
+      return JSON.stringify({id, after:snap(h), keys,
         sent:${`window.__reg['host1'].sent`}.filter(m=>m.t==='hexCardPick'),
         hostOfferCleared:h.hexCardOffer===null});})()`);
     ok(pick.hostOfferCleared, '房主选完关面板');
     const ids = Object.keys(pick.after);
-    const same = ids.every((k) => pick.after[k] === pick.after[ids[0]]);
-    ok(ids.length === 3 && same, '房主端 3 名玩家 buff 完全一致（全队共享）', pick.after);
+    const same = ids.every((k) => JSON.stringify(pick.after[k]) === JSON.stringify(pick.after[ids[0]]));
+    ok(ids.length === 3 && same, '房主端 3 名玩家 12 项 buff 完全一致（全队共享）', pick.after);
     ok(pick.sent.length === 1 && pick.sent[0].id === pick.id,
       '房主广播一次 hexCardPick', pick.sent);
     ok(pick.sent[0]?.stage === 3, '广播带关卡号（客机据此过滤迟到消息）', pick.sent[0]);
 
     const g = await j(`(()=>{const g=${B('guest1')};
       g.handleNet({t:'hexCardPick', id:'${pick.id}', stage:g.stage});
-      const buffs={};for(const [k,v] of g.hexBuffs) buffs[k]=v.dmgMul;
+      const keys=${JSON.stringify(HERO_KEYS)};
+      const buffs=Object.fromEntries([...g.hexBuffs].map(([k,v])=>[k,keys.map(x=>v[x])]));
       return JSON.stringify({offerCleared:g.hexCardOffer===null, buffs,
         picked:g.hexCardsPicked, sent:${`window.__reg['guest1'].sent`}.length});})()`);
     ok(g.offerCleared, '客机收到结果后关面板');
     const gids = Object.keys(g.buffs);
-    const gsame = gids.length === 3 && gids.every((k) => g.buffs[k] === pick.after[gids[0]]);
-    ok(gsame, '客机端 3 名玩家 buff 与房主完全一致', g.buffs);
+    const gsame = gids.length === 3 && gids.every((k) => JSON.stringify(g.buffs[k]) === JSON.stringify(pick.after[gids[0]]));
+    ok(gsame, '客机端 3 名玩家 12 项 buff 与房主逐项一致', { host: pick.after, guest: g.buffs });
     ok(g.picked.includes(pick.id), '客机记录同一张卡', g.picked);
     ok(g.sent === 0, '客机不回发（避免回环）', g.sent);
   }

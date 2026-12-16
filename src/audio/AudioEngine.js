@@ -1,9 +1,13 @@
+import { REPLACEMENT_SAMPLES, AMBIENCE_SAMPLES } from './replacementSamples.js';
+import { HIT_SAMPLES } from './hitSfxManifest.js';
+
 // 音频引擎：BGM 与音效（SFX）使用 wav 采样，持续层（引擎/水声/漂移）仍走 WebAudio 合成。
 //
 // 音效策略：
 //   ① `music/` 里提供的 63 个 wav 复制到 `public/audio/sfx/`，按 key 对应（文件名即 key）；
 //   ② 首个用户手势 unlock() 后异步预加载，播放时优先用采样；
 //   ③ 采样缺失/解码失败的名字回落到下面的合成表（UI 点击、倒计时、胜负等仍为合成）；
+//      9 条"程序化替代音"走 replacementSamples.js 清单（只登记真实文件），交付后自动切采样；
 //   ④ 氮气 / 墨汁 / 漩涡三个持续音走 startLoop / stopLoop。
 //
 // 持续层（引擎/水声/漂移）继续用合成，因为要跟速度、集气量连续变化。
@@ -31,6 +35,8 @@ export class AudioEngine {
     this.muted = false;
     this.music = null;
     this.musicToken = 0;
+    // 采样池（竞速/道具、竞技场）上一次抽到的曲子：同模式重开时避开它，别连着两局同一首。
+    this.lastPoolPick = Object.create(null);
     this.sampleBuffers = new Map(); // 采样 BGM 解码缓存（url → AudioBuffer）
     this.sfxBuffers = new Map();    // 采样音效解码缓存（key → AudioBuffer）
     this.sfxLoading = null;
@@ -95,6 +101,14 @@ export class AudioEngine {
     return !!this.sfxBuffers.get(name)
       || Object.prototype.hasOwnProperty.call(SFX, name)
       || Object.prototype.hasOwnProperty.call(SFX_SAMPLES, name);
+  }
+
+  /**
+   * 运行时能不能真响：只认已解码采样或合成兜底，不把"登记了但还在下载/解码"算进去。
+   * 游戏里判断要不要 play 用这个；验收脚本查"有没有配过音"继续用 hasSfx。
+   */
+  isSfxReady(name) {
+    return !!this.sfxBuffers.get(name) || Object.prototype.hasOwnProperty.call(SFX, name);
   }
 
   setVolume(name, v) {
@@ -267,6 +281,51 @@ export class AudioEngine {
     finally { this._sfxMod = prev; }
   }
 
+  /**
+   * 大厅角色点击互动语音（方案 B：每角色 3 句轮换）。
+   * index 是"该角色第几次被点"，内部取模 3 选句，字幕那边也用同一套下标，
+   * 所以声音与字幕永远同句。万一某句没加载好（文件坏/漏部署），退到同角色
+   * 第 1 句 —— 宁可句子对不上字幕，也不给静音或串到别人音色。
+   * @returns {string} 实际播放的 key，空串 = 无可用素材（也不报错）
+   */
+  playDockVoice(id, index = 0) {
+    const n = (((index | 0) % 3) + 3) % 3 + 1;
+    for (const key of new Set([`dock_${id}_${n}`, `dock_${id}_1`])) {
+      if (!this.sfxBuffers.get(key)) continue;
+      this.play(key, { gap: 0, vol: 1 });
+      return key;
+    }
+    return '';
+  }
+
+  /**
+   * 交叉淡化循环：AI 生成的 BGM 不会正好在乐句收尾处结束（这批还都带 1.5~6.5s
+   * 淡出尾巴、被剪掉后结尾是硬切），直接 `src.loop=true` 每轮都会"咯噔"一下。
+   *
+   * 做法：新建一个「去掉最后 n 个采样」的 buffer，输出 = 原曲 [0, L-n)，再把被丢掉
+   * 的尾巴 [L-n, L) 等功率叠到开头 n 个采样上。输出最后一个采样 = 原曲 L-n-1，
+   * 循环回输出第 0 个采样（权重 1 的尾巴第 0 个）正好接上原曲 L-n —— 连续、无爆音。
+   * 代价：整首短 n/fade 秒（112s 的曲短 1.2s，听不出）。
+   */
+  #loopifyBuffer(buf, fade = 1.2) {
+    const sr = buf.sampleRate;
+    // 夹到 5% 以内：再长就真的吃掉乐句了
+    const n = Math.min(Math.floor(fade * sr), Math.floor(buf.length * 0.05));
+    const outLen = buf.length - n;
+    if (n < 512 || outLen < n * 4) return buf;
+    const out = this.ctx.createBuffer(buf.numberOfChannels, outLen, sr);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const src = buf.getChannelData(c);
+      const dst = out.getChannelData(c);
+      dst.set(src.subarray(0, outLen));
+      for (let i = 0; i < n; i++) {
+        const t = i / n;
+        dst[i] = dst[i] * Math.sqrt(t) + src[outLen + i] * Math.sqrt(1 - t);
+      }
+    }
+    return out;
+  }
+
   /** 调整正在播放的循环音效音量（大浪浪声这类需要随浪高连续变化） */
   setLoopVolume(name, vol) {
     const L = this.sfxLoops.get(name);
@@ -304,8 +363,14 @@ export class AudioEngine {
   /** 预加载全部采样音效（无文件/解码失败的名字继续用合成兜底） */
   loadSfx() {
     if (this.sfxLoading) return this.sfxLoading;
+    // 替代音只登记已落盘文件（由 gen-audio-replacement-manifest.mjs 生成），
+    // 没落盘的同名 key 继续走 SFX 合成，不会在控制台制造 404。
+    // HIT_SAMPLES 的 key 是技能 id，转成 AudioEngine 的 key（hero_<id>_hit）再预载
+    const hitSamples = {};
+    for (const [id, url] of HIT_SAMPLES) hitSamples[`hero_${id}_hit`] = url;
+    const allSamples = { ...SFX_SAMPLES, ...REPLACEMENT_SAMPLES, ...AMBIENCE_SAMPLES, ...hitSamples };
     this.sfxLoading = Promise.all(
-      Object.entries(SFX_SAMPLES).map(async ([key, url]) => {
+      Object.entries(allSamples).map(async ([key, url]) => {
         const buf = await this.#loadSample(url, '音效');
         if (buf) this.sfxBuffers.set(key, buf);
       }),
@@ -373,12 +438,15 @@ export class AudioEngine {
     const o1 = ctx.createOscillator();
     o1.type = 'triangle';
     o1.frequency.value = 54;
+    const o1g = ctx.createGain();
+    o1g.gain.value = 1;
     const o2 = ctx.createOscillator();
     o2.type = 'sine';
     o2.frequency.value = 108;
     const o2g = ctx.createGain();
     o2g.gain.value = 0.18;
-    o1.connect(elp);
+    o1.connect(o1g);
+    o1g.connect(elp);
     o2.connect(o2g);
     o2g.connect(elp);
     o1.start();
@@ -386,18 +454,39 @@ export class AudioEngine {
 
     // 水声：带通噪声，速度越高越亮越响
     const wsrc = this.#noiseSource();
+    const wng = ctx.createGain();
+    wng.gain.value = 1;
     const wbp = ctx.createBiquadFilter();
     wbp.type = 'bandpass';
     wbp.frequency.value = 620;
     wbp.Q.value = 0.6;
     const wg = ctx.createGain();
     wg.gain.value = 0.0001;
-    wsrc.connect(wbp);
+    wsrc.connect(wng);
+    wng.connect(wbp);
     wbp.connect(wg);
     wg.connect(bus);
     wsrc.start();
 
-    this.loops.engine = { o1, o2, eg, elp, wg, wbp, wsrc };
+    // 2026-12-15：真采样到位后替换合成层，但**保留同一套滤波/增益**，
+    // setEngine() 的速度→音高/亮度曲线一字不改，加速感不会丢。
+    let sampleEngine = null; let sampleWater = null;
+    const engBuf = this.sfxBuffers.get('amb_engine_loop');
+    if (engBuf) {
+      sampleEngine = ctx.createBufferSource();
+      sampleEngine.buffer = engBuf; sampleEngine.loop = true;
+      sampleEngine.connect(elp); sampleEngine.start();
+      o1g.gain.value = 0; o2g.gain.value = 0;
+    }
+    const watBuf = this.sfxBuffers.get('amb_water_loop');
+    if (watBuf) {
+      sampleWater = ctx.createBufferSource();
+      sampleWater.buffer = watBuf; sampleWater.loop = true;
+      sampleWater.connect(wbp); sampleWater.start();
+      wng.gain.value = 0;
+    }
+
+    this.loops.engine = { o1, o2, o1g, o2g, eg, elp, wg, wbp, wsrc, wng, sampleEngine, sampleWater };
   }
 
   /** speed01: 0~1；boost: 是否在氮气中 */
@@ -415,6 +504,9 @@ export class AudioEngine {
     L.eg.gain.setTargetAtTime(0.04 + s * 0.075, t, 0.12);
     L.wbp.frequency.setTargetAtTime(560 + s * 900, t, 0.12);
     L.wg.gain.setTargetAtTime(0.022 + s * 0.1, t, 0.12);
+    // 真采样层：只微调播放速率，音色/滤波仍走上面同一条曲线
+    if (L.sampleEngine) L.sampleEngine.playbackRate.setTargetAtTime(0.9 + s * 0.22 + (boost ? 0.06 : 0), t, 0.14);
+    if (L.sampleWater) L.sampleWater.playbackRate.setTargetAtTime(0.95 + s * 0.14, t, 0.14);
   }
 
   stopAmbience() {
@@ -422,7 +514,9 @@ export class AudioEngine {
     if (!L) return;
     try {
       L.o1.stop(); L.o2.stop(); L.wsrc.stop();
+      L.sampleEngine?.stop(); L.sampleWater?.stop();
       L.eg.disconnect(); L.wg.disconnect(); L.wbp.disconnect();
+      L.o1g?.disconnect(); L.wng?.disconnect();
     } catch { /* 已停 */ }
     this.loops.engine = null;
   }
@@ -488,6 +582,30 @@ export class AudioEngine {
     if (this.music && (this.music.mode === mode
       || (mode === 'boss' && BOSS_BGM_MODES.includes(this.music.mode)))) return;
     this.stopMusic();
+    // 2026-12-14 清单 F：竞速/道具、竞技场各 5 首随机池。
+    // 用户口径：**各端本地随机**，不做跨端同步、不加 seed —— 代价是队友听到的可能不同曲。
+    const pool = MUSIC_POOLS[mode];
+    if (pool && pool.length) {
+      const last = this.lastPoolPick[mode];
+      const choices = pool.length > 1 ? pool.filter((u) => u !== last) : pool;
+      const url = choices[Math.floor(Math.random() * choices.length)];
+      this.lastPoolPick[mode] = url;
+      this.#startSampleMusic(mode, {
+        url,
+        fadeIn: mode === 'arena' ? 1.0 : 1.2,
+        // 这 10 首和 BOSS 曲一样是 −6dBFS 母版：gain 跟着 0.7x 一档走，
+        // 别按老 race-theme（−3dBFS 档，gain 0.85）给，否则比 BOSS 曲还响。
+        gain: mode === 'arena' ? 0.74 : 0.78,
+        loopFade: LOOP_CROSSFADE,
+        onFail: () => {
+          // 池里的文件缺失/解码失败不能把现有曲子弄没：race 回落老单曲，arena 回落程序化。
+          const legacy = MUSIC_SAMPLES[mode];
+          if (legacy) this.#startSampleMusic(mode, legacy);
+          else this.#startProceduralMusic(mode);
+        },
+      });
+      return;
+    }
     const sample = MUSIC_SAMPLES[mode];
     if (sample) {
       this.#startSampleMusic(mode, sample);
@@ -510,17 +628,22 @@ export class AudioEngine {
     }
   }
 
-  async #startSampleMusic(mode, { url, fadeIn = 1.2, gain = 0.85, loopStart = 0 }) {
+  async #startSampleMusic(mode, { url, fadeIn = 1.2, gain = 0.85, loopStart = 0, loopFade = 0, onFail = null } = {}) {
     const token = ++this.musicToken;
     this.music = { mode, pending: true };
-    const buf = await this.#loadSample(url);
+    let buf = await this.#loadSample(url);
     // 加载期间玩家可能已经切走了：token 变了就丢弃这次结果
     if (token !== this.musicToken || !this.music?.pending) return;
     if (!buf) {
       this.music = null;
+      // 有 onFail 就交给调用方决定回落哪首/程序化，别一律掉回合成 BGM
+      if (onFail) { onFail(); return; }
       this.#startProceduralMusic(mode);
       return;
     }
+    // 无缝循环：AI 生成的曲子首尾不在同一小节，整段 loop 会有一刀明显接缝，
+    // 所以在解码后把尾巴交叉淡化进开头（只在 BGM 池上开，老素材行为不变）。
+    if (loopFade > 0) buf = this.#loopifyBuffer(buf, loopFade);
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
@@ -642,6 +765,32 @@ export class AudioEngine {
 
 // ---------- BGM 数据 ----------
 // 大厅 / 竞速 / BOSS 战使用上传的采样音乐；arena/launch 仍走下面的程序化音乐。
+
+/**
+ * 2026-12-14 清单 F：竞速/道具赛、竞技场各 5 首随机池（GitHub 交付包「竞技场图标25张+BGM10首」）。
+ * 二次元彩虹岛风格，48kHz 立体声 160k、−6dBFS、无淡入淡出。
+ * 进局各端本地随机抽一首、避开上一首（用户明确不做跨端同步）。
+ * 竞速 5 首按地图族分工（湖泊/峡谷/熔岩/冰雪/深海龙宫），竞技场 5 首是同一场战斗的强度递进。
+ */
+const MUSIC_POOLS = {
+  race: [
+    '/audio/bgm/bgm_race_01.mp3', // 珊瑚港湾 · 晨航
+    '/audio/bgm/bgm_race_02.mp3', // 峡谷急流 · 全速
+    '/audio/bgm/bgm_race_03.mp3', // 熔岩夜航
+    '/audio/bgm/bgm_race_04.mp3', // 冰雪海峡
+    '/audio/bgm/bgm_race_05.mp3', // 深海龙宫 · 霓虹夜市
+  ],
+  arena: [
+    '/audio/bgm/bgm_arena_01.mp3', // 开场号角 · 四方入场
+    '/audio/bgm/bgm_arena_02.mp3', // 混战循环
+    '/audio/bgm/bgm_arena_03.mp3', // 反攻
+    '/audio/bgm/bgm_arena_04.mp3', // 决胜
+    '/audio/bgm/bgm_arena_05.mp3', // 终局 · 冠军
+  ],
+};
+/** BGM 池的循环交叉淡化秒数（见 #loopifyBuffer）。 */
+const LOOP_CROSSFADE = 1.2;
+
 const MUSIC_SAMPLES = {
   // loopStart：素材开头有约 0.8~0.9s 静音，循环时跳过它，接缝更自然
   menu: { url: '/audio/lobby-theme.mp3', fadeIn: 1.8, gain: 0.8, loopStart: 0.9 },
@@ -692,6 +841,25 @@ const MUSIC = {
 // key 就是文件名（见 music/SFX使用说明.md），文件放在 public/audio/sfx/<key>.wav。
 // 播放时由 play() 优先取采样；没加载好或文件缺失则回落到下面 SFX 里的合成。
 const SFX_SAMPLES = {
+  // 大厅角色点击互动语音：方案 B，每角色 3 句轮换（台词见 main.js greetings）。
+  // 15 条 mp3 已交付（2026-12-15，44.1k/单声道/128k、峰值 -3dBFS、0.76~1.87s）。
+  // 旧的 5 条 22050Hz 单句 wav 已不预载（文件留在目录里没删）；某句万一坏了下
+  // 面的 playDockVoice 用同角色第 1 句顶上——不哑、也不会串到别人音色。
+  dock_girl01_1: '/audio/voice/girl01_dock_1.mp3',
+  dock_girl01_2: '/audio/voice/girl01_dock_2.mp3',
+  dock_girl01_3: '/audio/voice/girl01_dock_3.mp3',
+  dock_boy01_1: '/audio/voice/boy01_dock_1.mp3',
+  dock_boy01_2: '/audio/voice/boy01_dock_2.mp3',
+  dock_boy01_3: '/audio/voice/boy01_dock_3.mp3',
+  dock_yaoshi01_1: '/audio/voice/yaoshi01_dock_1.mp3',
+  dock_yaoshi01_2: '/audio/voice/yaoshi01_dock_2.mp3',
+  dock_yaoshi01_3: '/audio/voice/yaoshi01_dock_3.mp3',
+  dock_shushi01_1: '/audio/voice/shushi01_dock_1.mp3',
+  dock_shushi01_2: '/audio/voice/shushi01_dock_2.mp3',
+  dock_shushi01_3: '/audio/voice/shushi01_dock_3.mp3',
+  dock_tank01_1: '/audio/voice/tank01_dock_1.mp3',
+  dock_tank01_2: '/audio/voice/tank01_dock_2.mp3',
+  dock_tank01_3: '/audio/voice/tank01_dock_3.mp3',
   // 16 个道具（原素材 01_nitro ~ 16_torpedo 重命名而来）
   item_nitro: '/audio/sfx/item_nitro.mp3',
   item_bomb: '/audio/sfx/item_bomb.mp3',
@@ -753,6 +921,21 @@ const SFX_SAMPLES = {
   item_corona: '/audio/sfx/item_corona.mp3',
   item_compass: '/audio/sfx/item_compass.mp3',
   item_anchor: '/audio/sfx/item_anchor.mp3',
+  // 2026-12-03「道具释放音效 · 清脆可爱 Q 版」11 条手工合成包。
+  // 竞速：bloodlance / holystorm / gate / bladestorm / sanctuary / barrier；
+  // BOSS：weakspot / harpoon / barrage / thunderrod / ramcrest。
+  // 这些 key 在下方 SFX 里仍有同名合成函数，采样没加载好时自动兜底。
+  item_bloodlance: '/audio/sfx/item_bloodlance.mp3',
+  item_holystorm: '/audio/sfx/item_holystorm.mp3',
+  item_gate: '/audio/sfx/item_gate.mp3',
+  item_bladestorm: '/audio/sfx/item_bladestorm.mp3',
+  item_sanctuary: '/audio/sfx/item_sanctuary.mp3',
+  item_barrier: '/audio/sfx/item_barrier.mp3',
+  item_weakspot: '/audio/sfx/item_weakspot.mp3',
+  item_harpoon: '/audio/sfx/item_harpoon.mp3',
+  item_barrage: '/audio/sfx/item_barrage.mp3',
+  item_thunderrod: '/audio/sfx/item_thunderrod.mp3',
+  item_ramcrest: '/audio/sfx/item_ramcrest.mp3',
   // BOSS 道具变体
   boss_nitro: '/audio/sfx/boss_nitro.mp3',
   boss_bomb: '/audio/sfx/boss_bomb.mp3',
@@ -875,19 +1058,233 @@ const SFX_SAMPLES = {
   tower_crystal_shatter: '/audio/sfx/tower_crystal_shatter.mp3',
   tower_paint_splash: '/audio/sfx/tower_paint_splash.mp3',
   tower_crown_coronation: '/audio/sfx/tower_crown_coronation.mp3',
+  // 2026-12-14 英雄技能音（交付包 1/2：5 位大招 + 闪避 + 8 条骨骼动作音）。
+  // 命名口径 <char>_<skillId>，文件在 public/audio/sfx/hero|foot/，
+  // 清单见 docs/新角色技能图标-音效-语音缺口清单-2026-12-14.md。
+  // ⚠ 未登记的 key 不会被 loadSfx 预载、play() 也就静默 —— 所以剩余 35 招 /
+  //    20 条竞技场技能必须等文件真的落库后再往这里追加，不能提前写空路径。
+  hero_ult_girl01: '/audio/sfx/hero/girl01_ultThunderPrison.mp3',
+  hero_ult_boy01: '/audio/sfx/hero/boy01_ultMeteorArrow.mp3',
+  hero_ult_yaoshi01: '/audio/sfx/hero/yaoshi01_ultThousandBloom.mp3',
+  hero_ult_shushi01: '/audio/sfx/hero/shushi01_ultBloodMoon.mp3',
+  hero_ult_tank01: '/audio/sfx/hero/tank01_ultAegisBastion.mp3',
+  // 2026-12-14 清单 P2：樱桃竞技场大招「万剑归宗」（和 PVE「雷狱一闪」是两条独立素材）。
+  hero_ult_girl01_wanjian: '/audio/sfx/hero/girl01_ultWanJian.mp3',
+  hero_common_dodge: '/audio/sfx/hero/common_dodge.mp3',
+  foot_jump: '/audio/sfx/foot/foot_jump.mp3',
+  foot_land_light: '/audio/sfx/foot/foot_land_light.mp3',
+  foot_land_heavy: '/audio/sfx/foot/foot_land_heavy.mp3',
+  foot_dash: '/audio/sfx/foot/foot_dash.mp3',
+  bow_draw: '/audio/sfx/foot/bow_draw.mp3',
+  bow_release: '/audio/sfx/foot/bow_release.mp3',
+  staff_sweep: '/audio/sfx/foot/staff_sweep.mp3',
+  shield_brace: '/audio/sfx/foot/shield_brace.mp3',
+  // 2026-12-14 白噪返工版：30 条 PVE + 20 条竞技场技能释放音（56 条体检 0 嘶声）。
+  hero_boy01_flameArrow: '/audio/sfx/hero/boy01_flameArrow.mp3',
+  hero_boy01_frostArrow: '/audio/sfx/hero/boy01_frostArrow.mp3',
+  hero_boy01_pierceShot: '/audio/sfx/hero/boy01_pierceShot.mp3',
+  hero_boy01_shadowArrow: '/audio/sfx/hero/boy01_shadowArrow.mp3',
+  hero_boy01_starfall: '/audio/sfx/hero/boy01_starfall.mp3',
+  hero_boy01_swiftShot: '/audio/sfx/hero/boy01_swiftShot.mp3',
+  hero_girl01_bladeDance: '/audio/sfx/hero/girl01_bladeDance.mp3',
+  hero_girl01_earthCleave: '/audio/sfx/hero/girl01_earthCleave.mp3',
+  hero_girl01_moonSlash: '/audio/sfx/hero/girl01_moonSlash.mp3',
+  hero_girl01_starFall: '/audio/sfx/hero/girl01_starFall.mp3',
+  hero_girl01_sweepStorm: '/audio/sfx/hero/girl01_sweepStorm.mp3',
+  hero_girl01_thunderRush: '/audio/sfx/hero/girl01_thunderRush.mp3',
+  pvp_boy01_backLeap: '/audio/sfx/hero/pvp_boy01_backLeap.mp3',
+  pvp_boy01_chargeShot: '/audio/sfx/hero/pvp_boy01_chargeShot.mp3',
+  pvp_boy01_fanShot: '/audio/sfx/hero/pvp_boy01_fanShot.mp3',
+  pvp_boy01_snareTrap: '/audio/sfx/hero/pvp_boy01_snareTrap.mp3',
+  pvp_girl01_swordGuard: '/audio/sfx/hero/pvp_girl01_swordGuard.mp3',
+  pvp_girl01_swordStorm: '/audio/sfx/hero/pvp_girl01_swordStorm.mp3',
+  pvp_girl01_tripleSlash: '/audio/sfx/hero/pvp_girl01_tripleSlash.mp3',
+  pvp_girl01_windDash: '/audio/sfx/hero/pvp_girl01_windDash.mp3',
+  pvp_shushi01_doomField: '/audio/sfx/hero/pvp_shushi01_doomField.mp3',
+  pvp_shushi01_runePrison: '/audio/sfx/hero/pvp_shushi01_runePrison.mp3',
+  pvp_shushi01_shadowOverload: '/audio/sfx/hero/pvp_shushi01_shadowOverload.mp3',
+  pvp_shushi01_soulBrand: '/audio/sfx/hero/pvp_shushi01_soulBrand.mp3',
+  pvp_tank01_earthShatter: '/audio/sfx/hero/pvp_tank01_earthShatter.mp3',
+  pvp_tank01_ironBulwark: '/audio/sfx/hero/pvp_tank01_ironBulwark.mp3',
+  pvp_tank01_shieldBash: '/audio/sfx/hero/pvp_tank01_shieldBash.mp3',
+  pvp_tank01_shieldCharge: '/audio/sfx/hero/pvp_tank01_shieldCharge.mp3',
+  pvp_yaoshi01_guardianShield: '/audio/sfx/hero/pvp_yaoshi01_guardianShield.mp3',
+  pvp_yaoshi01_holyBind: '/audio/sfx/hero/pvp_yaoshi01_holyBind.mp3',
+  pvp_yaoshi01_spiritBolt: '/audio/sfx/hero/pvp_yaoshi01_spiritBolt.mp3',
+  pvp_yaoshi01_verdantHalo: '/audio/sfx/hero/pvp_yaoshi01_verdantHalo.mp3',
+  hero_shushi01_curseField: '/audio/sfx/hero/shushi01_curseField.mp3',
+  hero_shushi01_emberSweep: '/audio/sfx/hero/shushi01_emberSweep.mp3',
+  hero_shushi01_shadowBolt: '/audio/sfx/hero/shushi01_shadowBolt.mp3',
+  hero_shushi01_shadowNova: '/audio/sfx/hero/shushi01_shadowNova.mp3',
+  hero_shushi01_soulBurn: '/audio/sfx/hero/shushi01_soulBurn.mp3',
+  hero_shushi01_staffCleave: '/audio/sfx/hero/shushi01_staffCleave.mp3',
+  hero_tank01_tankBulwark: '/audio/sfx/hero/tank01_tankBulwark.mp3',
+  hero_tank01_tankCharge: '/audio/sfx/hero/tank01_tankCharge.mp3',
+  hero_tank01_tankCleave: '/audio/sfx/hero/tank01_tankCleave.mp3',
+  hero_tank01_tankCommand: '/audio/sfx/hero/tank01_tankCommand.mp3',
+  hero_tank01_tankQuake: '/audio/sfx/hero/tank01_tankQuake.mp3',
+  hero_tank01_tankShieldBash: '/audio/sfx/hero/tank01_tankShieldBash.mp3',
+  hero_yaoshi01_arcaneBolt: '/audio/sfx/hero/yaoshi01_arcaneBolt.mp3',
+  hero_yaoshi01_fireball: '/audio/sfx/hero/yaoshi01_fireball.mp3',
+  hero_yaoshi01_holyNova: '/audio/sfx/hero/yaoshi01_holyNova.mp3',
+  hero_yaoshi01_judgmentBeam: '/audio/sfx/hero/yaoshi01_judgmentBeam.mp3',
+  hero_yaoshi01_partyHeal: '/audio/sfx/hero/yaoshi01_partyHeal.mp3',
+  hero_yaoshi01_selfHeal: '/audio/sfx/hero/yaoshi01_selfHeal.mp3',
+  // 2026-12-14 交付包 2/2：25 条角色语音（A 大招 5 / B 协同 5 / C 受击 3 档 × 5）。
+  // 文件在 public/audio/voice/，44.1kHz 单声道 mp3；命名 <char>_ult / _ult_team / _hurt_1..3。
+  // 播放口径见 docs/新角色技能图标-音效-语音缺口清单-2026-12-14.md 第 4 节：
+  //   A 只有本机听；B 全端齐播（错峰 + 远端低通）；C 只有本机听且 12% 概率。
+  voice_girl01_ult: '/audio/voice/girl01_ult.mp3',
+  voice_boy01_ult: '/audio/voice/boy01_ult.mp3',
+  voice_yaoshi01_ult: '/audio/voice/yaoshi01_ult.mp3',
+  voice_shushi01_ult: '/audio/voice/shushi01_ult.mp3',
+  voice_tank01_ult: '/audio/voice/tank01_ult.mp3',
+  voice_girl01_ult_team: '/audio/voice/girl01_ult_team.mp3',
+  voice_boy01_ult_team: '/audio/voice/boy01_ult_team.mp3',
+  voice_yaoshi01_ult_team: '/audio/voice/yaoshi01_ult_team.mp3',
+  voice_shushi01_ult_team: '/audio/voice/shushi01_ult_team.mp3',
+  voice_tank01_ult_team: '/audio/voice/tank01_ult_team.mp3',
+  voice_girl01_hurt_1: '/audio/voice/girl01_hurt_1.mp3',
+  voice_girl01_hurt_2: '/audio/voice/girl01_hurt_2.mp3',
+  voice_girl01_hurt_3: '/audio/voice/girl01_hurt_3.mp3',
+  voice_boy01_hurt_1: '/audio/voice/boy01_hurt_1.mp3',
+  voice_boy01_hurt_2: '/audio/voice/boy01_hurt_2.mp3',
+  voice_boy01_hurt_3: '/audio/voice/boy01_hurt_3.mp3',
+  voice_yaoshi01_hurt_1: '/audio/voice/yaoshi01_hurt_1.mp3',
+  voice_yaoshi01_hurt_2: '/audio/voice/yaoshi01_hurt_2.mp3',
+  voice_yaoshi01_hurt_3: '/audio/voice/yaoshi01_hurt_3.mp3',
+  voice_shushi01_hurt_1: '/audio/voice/shushi01_hurt_1.mp3',
+  voice_shushi01_hurt_2: '/audio/voice/shushi01_hurt_2.mp3',
+  voice_shushi01_hurt_3: '/audio/voice/shushi01_hurt_3.mp3',
+  voice_tank01_hurt_1: '/audio/voice/tank01_hurt_1.mp3',
+  voice_tank01_hurt_2: '/audio/voice/tank01_hurt_2.mp3',
+  voice_tank01_hurt_3: '/audio/voice/tank01_hurt_3.mp3',
 };
 
 // 个别采样素材自带响度和合成音效差得远，这里单独给单次播放音量（未列的用 0.75）
 const SAMPLE_VOL = {
+  // 2026-12-15 程序化音替代采样：按原合成音的听感标定，文件没落盘时这些 key 不生效（仍播合成）
+  gridIgnition: 0.6,
+  lap: 0.7,
+  incoming_alert: 0.65,
+  uiOpen: 0.45,
+  uiClose: 0.4,
+  win: 0.8,
+  lose: 0.7,
+  countdown: 0.65,
+  countdownGo: 0.8,
   uiClick: 0.45,   // 大厅按钮：只要"哒"一下，不能盖过界面
   pickup: 0.85,    // 拾取道具：清楚的"叮"，但不至于盖过道具音
   // 氮气冲刺：素材峰值 −1.4dB 已归一化，这里留 0.86 的余量防止和其它音效叠加削波
   nitro_dash: 0.86,
+  // 2026-12-14 英雄技能音：大招要压住 BOSS 音效与 BGM，但不能盖过横幅语音；
+  // 骨骼动作音是调味，一秒可能响 3 次，必须明显低于技能音。
+  hero_ult_girl01: 0.62,
+  hero_ult_boy01: 0.62,
+  hero_ult_yaoshi01: 0.62,
+  hero_ult_shushi01: 0.62,
+  hero_ult_tank01: 0.62,
+  hero_ult_girl01_wanjian: 0.62,
+  hero_common_dodge: 0.5,
+  foot_jump: 0.4,
+  foot_land_light: 0.4,
+  foot_land_heavy: 0.62,
+  foot_dash: 0.46,
+  bow_draw: 0.42,
+  bow_release: 0.5,
+  staff_sweep: 0.42,
+  shield_brace: 0.5,
+  // 技能释放音：峰值 −3dBFS，表内 0.8 × 调用点 vol 0.8 = 有效 0.64。
+  // 2026-12-15 用户反馈"感觉不到"：原来 0.5×0.5=0.25，只有大招语音的 30%，
+  // 被 BOSS 技能音（vol 1）和 BGM 盖住。现在 0.64 ≈ 大招 0.384 的 1.7 倍、语音 0.828 的 77%。
+  hero_boy01_flameArrow: 0.8,
+  hero_boy01_frostArrow: 0.8,
+  hero_boy01_pierceShot: 0.8,
+  hero_boy01_shadowArrow: 0.8,
+  hero_boy01_starfall: 0.8,
+  hero_boy01_swiftShot: 0.8,
+  hero_girl01_bladeDance: 0.8,
+  hero_girl01_earthCleave: 0.8,
+  hero_girl01_moonSlash: 0.8,
+  hero_girl01_starFall: 0.8,
+  hero_girl01_sweepStorm: 0.8,
+  hero_girl01_thunderRush: 0.8,
+  pvp_boy01_backLeap: 0.5,
+  pvp_boy01_chargeShot: 0.5,
+  pvp_boy01_fanShot: 0.5,
+  pvp_boy01_snareTrap: 0.5,
+  pvp_girl01_swordGuard: 0.5,
+  pvp_girl01_swordStorm: 0.5,
+  pvp_girl01_tripleSlash: 0.5,
+  pvp_girl01_windDash: 0.5,
+  pvp_shushi01_doomField: 0.5,
+  pvp_shushi01_runePrison: 0.5,
+  pvp_shushi01_shadowOverload: 0.5,
+  pvp_shushi01_soulBrand: 0.5,
+  pvp_tank01_earthShatter: 0.5,
+  pvp_tank01_ironBulwark: 0.5,
+  pvp_tank01_shieldBash: 0.5,
+  pvp_tank01_shieldCharge: 0.5,
+  pvp_yaoshi01_guardianShield: 0.5,
+  pvp_yaoshi01_holyBind: 0.5,
+  pvp_yaoshi01_spiritBolt: 0.5,
+  pvp_yaoshi01_verdantHalo: 0.5,
+  hero_shushi01_curseField: 0.8,
+  hero_shushi01_emberSweep: 0.8,
+  hero_shushi01_shadowBolt: 0.8,
+  hero_shushi01_shadowNova: 0.8,
+  hero_shushi01_soulBurn: 0.8,
+  hero_shushi01_staffCleave: 0.8,
+  hero_tank01_tankBulwark: 0.8,
+  hero_tank01_tankCharge: 0.8,
+  hero_tank01_tankCleave: 0.8,
+  hero_tank01_tankCommand: 0.8,
+  hero_tank01_tankQuake: 0.8,
+  hero_tank01_tankShieldBash: 0.8,
+  hero_yaoshi01_arcaneBolt: 0.8,
+  hero_yaoshi01_fireball: 0.8,
+  hero_yaoshi01_holyNova: 0.8,
+  hero_yaoshi01_judgmentBeam: 0.8,
+  hero_yaoshi01_partyHeal: 0.8,
+  hero_yaoshi01_selfHeal: 0.8,
+  // 2026-12-14 角色语音：大招台词是演出主角，压住技能音但留 0.9 余量防削波；
+  // 协同台词只占一层（还要错峰 + 远端低通），受击是调味，要比技能音低一档。
+  voice_girl01_ult: 0.9,
+  voice_boy01_ult: 0.9,
+  voice_yaoshi01_ult: 0.9,
+  voice_shushi01_ult: 0.9,
+  voice_tank01_ult: 0.9,
+  voice_girl01_ult_team: 0.8,
+  voice_boy01_ult_team: 0.8,
+  voice_yaoshi01_ult_team: 0.8,
+  voice_shushi01_ult_team: 0.8,
+  voice_tank01_ult_team: 0.8,
+  voice_girl01_hurt_1: 0.6,
+  voice_girl01_hurt_2: 0.6,
+  voice_girl01_hurt_3: 0.6,
+  voice_boy01_hurt_1: 0.6,
+  voice_boy01_hurt_2: 0.6,
+  voice_boy01_hurt_3: 0.6,
+  voice_yaoshi01_hurt_1: 0.6,
+  voice_yaoshi01_hurt_2: 0.6,
+  voice_yaoshi01_hurt_3: 0.6,
+  voice_shushi01_hurt_1: 0.6,
+  voice_shushi01_hurt_2: 0.6,
+  voice_shushi01_hurt_3: 0.6,
+  voice_tank01_hurt_1: 0.6,
+  voice_tank01_hurt_2: 0.6,
+  voice_tank01_hurt_3: 0.6,
 };
 
 // ---------- 一次性音效表 ----------
 // 每个道具一种"性格"：靠波形/包络/滤波区分，而不是靠不同素材。
 const SFX = {
+  gridIgnition: (a) => {
+    for (const hz of [54, 81, 108]) {
+      a.tone({ f0: hz, f1: hz * 2.8, dur: 1.25, type: 'triangle', attack: .25, vol: .065 });
+    }
+    a.noise({ freq: 230, freq1: 1600, dur: 1.3, attack: .36, vol: .09, q: .65 });
+  },
   // ===== UI =====
   uiClick: (a) => a.tone({ f0: 980, f1: 1360, dur: 0.06, type: 'sine', vol: 0.1, release: 0.05 }),
   uiOpen: (a) => {
@@ -1322,6 +1719,15 @@ Object.assign(SFX, {
   },
   tower_layer_clear: (a) => {
     [0, 0.12, 0.24].forEach((t, i) => a.tone({ f0: 880 + i * 220, f1: 880 + i * 220, dur: 0.16, type: 'sine', vol: 0.07, at: t }));
+  },
+  tower_festival_drum: (a) => {
+    a.tone({ f0: 151, f1: 68, dur: .25, type: 'sine', vol: .17 });
+    a.tone({ f0: 275, f1: 128, dur: .09, type: 'triangle', vol: .045 });
+    a.noise({ dur: .085, vol: .065, type: 'lowpass', freq: 1550, freq1: 325 });
+  },
+  tower_delivery_bell: (a) => {
+    a.tone({ f0: 1060, f1: 1040, dur: .23, type: 'sine', vol: .09 });
+    a.tone({ f0: 1560, f1: 1530, dur: .27, type: 'sine', vol: .06, at: .09 });
   },
   tower_football_kick: (a) => {
     a.tone({ f0: 180, f1: 90, dur: 0.18, type: 'sine', vol: 0.14 });

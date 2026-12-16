@@ -51,6 +51,12 @@ export const AVATAR_DEFS = [
   { id: 'anchor', name: '船锚' },
   { id: 'squid', name: '章鱼' },
   { id: 'diver', name: '潜客' },
+  // 4 个角色头像：先放占位图，等正式立绘到位后替换 public/icons/avatars/char_*.webp 即可
+  { id: 'char_cherry', name: '樱桃' },
+  { id: 'char_yinlin', name: '银凛' },
+  { id: 'char_linglong', name: '玲珑' },
+  { id: 'char_warlock', name: '紫瞳' },
+  { id: 'char_tank', name: '磐盾' },
 ];
 
 export function isDefaultAvatar(v) {

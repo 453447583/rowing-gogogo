@@ -49,6 +49,25 @@ export const SHOP_ITEMS = [
   { key: 'jet_dragon', name: '龙息喷射 · 长鲸号', type: 'nitroFx', cost: 12000, color: '#ffb060', img: '/shop-assets/nitro_jet_dragon.jpg', desc: '长鲸号长焰加粗，赛季典藏' },
   { key: 'jet_frost', name: '霜刃喷射 · 磐石号', type: 'nitroFx', cost: 5000, color: '#a8d8f0', img: '/shop-assets/nitro_jet_frost.jpg', desc: '磐石号碎冰加密，双侧喷口' },
   { key: 'jet_gale', name: '疾风喷射 · 牛来号', type: 'nitroFx', cost: 6000, color: '#f2e4cc', img: '/shop-assets/nitro_jet_gale.jpg', desc: '牛来号气流团加强，更持久' },
+  // ---- 船头挂件：3 个角色的标志物，GLB 实体模型挂在船头，不改物理；卡面是模型实渲图 ----
+  { key: 'orn_cherry', name: '樱桃棒棒糖', type: 'ornament', cost: 2600, color: '#ff87b8', shape: 'candy', glyph: '糖', img: '/shop-assets/orn_cherry.webp?v=2', desc: '船头插一颗粉樱棒棒糖，樱桃同款' },
+  { key: 'orn_bow', name: '冰雪奖杯', type: 'ornament', cost: 3200, color: '#a9c6de', shape: 'bow', glyph: '杯', img: '/shop-assets/orn_bow.webp?v=2', desc: '船头立起霜银冰雪奖杯，宝石泛着蓝光' },
+  { key: 'orn_staff', name: '玲珑圣杖', type: 'ornament', cost: 3600, color: '#f5e3b0', shape: 'staff', glyph: '杖', img: '/shop-assets/orn_staff.webp?v=1', desc: '船头立起圣光法杖，杖尖悬着会转的玲珑珠' },
+  { key: 'orn_warlock_staff', name: '暗影法杖', type: 'ornament', cost: 3800, color: '#9b6bff', shape: 'staff_warlock', glyph: '杖', img: '/shop-assets/orn_warlock_staff.webp', desc: '术士的暗影法杖立在船头，杖尖燃着紫色灵魂火' },
+  // ---- 随船宠物：挂在驾驶位左右上方的 GLB 实体模型，不改物理；后续可给模型加骨骼动作 ----
+  { key: 'pet_otter', name: '糖果海獭', type: 'ornament', cost: 3000, color: '#ff9fc8', shape: 'pet_otter', petSide: 'right', glyph: '獭', img: '/shop-assets/orn_pet_otter.webp', desc: '粉白小海獭，蹲在驾驶位右上角陪你跑全程' },
+  { key: 'pet_whale', name: '机械小鲸', type: 'ornament', cost: 3800, color: '#8fc8f0', shape: 'pet_whale', petSide: 'right', glyph: '鲸', img: '/shop-assets/orn_pet_whale.webp', desc: '霜蓝金属小鲸，悬浮在驾驶位右上角，眼睛会发光' },
+  { key: 'pet_cat', name: '霜白猫', type: 'ornament', cost: 4500, color: '#7fe0c8', shape: 'pet_cat', petSide: 'right', glyph: '猫', img: '/shop-assets/orn_pet_cat.webp', desc: '薄荷领结小白猫，安安静静陪在驾驶位旁' },
+  // ---- 登场姿势：复用角色 GLB 里已有的动作，在大厅角色预览里循环播放 ----
+  { key: 'pose_cherry', name: '樱舞回旋', type: 'pose', cost: 1800, color: '#ff9fc8', glyph: '樱', img: '/shop-assets/pose_cherry.webp', desc: '樱桃：蝴蝶回旋踢；其他角色回落到胜利动作', clips: { girl01: 'spin' } },
+  { key: 'pose_yinlin', name: '霜弦背射', type: 'pose', cost: 2200, color: '#a9c6de', glyph: '凛', img: '/shop-assets/pose_yinlin.webp', desc: '银凛：背身弓射；其他角色回落到胜利动作', clips: { boy01: 'backshoot' } },
+  { key: 'pose_linglong', name: '圣光祈愿', type: 'pose', cost: 2600, color: '#f5e3b0', glyph: '珑', img: '/shop-assets/pose_linglong.webp', desc: '玲珑：圣光治疗动作；其他角色回落到胜利动作', clips: { yaoshi01: 'heal' } },
+  { key: 'pose_warlock', name: '厄运咏唱', type: 'pose', cost: 2800, color: '#9b6bff', glyph: '✠', img: '/shop-assets/pose_warlock.webp', desc: '术士：暗影长吟唱；其他角色回落到胜利动作', clips: { shushi01: 'curseField' } },
+  // ---- 深渊系列：灵魂灯灵宠物 + 两枚徽章（徽章卡面为用户提供的正式素材）----
+  // 图片地址带 ?v=2：商店图片不是 hash 文件名，服务端会缓存 7 天，改图必须换 URL 才能让老玩家看到新图。
+  { key: 'pet_soul_lamp', name: '灵魂灯灵', type: 'ornament', cost: 3200, color: '#9b6bff', shape: 'pet_soul_lamp', petSide: 'right', glyph: '灯', img: '/shop-assets/orn_pet_soul_lamp.webp?v=2', desc: '幽灵灯灵飘在驾驶位右上角，紫焰不灭' },
+  { key: 'badge_shadow_star', name: '暗影五芒星', type: 'badge', cost: 2800, color: '#b98bff', glyph: '✦', img: '/shop-assets/badge_shadow_star.webp?v=2', imgSm: '/shop-assets/badge_shadow_star_sm.webp?v=2', desc: '紫水晶五芒星，银月桂环' },
+  { key: 'badge_soul_lamp', name: '灵魂灯', type: 'badge', cost: 3000, color: '#b18cff', glyph: '灯', img: '/shop-assets/badge_soul_lamp.webp?v=2', imgSm: '/shop-assets/badge_soul_lamp_sm.webp?v=2', desc: '紫焰魂灯，银枝环绕' },
 ];
 
 export const SHOP_MAP = Object.fromEntries(SHOP_ITEMS.map((it) => [it.key, it]));

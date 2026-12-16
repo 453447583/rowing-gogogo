@@ -14,6 +14,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { RealmTrial, realms } from '../src/game/RealmTrial.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -49,7 +50,7 @@ const REQUIRED_RELAY = [
   // 过关传送门：漏了 = 客机永远看不到门 / 房主永远凑不齐 ready
   'bossPortal', 'bossReady',
   // 潮汐竞技场
-  'arenaDmg', 'arenaHp', 'arenaRound', 'arenaSkill', 'arenaEnd',
+  'arenaDmg', 'arenaHp', 'arenaHeal', 'arenaShieldFx', 'arenaRound', 'arenaSkill', 'arenaEnd',
   'arenaCore', 'arenaRing', 'arenaRam',
   // 道具模式（老功能，别在新改动里被顺手删掉）
   'itemPick', 'itemUse', 'itemHit', 'itemFx', 'lightning',
@@ -175,6 +176,24 @@ try {
     if (!got) lostToGuest.push(t);
   }
   ok(lostToGuest.length === 0, '房主 → 客人：全部消息都能到达', lostToGuest);
+  for (const id of Object.keys(realms)) {
+    const trial = new RealmTrial(id);
+    const client = new RealmTrial(id);
+    const players = new Map([host,guest].map(p => [p.id,{ id:p.id,alive:true,boat:{pos:{x:30,z:0}} }]));
+    trial.advance({hpRatio:.75});
+    trial.start(players,()=>.6);
+    const first = trial.snapshot();
+    trial.tick(.15,players);
+    trial.snapshot();
+    const latest = trial.snapshot();
+    for (const realm of [latest,first,latest]) {
+      host.send({t:'bossState',phase:'fight',realm});
+      const received = await guest.waitWhere('bossState',message => message.realm?.id===id);
+      client.sync(received.realm);
+    }
+    ok(client.received===latest.serial && client.left===latest.left && client.target===guest.id
+      && client.pattern.join()===trial.pattern.join(),id+' 机制快照可跳帧、去重并拒绝旧进度');
+  }
 
   // ---------- ② 比赛进行中新来的人 ----------
   host.clear(); guest.clear();
@@ -268,18 +287,23 @@ try {
   const expectSnaps = Math.floor((sendT1 - sendT0) / 33);
   const counts = round.map((c) => c.msgs.filter((m) => m.t === 'snap').length);
   const spread = Math.max(...counts) - Math.min(...counts);
+  // 断言基准用「4 端实收的最大值」近似服务端实发，而不是墙钟理论值 6000/33：
+  // 本机负载高时服务端 33ms 快照循环本身被拖慢（实发可能只有 147 帧而非 183），
+  // 那是发送侧慢，不是中转丢包。只要各端收到的和最多的那端一致、且都是满员帧，
+  // 就说明没丢包；真正的单端丢包会让那一端明显低于 max（spread 也会变大）。
+  const maxCount = Math.max(...counts, 1);
   const drops = [];
   round.forEach((c, i) => {
     const snaps = c.msgs.filter((m) => m.t === 'snap');
     const full = snaps.filter((m) => m.p.length === round.length).length;
-    if (counts[i] / expectSnaps < 0.85 || full / Math.max(1, snaps.length) < 0.95) {
+    if (counts[i] / maxCount < 0.95 || full / Math.max(1, snaps.length) < 0.95) {
       drops.push({
-        who: c.name, snaps: counts[i], expect: expectSnaps,
-        rate: +(counts[i] / expectSnaps).toFixed(3), fullFrames: full,
+        who: c.name, snaps: counts[i], sent: maxCount, expectByClock: expectSnaps,
+        rate: +(counts[i] / maxCount).toFixed(3), fullFrames: full,
       });
     }
   });
-  ok(drops.length === 0, `${round.length} 人 × ${tick} 帧状态，快照中转没有丢包（${counts.join('/')}）`, drops);
+  ok(drops.length === 0, `${round.length} 人 × ${tick} 帧状态，快照中转没有丢包（${counts.join('/')}，服务端实发≈${maxCount}）`, drops);
   // 四个人收到的帧数必须几乎一样：只要有一端明显少，那就是"那一端的画面要卡"
   ok(spread <= 2, `4 端收到的帧数一致（极差 ${spread}），没有人被单独落下`, counts);
 

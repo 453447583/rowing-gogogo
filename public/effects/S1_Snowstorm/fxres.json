@@ -1,0 +1,8 @@
+{
+    "res":  {
+                "Particle02.png":  "Texture/Particle02.png",
+                "blue_fire.png":  "Texture/blue_fire.png",
+                "Particle01.png":  "Texture/Particle01.png",
+                "Burst01_2.png":  "Texture/Burst01_2.png"
+            }
+}

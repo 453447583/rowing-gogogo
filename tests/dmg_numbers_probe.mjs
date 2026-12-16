@@ -22,10 +22,18 @@ const port = 9411;
 const httpPort = 5209;
 const shots = path.resolve('shots/verify');
 
-// 1) 起 vite dev：模块要走源码，build 产物会晚一步
+// 1) 起 vite dev：模块要走源码，build 产物会晚一步。
+// Windows 下必须把根目录显式传成正斜杠 + 大写盘符，否则 html-inline-proxy
+// 会用小写盘符建键，浏览器请求到的代理模块找不到 → 页面只留 error-overlay。
+const projRoot = path.resolve('.');
+const viteRoot = projRoot.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, d) => `${d.toUpperCase()}:`);
 const dev = spawn(process.execPath, [
-  path.resolve('node_modules/vite/bin/vite.js'), '--port', String(httpPort), '--strictPort',
-], { stdio: 'ignore', cwd: path.resolve('.') });
+  path.resolve('node_modules/vite/bin/vite.js'), viteRoot,
+  '--port', String(httpPort), '--strictPort',
+], {
+  stdio: 'ignore', cwd: projRoot,
+  env: { ...process.env, TEMP: path.join(projRoot, '.tmp_build'), TMP: path.join(projRoot, '.tmp_build'), TMPDIR: path.join(projRoot, '.tmp_build') },
+});
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let ok = false;
@@ -126,8 +134,11 @@ try {
   await cdp('Emulation.setDeviceMetricsOverride', {
     width: 1280, height: 720, deviceScaleFactor: 1, mobile: false,
   });
-  for (let i = 0; i < 80; i++) { if (await ev('!!window.__ready')) break; await wait(200); }
-  check(await ev('!!window.__ready'), '模块加载完成');
+  // vite 冷启动 + 首次模块转换可能超过 16s；同时盯住 __spawn，避免 HMR 重载后
+  // 拿到旧文档的 __ready、新文档却还没挂上 __spawn。
+  const readyExpr = '!!window.__ready && typeof window.__spawn === "function"';
+  for (let i = 0; i < 200; i++) { if (await ev(readyExpr)) break; await wait(200); }
+  check(await ev(readyExpr), '模块加载完成');
 
   // ---------- ① 普通命中：四位数 ----------
   await ev(`window.__spawn({ value: 1280, crit: false, x: 330, y: 420 })`);
@@ -263,37 +274,45 @@ try {
   // ---------- ④ 倾斜方向：必须向右倒（放最后，因为要临时摘掉页面底色） ----------
   // 放大 6 倍跳在深色底上量「亮墨迹」左右中轴：源素材斜率是 -0.19（向左倒），
   // 补 20° 斜切后应该翻成正数。
-  // 页面本身有渐变底，要先把 html/body 的底色摘掉，omitBackground 才有真正的 alpha
+  // 页面本身有渐变底，要先把 html/body 的底色摘掉，omitBackground 才有真正的 alpha。
+  // 全量回归时机器负载高，omitBackground 偶发抓到全透明空图（rows:0）——等字表解码 + 重试几次再判失败，
+  // 断言强度不变（仍是斜率必须 >0.03 且比素材净挪 >0.2）。
   await ev(`document.documentElement.style.background = 'none'; document.body.style.background = 'none'`);
   await cdp('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
-  await ev(`(function(){
-    document.getElementById('dmg-numbers').innerHTML = '';
-    window.__spawn({ value: 1, crit: false, x: 640, y: 400, scale: 6 });
-    const layer = document.getElementById('dmg-numbers');
-    // 停在 40ms：这时还不透明、字形最亮，量斜率不会被淡出干扰
-    for (const a of layer.getAnimations({ subtree: true })) { a.pause(); a.currentTime = 40; }
-    return 1;
-  })()`);
-  await wait(120);
-  const tiltRect = JSON.parse(await ev(`(function(){
-    const w = document.getElementById('dmg-numbers').children[0];
-    const r = w.getBoundingClientRect();
-    return JSON.stringify({ x: r.x, y: r.y, w: r.width, h: r.height });
-  })()`));
-  await wait(200);
-  const tiltRaw = await cdp('Page.captureScreenshot', { format: 'png', omitBackground: true });
-  const tiltShot = {
-    buf: Buffer.from(tiltRaw.data, 'base64'),
-    scale: (await sharp(Buffer.from(tiltRaw.data, 'base64')).metadata()).width / 1280,
-  };
-  const tilt = await measureSlope(tiltShot.buf, tiltRect, tiltShot.scale, true);
+  let tiltShot = null; let tilt = null;
+  for (let attempt = 0; attempt < 4 && !tiltShot; attempt++) {
+    await ev(`(async function(){
+      document.getElementById('dmg-numbers').innerHTML = '';
+      window.__spawn({ value: 1, crit: false, x: 640, y: 400, scale: 6 });
+      const layer = document.getElementById('dmg-numbers');
+      // 字表是异步加载的：先等解码，避免冷启动/高负载下抓到空白字
+      await Promise.all([...layer.querySelectorAll('img')].map(i => i.decode().catch(() => {})));
+      // 停在 40ms：这时还不透明、字形最亮，量斜率不会被淡出干扰
+      for (const a of layer.getAnimations({ subtree: true })) { a.pause(); a.currentTime = 40; }
+      return 1;
+    })()`);
+    await wait(150 + attempt * 200);
+    const tiltRect = JSON.parse(await ev(`(function(){
+      const w = document.getElementById('dmg-numbers').children[0];
+      if (!w) return JSON.stringify({ x:0, y:0, w:0, h:0 });
+      const r = w.getBoundingClientRect();
+      return JSON.stringify({ x: r.x, y: r.y, w: r.width, h: r.height });
+    })()`));
+    if (tiltRect.w <= 0 || tiltRect.h <= 0) continue;
+    const tiltRaw = await cdp('Page.captureScreenshot', { format: 'png', omitBackground: true });
+    const buf = Buffer.from(tiltRaw.data, 'base64');
+    const scale = (await sharp(buf).metadata()).width / 1280;
+    const m = await measureSlope(buf, tiltRect, scale, true);
+    if (m.rows >= 8) { tiltShot = { buf, scale }; tilt = m; }
+    else console.log(`  ! 斜率截图第 ${attempt + 1} 次为空（rows=${m.rows}），重试`);
+  }
   // 和素材原始斜率比：同样的量法下素材是 -0.19，补 20° 斜切后应往正方向挪约 0.28
   const assetTilt = await measureSlope(path.resolve('public/ui/dmg/normal_1.png'), { x: 0, y: 0, w: 0, h: 0 }, 1, true, true);
-  await fs.writeFile(path.join(shots, '_tilt_digit.png'), tiltShot.buf);
+  if (tiltShot) await fs.writeFile(path.join(shots, '_tilt_digit.png'), tiltShot.buf);
   await cdp('Emulation.setDefaultBackgroundColorOverride', {});
-  check(tilt.slope > 0.03 && tilt.slope - assetTilt.slope > 0.2,
+  check(!!tilt && tilt.slope > 0.03 && tilt.slope - assetTilt.slope > 0.2,
     '字是向右倒的（素材 -0.19 → 渲染后为正，且净挪了 20° 斜切那一段）',
-    { rendered: +tilt.slope.toFixed(3), asset: +assetTilt.slope.toFixed(3), rows: tilt.rows });
+    { rendered: tilt ? +tilt.slope.toFixed(3) : null, asset: +assetTilt.slope.toFixed(3), rows: tilt ? tilt.rows : 0 });
   const skewC = await ev(`(function(){
     const img = document.querySelector('#dmg-numbers img');
     return new DOMMatrix(getComputedStyle(img).transform).c;

@@ -243,13 +243,18 @@ export const WEAPON_ICON = {
   longship: 'magnetBlade', cow: 'hornCannon',
 };
 
+// 2026-12-14：除 ICONS 里的 key，也直接吃「以 / 或 http 开头的真实路径」——
+// 竞技场 45 件装备图标由 skillIconManifest#itemIcon() 给出 /icons/items/pvp/*.png，
+// 这样调用方不用既判断 key 又判断路径。
+const isIconPath = (key) => typeof key === 'string' && (key.charCodeAt(0) === 47 || key.startsWith('http'));
+
 export function iconSrc(key) {
-  return ICONS[key] || '';
+  return ICONS[key] || (isIconPath(key) ? key : '');
 }
 
 /** 生成一个 <img>；key 不存在返回 ''，调用方回退 emoji */
 export function iconImg(key, cls = '', extra = '') {
-  const src = ICONS[key];
+  const src = iconSrc(key);
   if (!src) return '';
   return `<img src="${src}" alt="" draggable="false"${cls ? ` class="${cls}"` : ''}${extra}>`;
 }
@@ -290,6 +295,12 @@ export const AVATAR_ART = {
   botA: '/icons/avatars/av_bot_A.webp',
   botB: '/icons/avatars/av_bot_B.webp',
   botC: '/icons/avatars/av_bot_C.webp',
+  // 角色头像占位：正式立绘到位后直接替换同名文件即可（尺寸 128×128）
+  char_cherry: '/icons/avatars/char_cherry_v2.webp',
+  char_yinlin: '/icons/avatars/char_yinlin_v2.webp',
+  char_linglong: '/icons/avatars/char_linglong_v2.webp',
+  char_warlock: '/icons/avatars/char_warlock.webp',
+  char_tank: '/icons/avatars/char_tank.webp',
 };
 
 /** AI 玩家的头像轮换表：按 id 尾号取，取不到就回落到通用 bot */

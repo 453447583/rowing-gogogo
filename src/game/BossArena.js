@@ -1,5 +1,6 @@
+import { astralMap, bandGeometry, runeBand } from './AstralArt.js';
 import * as THREE from 'three';
-import { createGLTFLoader } from './gltfLoader.js';
+import { createGLTFLoader, flattenGlbGeometry } from './gltfLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { BOSS_ARENA, BOSS_LANE, BOSS_SPAWN_DISTANCE, ARENA_ITEM_SPOTS } from '../data/bosses.js';
 import { planHexPropPlacements, planHexFormation, HEX_FORMATION_PARTS } from '../data/hexRun.js';
@@ -62,7 +63,11 @@ export class BossArena {
     // 主题布景里的场内漂浮物（第四关冰海的浮冰）：纯装饰，但必须能挡船
     this.decorColliders = [];
     this.launchPads = [];
+    // 阵型海草堆（海克斯「海草镇」）：换阵时会重建，探针也按这个列表计数。
     this.kelpZones = [];
+    // 主题布景海草（BossThemes 的 sea_kelp.glb）：纯装饰模型也参与隐身判定，
+    // 但单独存一份，避免 setFormation() 重建阵型时把它清掉或污染探针计数。
+    this.decorKelpZones = [];
     this.spikeZones = [];
     this.iceFormation = false;
     this.whirlpoolToken = 0;
@@ -129,8 +134,8 @@ export class BossArena {
       cap.scale.set(1.15, 0.42, 1.15);
       holder.add(cap);
       // 水面泡沫环，视觉上把“这里不能撞”讲清楚
-      const foam = new THREE.Mesh(
-        new THREE.RingGeometry(spec.r * 0.98, spec.r * 1.22, 36),
+      const foam = runeBand(
+        bandGeometry(spec.r * 0.98, spec.r * 1.22, 36),
         foamMat,
       );
       foam.rotation.x = -Math.PI / 2;
@@ -177,22 +182,21 @@ export class BossArena {
         const rr = 0.9 + ((((s >>> ((i * 5 + 7) % 29)) & 15) / 15) * 0.22);
         return { ...spec, x, z, r: Math.max(3, spec.r * rr) };
       });
-      if (candidate.every((rock) => !this.#blocksSpawn(rock))) {
+      if (candidate.every((rock) => !this.#blocksSpawn(rock)
+        && ARENA_ITEM_SPOTS.every((spot) => Math.hypot(rock.x - spot.x, rock.z - spot.z) >= rock.r + 3))) {
         layout = candidate;
         break;
       }
     }
-    if (!layout) return;
+    if (!layout) layout = this.baseLayout;
     this.#clearRocks();
     this.#buildRocks(layout, this.baseStyle || {});
   }
 
   /** 浮岩是否压到南侧出生线（4 人最外侧 x=±22，留 4m 余量） */
   #blocksSpawn(rock) {
-    for (let x = -22; x <= 22; x += 11) {
-      if (Math.hypot(rock.x - x, rock.z - 40) < rock.r + 4) return true;
-    }
-    return false;
+    const offset = Math.max(0, Math.abs(rock.x) - 22);
+    return Math.hypot(offset, rock.z - BOSS_SPAWN_DISTANCE) < rock.r + 4;
   }
 
   #clearRocks() {
@@ -356,8 +360,8 @@ export class BossArena {
         // 甲板高度（归一化后模型的 42% 左右是台面）：船要先抬到这里才像开上台
         prop.deckY = Math.max(0.6, size.y * 0.42 + (spec.y ?? -0.15));
         // 贴水面的发光触发环：让玩家知道"这里能弹起来"
-        const ring = new THREE.Mesh(
-          new THREE.RingGeometry(spec.r * 0.8, spec.r * 1.08, 32),
+        const ring = runeBand(
+          bandGeometry(spec.r * 0.8, spec.r * 1.08, 32),
           new THREE.MeshBasicMaterial({
             color: 0x7fe6ff, transparent: true, opacity: 0.45,
             side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -419,7 +423,7 @@ export class BossArena {
       const disc = new THREE.Mesh(
         new THREE.CircleGeometry(spec.r, 40),
         new THREE.MeshBasicMaterial({
-          color: 0x06283a, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false,
+          map: astralMap('fracture'), color: 0x06283a, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false,
         }),
       );
       disc.rotation.x = -Math.PI / 2;
@@ -427,8 +431,8 @@ export class BossArena {
       holder.add(disc);
       const arms = [];
       for (let i = 0; i < 3; i++) {
-        const arm = new THREE.Mesh(
-          new THREE.RingGeometry(spec.r * (0.35 + i * 0.2), spec.r * (0.42 + i * 0.2), 48, 1, i * 1.9, 2.4),
+        const arm = runeBand(
+          bandGeometry(spec.r * (0.35 + i * 0.2), spec.r * (0.42 + i * 0.2), 48, 1, i * 1.9, 2.4),
           new THREE.MeshBasicMaterial({
             color: 0x74d7ff, transparent: true, opacity: 0.42 - i * 0.08,
             side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -448,6 +452,16 @@ export class BossArena {
   }
 
   // ---------- 海克斯阵型 ----------
+  /**
+   * 主题布景里的海草（sea_kelp.glb 等）也要能触发「进草半隐身 / 断 BOSS 锁定」。
+   * 与阵型 kelpZones 分开存：阵型重建不会冲掉主题海草，探针统计也不会把装饰株算成草堆。
+   */
+  setDecorKelpZones(zones = []) {
+    this.decorKelpZones = zones
+      .filter((z) => Number.isFinite(z?.x) && Number.isFinite(z?.z) && Number.isFinite(z?.r))
+      .map((z) => ({ x: z.x, z: z.z, r: z.r, source: 'decor' }));
+  }
+
   /**
    * 每关换 1 个阵型。位置只依赖 (阵型 id, seed)，两端各算一遍就能对上。
    * 礁石阵沿用现有浮岩；其他阵型会撤掉浮岩，用 GLB 部件重新组成场地。
@@ -522,8 +536,8 @@ export class BossArena {
     }
     if (plan.kind === 'spikes') this.spikeZones.push({ x: plan.x, z: plan.z, r: spec.r });
     if (plan.kind === 'launch') {
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(spec.r * 0.78, spec.r * 1.06, 36),
+      const ring = runeBand(
+        bandGeometry(spec.r * 0.78, spec.r * 1.06, 36),
         new THREE.MeshBasicMaterial({
           color: 0xffd27f, transparent: true, opacity: 0.5,
           side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -682,7 +696,7 @@ export class BossArena {
         const mats = [];
         gltf.scene.traverse((o) => {
           if (!o.isMesh) return;
-          const g = o.geometry.clone();
+          const g = flattenGlbGeometry(o.geometry.clone());
           g.applyMatrix4(o.matrixWorld);
           geos.push(g);
           mats.push(o.material);
@@ -762,8 +776,8 @@ export class BossArena {
     this.guide = new THREE.Group();
     for (let i = 0; i < 3; i++) {
       const start = (i / 3) * Math.PI * 2 + 0.18;
-      const arc = new THREE.Mesh(
-        new THREE.RingGeometry(r - 0.45, r + 0.45, 96, 1, start, (Math.PI * 2) / 3 - 0.4),
+      const arc = runeBand(
+        bandGeometry(r - 0.45, r + 0.45, 96, 1, start, (Math.PI * 2) / 3 - 0.4),
         this.guideMat,
       );
       arc.rotation.x = -Math.PI / 2;

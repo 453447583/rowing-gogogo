@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
 import { limitDriftStep, driftBoostCount, NITRO_CAPACITY, collectNitroCharge, DRIFT_TUNING, DRIFT_SPEED_RATIO } from '../src/game/Boat.js';
 import { CameraRig } from '../src/game/CameraRig.js';
-import { MAPS, WEATHERS } from '../src/data/maps.js';
+import { MAPS, ORIGINAL_MAPS, WEATHERS } from '../src/data/maps.js';
 import { faultRects } from '../src/utils/faults.js';
 import { FX_DEFS } from '../src/game/Effects.js';
 import { BOATS, boatStatProfile, boatCollisionMass } from '../src/data/boats.js';
@@ -45,8 +45,8 @@ assert.ok(Math.abs(firstBottle.charge - 0.12) < 1e-9 && firstBottle.bottles === 
 assert.deepEqual(collectNitroCharge(0.9, 1, 0.2), { charge: 0, bottles: 2 }, 'the second bottle fills and resets the gauge');
 assert.deepEqual(collectNitroCharge(0.7, 2, 0.5), { charge: 0, bottles: 2 }, 'full inventory cannot overfill or retain hidden charge');
 
-const palace = MAPS.find((m) => m.id === 'palace');
-const canyon = MAPS.find((m) => m.id === 'canyon');
+const palace = ORIGINAL_MAPS.find((m) => m.id === 'palace');
+const canyon = ORIGINAL_MAPS.find((m) => m.id === 'canyon');
 const blizzard = WEATHERS.find((w) => w.id === 'blizzard');
 assert.ok(palace, 'palace map exists');
 assert.ok(canyon?.shortcuts?.[0], 'canyon has a dedicated shortcut branch');
@@ -57,7 +57,7 @@ assert.equal(palace.palaceGate.gate, 2);
 assert.equal(palace.coaster.mode, 'manual');
 assert.ok(palace.coaster.apex >= 12 && palace.coaster.apex <= 24);
 // 熔岩夜航（magma）主题化验收：亮蓝水道 / 大浪 / 冷色资产裁剪 / 专属障碍。
-const magma = MAPS.find((m) => m.id === 'magma');
+const magma = ORIGINAL_MAPS.find((m) => m.id === 'magma');
 assert.ok(magma, 'magma map exists');
 // 熔岩图的航道水面复用其它地图的着色路径（Water.js 里走廊内直接用 waterShade）：
 // 这里只给它一套"夜航蓝"水色。水色必须是冷蓝 —— 旧版是暖橙，
@@ -261,7 +261,7 @@ assert.ok(magma.noWaveLaunch === true, 'hardcore magma disables the free wave-la
 
 // 烘焙赛道（baked）是"Blender 几何 + 中心线"的另一套体系：没有浮标/加速带/弹射链，
 // 也没有水面领奖台锚点，下面这批共享海面竞赛特性只对程序化水面赛道成立。
-for (const map of MAPS.filter((m) => !m.baked)) {
+for (const map of ORIGINAL_MAPS.filter((m) => !m.baked)) {
   assert.ok(map.marineFeatures, `${map.id} defines shared sea-race features`);
   assert.ok(map.podium, `${map.id} has an authored offshore podium anchor`);
   assert.ok(Number.isFinite(map.podium.x) && Number.isFinite(map.podium.z), `${map.id} podium anchor has a valid water position`);
@@ -290,7 +290,7 @@ for (const map of MAPS.filter((m) => !m.baked)) {
 }
 
 // 全封闭管道隧道：仅存在于差异化地图，覆盖主道中段、窄于主道、远离近道。
-for (const map of MAPS) {
+for (const map of ORIGINAL_MAPS) {
   if (!map.tunnel) continue;
   assert.ok(Number.isInteger(map.tunnel.from) && Number.isInteger(map.tunnel.to), `${map.id} tunnel spans explicit gate indices`);
   assert.ok(map.tunnel.from >= 0 && map.tunnel.to < map.gates.length && map.tunnel.from < map.tunnel.to, `${map.id} tunnel is a mid-course span`);
@@ -316,6 +316,43 @@ function pointToPolylineDistance(point, points) {
   return distance;
 }
 
+{
+  const course = ORIGINAL_MAPS.find(map => map.id === 'strait');
+  const { gates, gateWidth, gateHeights, straitProps, boundary } = course;
+  const loop = [...gates, gates[0]];
+  assert.equal(gateHeights.length, gates.length);
+  const [entrance, exit] = straitProps.cave;
+  assert.ok(gates.slice(entrance, exit + 1).every(point => point[0] === gates[entrance][0]));
+  assert.ok(gates[entrance][1] - gates[exit][1] > 100);
+  const { volcano } = straitProps;
+  for (const path of [loop, ...course.shortcuts.map(route => route.points)]) {
+    assert.ok(pointToPolylineDistance([volcano.x, volcano.z], path) > volcano.radius + gateWidth + 3);
+    assert.ok(pointToPolylineDistance([course.podium.x, course.podium.z], path) > 35 + gateWidth);
+  }
+  const [crest, end] = straitProps.boardwalk;
+  assert.equal(gateHeights[crest - 1], 0);
+  assert.equal(gateHeights[end], 0);
+  assert.ok(gateHeights[crest] > 0);
+  for (const [index, point] of gates.entries()) {
+    assert.ok(Math.hypot(point[0] - boundary.x, point[1] - boundary.z) < boundary.r - gateWidth);
+    for (const [otherIndex, other] of gates.entries()) {
+      const delta = Math.abs(index - otherIndex);
+      if (delta <= 1 || delta === gates.length - 1) continue;
+      assert.ok(pointToSegmentDistance(point, other, loop[otherIndex + 1]) > 2 * gateWidth,
+        `strait gate ${index} clears segment ${otherIndex}`);
+    }
+  }
+  for (const [start, finish] of straitProps.corridors) {
+    assert.ok(Math.floor(start) === Math.floor(finish) && finish > start && finish < gates.length - 1);
+  }
+  for (const [station, side, period] of straitProps.breakwaters) {
+    assert.ok(station > 0 && station < gates.length - 1 && Math.abs(side) === 1 && period > 0);
+  }
+  const launch = course.marineFeatures.launchChain.startGate;
+  assert.equal(gates[launch][0], gates[launch + 2][0]);
+  assert.ok(gates[launch + 2][1] - gates[launch + 1][1] >= 60);
+}
+
 const canyonShortcut = canyon.shortcuts[0];
 const canyonMainSection = canyon.gates.slice(canyonShortcut.from, canyonShortcut.to + 1);
 for (const point of canyonShortcut.points.slice(1, -1)) {
@@ -325,7 +362,7 @@ for (const rock of canyon.rocks) {
   const clearance = rock.r + canyonShortcut.width + 2.5;
   assert.ok(pointToPolylineDistance([rock.x, rock.z], canyonShortcut.points) > clearance, 'canyon rocks leave the shortcut corridor clear');
 }
-for (const map of MAPS) {
+for (const map of ORIGINAL_MAPS) {
   for (const shortcut of map.shortcuts || []) {
     assert.ok(shortcut.width <= map.gateWidth * 0.42, `${map.id} shortcut remains much narrower than its main course`);
     assert.ok(shortcut.from >= 2 && shortcut.to <= map.gates.length - 3, `${map.id} shortcut stays mid-course, clear of the start/finish gates`);
@@ -466,7 +503,7 @@ assert.ok(trackSource.includes('const fraction = (playerIndex + 1) / (count + 1)
 assert.ok(trackSource.includes('const laneSpan = Math.max(12.6'), 'start line expands with the available course width');
 assert.ok(trackSource.includes('const formationLateral = (fraction - 0.5) * laneSpan'), 'boats are evenly spaced on one straight starting line');
 assert.ok(trackSource.includes('const soloLateral = count === 1'), 'solo maps can correct the starting camera lane');
-assert.equal(MAPS.find((m) => m.id === 'canyon')?.soloStartLateral, 4.5, 'canyon solo start clears the opening obstacle');
+assert.equal(ORIGINAL_MAPS.find((m) => m.id === 'canyon')?.soloStartLateral, 4.5, 'canyon solo start clears the opening obstacle');
 assert.ok(!trackSource.includes('const row = Math.floor(playerIndex / 2)'), 'staggered two-row start is removed');
 const boatsSource = fs.readFileSync(path.join(root, 'src', 'data', 'boats.js'), 'utf8');
 // 朝向必须"有交代"：要么 boats.js 里显式写 modelRotationY（磐石号 / 牛来号），
@@ -685,7 +722,7 @@ assert.ok(boatSource.includes('GEYSER_LIFT_HEIGHT'), 'waterfall throws boats hig
 assert.ok(itemsSource.includes('#spawnGeyser'), 'waterfall reproduces the boss water column visual');
 assert.ok(itemsSource.includes('#updateVoidWorld'), 'bubble dragonfly renders a pitch-black otherworld');
 assert.ok(boatSource.includes('getEffectEnvelope()'), 'boats expose a loaded-hull defensive effect envelope');
-assert.ok(itemsSource.includes('boat.getEffectEnvelope?.().scale || 1.25'), 'barriers fit each boat envelope dynamically');
+assert.ok(/boat\.getEffectEnvelope\?\.\(\)\??\.scale \|\| 1\.25/.test(itemsSource), 'barriers fit each boat envelope dynamically');
 assert.ok(itemsSource.includes("this.fx.playAttached(projectile.fxKey, 'itemBeam'"), 'bomb lightning stays attached throughout flight');
 assert.ok(itemsSource.includes('this.#stopProjectileFx(p)'), 'projectile effects are cleaned up on termination');
 assert.ok(itemsSource.includes('const DEFENSE_DURATION = 3'), 'all defensive item effects share a three-second duration');
@@ -711,10 +748,10 @@ for (const [name, file] of Object.entries({
 assert.ok(itemsSource.includes("this.#playFx('bubble'"), 'bubble uses a dedicated aura effect');
 
 // ---------- 怪物模式（打 BOSS）数据表 ----------
-assert.equal(BOSS_LEVELS.length, 5, 'boss mode ships five stages (four originals + abyss herald)');
+assert.equal(BOSS_LEVELS.length, 6, 'boss mode ships six stages (four originals + abyss herald + seraph ascendant)');
 assert.deepEqual(
   BOSS_LEVELS.map((l) => l.weather),
-  ['day', 'dusk', 'blizzard', 'storm', 'blizzard'],
+  ['day', 'dusk', 'blizzard', 'storm', 'blizzard', 'dusk'],
   'boss stages use the existing day/dusk/blizzard/storm presets in order',
 );
 for (const level of BOSS_LEVELS) {
@@ -727,9 +764,10 @@ for (const level of BOSS_LEVELS) {
   assert.ok(fs.existsSync(path.join(root, 'public', boss.model.slice(1))), `${boss.id} glb asset exists`);
   assert.ok(boss.hp > 0 && boss.radius > 0 && boss.speed > 0, `${boss.id} has combat stats`);
   assert.ok(boss.skills.length >= 2, `${boss.id} carries at least two skills`);
-  // 第三、四关是冰霜系 BOSS：周身飘雪 + 技能喷雪花（不再一直冒火星）
+  // 第三、四、五关是冰霜系 BOSS；第六关圣翼裁决者改走圣光主题。
   if (level.stage >= 3) {
-    assert.equal(boss.fxTheme, 'ice', `stage ${level.stage} boss uses the ice/snow fx theme`);
+    const expectedFx = level.stage === 6 ? 'holy' : 'ice';
+    assert.equal(boss.fxTheme, expectedFx, `stage ${level.stage} boss uses the ${expectedFx} fx theme`);
   }
   for (const skillId of boss.skills) {
     const skill = BOSS_SKILLS[skillId];
@@ -866,7 +904,7 @@ for (const itemId of Object.keys(BOSS_ITEM_BEHAVIOR)) {
   const poolBlock = itemsSource.slice(poolStart, poolEnd);
   const poolIds = [...poolBlock.matchAll(/^\s{2}([a-zA-Z]+):\s*\{/gm)].map((m) => m[1]);
 
-  assert.equal(poolIds.length, 16, 'boss item pool ships sixteen entries');
+  assert.equal(poolIds.length, 20, 'boss item pool ships twenty entries');
   for (const gone of ['rvortex', 'octopus', 'magnet', 'tide']) {
     assert.ok(!poolIds.includes(gone), `${gone} is gone from the boss item pool`);
   }
@@ -966,7 +1004,7 @@ assert.ok(
   // baked 是 Blender 几何 + 中心线的另一套体系，布景写在 baked-track.js 里，
   // 和上面 marineFeatures 一样要排除，否则这条断言从 baked 加入起就一直是红的。
   const kinds = new Set();
-  for (const map of MAPS.filter((m) => !m.baked)) {
+  for (const map of ORIGINAL_MAPS.filter((m) => !m.baked)) {
     // deco 是纯布景，不占道具槽
     const props = (map.courseProps || []).filter((p) => p.kind !== 'deco');
     assert.equal(props.length, 4, map.id + ' declares four course props');
@@ -1089,3 +1127,14 @@ assert.ok(
 }
 
 console.log('gameplay unit checks: PASS');
+
+const voyages=MAPS.filter(m=>m.voyage);
+assert.equal(voyages.length,6,'all six selected sea maps use their authored voyage');
+for(const map of voyages){
+ assert.equal(map.gates.length,216,map.id+' gets a dense authored racing line');
+ assert.equal(map.laps,1,map.id+' is a three-minute single-lap course');
+ assert.ok(map.jumps.length>=2,map.id+' has speed-gated jumps');
+ assert.ok(map.voyage.hazards.length>=10,map.id+' has a full theme hazard roster');
+ assert.ok(map.shortcuts.length>=1,map.id+' has risk-reward alternate routes');
+}
+console.log('six authored voyages verified');

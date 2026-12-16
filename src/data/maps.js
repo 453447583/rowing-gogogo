@@ -1,4 +1,4 @@
-import { BAKED_TRACK } from './baked-track.js';
+import { riverGates, riverHeights } from './mirrorRiver.js';
 // 地图数据
 // gates: 赛道门（按序通过即完成一圈），w = 判定半径(米)
 // rocks: 圆形碰撞障碍 { x, z, r(碰撞半径), s(视觉缩放) }
@@ -24,7 +24,8 @@ import { BAKED_TRACK } from './baked-track.js';
 //   计圈判定全部按这个宽度横跨，保证从左右任一缝隙过线都能计圈；
 //   不填时退回 gateWidth * 3。
 
-export const MAPS = [
+import { voyageMap } from './voyages.js';
+export const ORIGINAL_MAPS = [
   {
     id: 'canyon',
     name: '峡谷激流',
@@ -341,15 +342,24 @@ export const MAPS = [
       // 进游戏就是"一大坨黑影"，用户明确说难看。岩壁改用 props/cliff_segment（下面 0.66/0.70）。
       // 也删掉 canyon/ramp：那块木跳台 40m 长却只有 10.2m 宽，宽高比塞不进 15m 航道，
       // 而且没有可行驶面（纯布景）。要跳台应该用几何做，跟立交桥共用同一套高度体系。
-      { kind: 'deco', glb: '/models/canyon/tunnel.glb', at: 0.34, side: 0, span: 44, yaw: Math.PI / 2, label: '隧道壳' },
-      // 岛：不转 yaw，横向 = 32m；side 7.0 → 离中线 26.25m、内缘 10.25m（审计要求 ≥7.5）
-      { kind: 'deco', glb: '/models/canyon/island.glb', at: 0.47, side: 7.0, span: 32, lift: -0.8, label: '环形岛' },
+      // 2026-12-09：原 tunnel.glb 顶上 16 颗 Icosphere 黑石（含浮空黑球）已删，
+      // 只留管体 / 金属环 / 灯；管体本身和碰撞/轨迹都不动。
+      { kind: 'deco', glb: '/models/canyon/tunnel_clean.glb', at: 0.34, side: 0, span: 44, yaw: Math.PI / 2, label: '隧道壳' },
+      // 岛：换成用户给的 fantasy_island.glb（已删 478m 建模水面、327 mesh 合并到 32、0.45MB）。
+      // 不转 yaw，横向 = 28m；side 7.0 → 离中线 26.25m、内缘 12.25m（审计要求 ≥7.5）
+      // 2026-12-09 悬空修复：GLB 里有细长石柱 mesh，#fitBoxOf 用它的最低点贴底，
+      // 把可见草地/红岩底盘抬到 y≈10.7；实测把 lift 从 -0.8 下调到 -11.2，
+      // 可见岛底正好落在水面 y=0，石柱下端自然沉进水里。
+      { kind: 'deco', glb: '/models/props/fantasy_island.glb', at: 0.47, side: 7.0, span: 28, lift: -11.2, label: '环形岛' },
       { kind: 'deco', glb: '/models/canyon/arch.glb', at: 0.60, side: 0, span: 20, yaw: Math.PI / 2, label: '近道拱门' },
       // 海上龙宫：直接复用深海龙宫第二段潜行区那座白色大理石宫殿（列柱 + 琉璃穹顶），
       // 几何在 SurfacePalace.js，与水下大殿同源；水面版调过暖窗和穹顶比例。
       // side 24 → 中心离中线 90m，殿身纵深 36m×1.67≈60m，内缘仍离赛道约 60m；
       // yaw π/2 抵消赛道朝向，让殿面正对航道，baseY 落 -1.2m 像浮在水上。
       { kind: 'deco', glb: 'procedural:surface-palace', at: 0.88, side: 24, span: 100, yaw: Math.PI / 2, lift: -1.2, label: '海上龙宫' },
+      // 2026-12-13 海岸地标：峡谷水路外侧的一座旧灯塔，给「险道」一个可记忆的远景剪影。
+      // side 6.5 → 中心离中线约 24m，内缘仍在航道外；无碰撞，纯布景。
+      { kind: 'deco', glb: '/models/old_lighthouse.glb', at: 0.55, side: 6.5, span: 14, lift: 0, label: '峡谷灯塔' },
     ],
     marineFeatures: {
       boostGate: 6, boostSide: -0.45, buoyGate: 18, buoySide: 0.2,
@@ -540,6 +550,9 @@ export const MAPS = [
       { kind: 'portal', gate: 6 },
       { kind: 'hammer', gate: 17, side: 1.3 },
       { kind: 'whirl', gate: 3, side: -1.15 },
+      // 2026-12-13 浮冰搁浅小船：和冰山群呼应，纯布景无碰撞；
+      // lift 0.3 让船底坐在冰面上而不是插进水里。
+      { kind: 'deco', glb: '/models/rowboat.glb', at: 0.72, side: 4.5, span: 5.2, lift: 0.3, label: '浮冰小船' },
     ],
     marineFeatures: {
       boostGate: 7, boostSide: -0.5, buoyGate: 16, buoySide: 0.2,
@@ -548,262 +561,133 @@ export const MAPS = [
     },
   },
   {
-    // 长赛道迁移（2026-11-02）：由预览页「拉长宽松版水上赛道」的 55 节点中心线转写。
-    // 单圈约 3.0km，南向长河 → 东侧长直道回程；风格保留青绿霓虹，结构与布景走石木打底。
     id: 'strait',
     name: '霓虹海峡',
     icon: '🌉',
-    desc: '3km 单圈长赛道：城墙隘口、连续隧道、波浪栈道与强化 Z 弯',
+    desc: '4.03km 群岛环赛：蓝潮海洞、火山喷泉、飞跃海桥与双近道',
     laps: 1,
-    // 纯水面 + 自建石木布景：不走 canyon 的整圈岩壁生成，避免和城墙/隧道抢位置
     style: 'ocean',
     noMountains: true,
-    waterColor: 0x1f7f79,
-    waterDeep: 0x0e3b46,
-    waterCrest: 0x9ff2e8,
-    fogColor: 0xbcd6cf,
-    fogDensity: 0.0024,
+    waterColor: 0x176978,
+    waterDeep: 0x0b3449,
+    waterCrest: 0xbadce1,
+    fogColor: 0xb9ccdb,
+    fogDensity: 0.0027,
+    daylight: {
+      waterGrade: { sat: 0.95, exposure: 0.85, absorb: 0.023 },
+      waterSSS: 0x6cc5cb, reflMax: 0.75, envAmt: 0.89,
+      sky: {
+        top: 0x507caa, horizonColor: 0xdee6ec, cover: 0.56, opacity: 0.93,
+        cloudShadow: 0x91a3ba, cloudLight: 0xfffff5, cloudRim: 0xffecd3,
+      },
+    },
     skyTop: 0x6fb3dd,
     skyBottom: 0xe8f2ea,
     sunColor: 0xfff4dc,
-    // 半宽 8m（航道全宽 16m）：3km 长赛道 + 连续急弯，留出和峡谷图接近的容错宽度
     gateWidth: 8,
-    // 2026-11-17 起点线前移到 z=16：原来在 z=40 的入弯口，那里航道有 42m 宽，
-    // 而黑白格线只有 26m —— 从右侧 7~17m 处绕过去不算圈（实测探针确认）。
-    // z≤18 这一段航道收窄成 14.5m，起点线/旗门按 15m 做，两腿正好落在浮桶线上，
-    // 左右再没有"看着能过、过线不计圈"的缝。
     startWidth: 15,
-    // bbox x -72~100 / z -1028~40，圆心取中点，r=580 留出脱离赛道的余量
-    boundary: { x: 14, z: -494, r: 580 },
+    boundary: { x: -32, z: -285, r: 645 },
     gates: [
-      [0, 16], [0, 0], [0, -20], [34, -46], [-34, -72],
-      [38, -98], [-38, -124], [34, -150], [-30, -176], [24, -200],
-      [10, -222], [-28, -238], [-62, -252], [-72, -282], [-58, -312],
-      [-24, -322], [6, -312], [12, -344], [8, -376], [10, -408],
-      [6, -438], [8, -462], [8, -486], [8, -508], [14, -530],
-      [18, -550], [10, -570], [18, -590], [6, -610], [-16, -636],
-      [-22, -658], [-14, -684], [6, -700], [10, -716], [10, -734],
-      [10, -758], [10, -780], [38, -800], [-38, -818], [42, -836],
-      [-42, -854], [38, -872], [-22, -892], [6, -914], [4, -938],
-      [18, -980], [34, -1004], [44, -1028], [88, -1000], [100, -860],
-      [100, -620], [96, -380], [88, -160], [64, 20], [30, 34],
+      [-90, 110], [-90, 42], [-90, -26], [-112, -66],
+      [-175, -90], [-228, -76], [-271, -31], [-322, -20],
+      [-368, -45], [-380, -88], [-350, -130], [-286, -165],
+      [-271, -206], [-300, -245], [-372, -265], [-434, -300],
+      [-460, -350], [-460, -438], [-460, -514], [-432, -565],
+      [-385, -574], [-341, -540], [-319, -484], [-280, -460],
+      [-235, -476], [-220, -523], [-246, -594], [-224, -646],
+      [-177, -679], [-97, -679], [-10, -679], [44, -710],
+      [79, -765], [132, -782], [182, -755], [194, -705],
+      [169, -654], [184, -616], [240, -586], [302, -604],
+      [365, -599], [395, -550], [395, -470], [395, -394],
+      [359, -364], [310, -363], [255, -404], [202, -412],
+      [154, -381], [150, -331], [188, -296], [251, -269],
+      [279, -215], [266, -167], [224, -145], [141, -145],
+      [78, -116], [63, -71], [92, -29], [160, 8],
+      [179, 60], [158, 112], [103, 144], [39, 131],
+      [3, 147], [-22, 196], [-64, 207], [-90, 178],
     ],
-    // 逐门高度（米）。只有 24~28 的波浪栈道抬起来，其余段贴水面航行。
-    // 与 overpass 不同：这里没有跨层交叉，按坐标就能唯一确定高度（见 Track.#gateHeightAt）。
-    gateHeights: [
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0,
-      0.5, 3.0, 0.8, 2.6, 0.5,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0,
-    ],
-    // 东侧暗礁群（x 71~79 / z -445~-361），离主道 60m 以上，只做视觉地标
-    rocks: [
-      { x: 79.1, z: -444.5, r: 1.32, s: 1.26 },
-      { x: 75.9, z: -435.3, r: 1.12, s: 1.07 },
-      { x: 72.8, z: -426.0, r: 1.70, s: 1.62 },
-      { x: 76.6, z: -416.6, r: 1.03, s: 0.98 },
-      { x: 73.5, z: -407.3, r: 1.56, s: 1.49 },
-      { x: 77.3, z: -398.0, r: 1.37, s: 1.30 },
-      { x: 74.1, z: -388.7, r: 1.01, s: 0.96 },
-      { x: 78.0, z: -379.6, r: 1.53, s: 1.46 },
-      { x: 74.6, z: -370.4, r: 0.99, s: 0.94 },
-      { x: 71.3, z: -361.2, r: 1.45, s: 1.38 },
-    ],
-    // 两条合法内切近道：只在两端与主道重合，中段全程在主道走廊之外。
-    // A 切 4→6 的 S 弯内侧：主道 157m → 53m；B 切 11→16 的发卡弯内侧：169m → 90m。
+    gateHeights: Array.from({ length: 68 }, (_, index) => index === 29 ? 7.5 : 0),
+    rocks: [],
     shortcuts: [
-      { from: 4, to: 6, width: 3.0, points: [[-34, -72], [-40, -96], [-38, -124]] },
-      { from: 11, to: 16, width: 3.0, points: [[-24, -244], [-38, -286], [2, -308]] },
+      { from: 5, to: 11, width: 3.3, points: [[-228, -76], [-268, -96], [-281, -126], [-286, -165]] },
+      { from: 46, to: 51, width: 3.2, points: [[255, -404], [224, -358], [222, -315], [251, -269]] },
     ],
-    // 赛后仪式区：西侧大海峡空水里，离主道/近道都远
     podium: { x: 62, z: -560, heading: 0 },
     courseProps: [
       { kind: 'flag', gate: 0 },
-      { kind: 'portal', gate: 44 },
-      { kind: 'hammer', gate: 30, side: 1.3 },
-      { kind: 'whirl', gate: 51, side: -1.15 },
+      { kind: 'portal', gate: 37 },
+      { kind: 'hammer', gate: 23, side: 1.3 },
+      { kind: 'whirl', gate: 55, side: -1.15 },
     ],
     marineFeatures: {
-      boostGate: 44,
-      boostSide: -0.5,
-      buoyGate: 45,
-      buoySide: 0.2,
-      // 东侧长直道（50→52）：一组并排弹射器，起跳后正好落在回程直线上
-      launchChain: {
-        startGate: 50, count: 3, side: 0.2, weave: 1.6,
-        pairGap: 1.6, halfSide: 1.8, speed: 28,
-      },
+      boostGate: 15, boostSide: -0.5, buoyGate: 45, buoySide: 0.64,
+      launchChain: { startGate: 41, count: 3, side: 0.2, weave: 1.6,
+        pairGap: 1.6, halfSide: 1.8, speed: 28 },
     },
-    // 最后那条长直道（东侧 gate 48→52，x 88~100 / z -1000~-160）加难度：
-    // 4 个左右交替的蓝色加速带 + 4 块来回移动的岩石（两块横扫、两块前后冲）。
-    // gates 是从 0 起数的 55 门，东侧长直道精确是：
-    //   48=[88,-1000] 49=[100,-860] 50=[100,-620] 51=[96,-380] 52=[88,-160]
-    // 52→53 已经拐回起点了，写 52/53 会把障碍摆到入弯段（踩过两次）。
-    // 加速带 side 单位是 gateWidth/2（=4m），±0.55 → 左右各偏 4.4m。
-    // t 取 0.30（段落前 1/3）：岩石在门中点 t=0.5，两者错开约 48m，
-    // 玩家先吃加速带再躲石头，节奏分明，也不会出现"石头压着加速带"的糊画面。
-    padColor: 0x1f9dff,
+    padColor: 0x00edff,
     boostPads: [
-      { gate: 48, t: 0.30, side: -0.55 },
-      { gate: 49, t: 0.30, side: 0.55 },
-      { gate: 50, t: 0.30, side: -0.55 },
-      { gate: 51, t: 0.30, side: 0.55 },
+      { gate: 1, t: 0.34, side: 0.67 },
+      { gate: 4, t: 0.53, side: -0.48 },
+      { gate: 6, t: 0.47, side: 0.52 },
+      { gate: 10, t: 0.41, side: -0.6 },
+      { gate: 14, t: 0.55, side: 0.65 },
+      { gate: 16, t: 0.42, side: -0.55 },
+      { gate: 20, t: 0.52, side: 0.65 },
+      { gate: 26, t: 0.54, side: -0.68 },
+      { gate: 30, t: 0.56, side: 0.48 },
+      { gate: 35, t: 0.44, side: -0.58 },
+      { gate: 39, t: 0.6, side: 0.6 },
+      { gate: 42, t: 0.7, side: -0.67 },
+      { gate: 47, t: 0.47, side: 0.58 },
+      { gate: 50, t: 0.56, side: -0.65 },
+      { gate: 54, t: 0.6, side: 0.65 },
+      { gate: 58, t: 0.37, side: -0.65 },
+      { gate: 62, t: 0.45, side: 0.7 },
+      { gate: 67, t: 0.45, side: 0 },
     ],
-    // 移动障碍：visual:'rock' = 用 Blender 出的带贴图圆石（不是几何体）。
-    // axis:'side' 横扫（左右）、'along' 沿赛道前后冲。周期/相位写死保证联机一致。
-    // boulderA 宽扁（横扫）、boulderB 略高（前后冲），两块轮换着用避免一眼看出重复。
     hazards: {
       drifters: [
-        { gate: 48, axis: 'side', span: 0.62, r: 2.1, period: 6.2, phase: 0.05, visual: 'rock', kind: 'boulderA' },
-        { gate: 49, axis: 'along', span: 0.80, r: 2.3, period: 7.4, phase: 0.30, visual: 'rock', kind: 'boulderB' },
-        { gate: 50, axis: 'side', span: 0.62, r: 2.1, period: 5.6, phase: 0.55, visual: 'rock', kind: 'boulderA' },
-        { gate: 51, axis: 'along', span: 0.80, r: 2.3, period: 7.0, phase: 0.80, visual: 'rock', kind: 'boulderB' },
+        { gate: 3, span: 0.58, r: 1.45, period: 4.6, phase: 0.15, visual: 'beacon' },
+        { gate: 8, span: 0.41, r: 1.55, period: 6.2, phase: 0.75, visual: 'beacon' },
+        { gate: 12, span: 0.48, r: 1.7, period: 6.5, phase: 0.44, visual: 'beacon' },
+        { gate: 17, span: 0.42, r: 1.6, period: 5.8, phase: 0.3, visual: 'rock', kind: 'boulderA' },
+        { gate: 21, span: 0.54, r: 1.8, period: 5.3, phase: 0.05, visual: 'rock', kind: 'boulderB' },
+        { gate: 38, span: 0.52, r: 1.8, period: 7.4, phase: 0.30, visual: 'rock', kind: 'boulderA' },
+        { gate: 49, span: 0.53, r: 1.7, period: 5.6, phase: 0.55, visual: 'beacon' },
+        { gate: 53, span: 0.55, r: 1.6, period: 5.6, phase: 0.80, visual: 'rock', kind: 'boulderB' },
+        { gate: 60, span: 0.54, r: 1.9, period: 5.9, phase: 0.42, visual: 'beacon' },
+      ],
+      geysers: [
+        { gate: 31, side: 0.43, r: 2.15, period: 4.6, phase: 0.14 },
+        { gate: 33, side: -0.43, r: 2.15, period: 5.2, phase: 0.65 },
+        { gate: 36, side: 0.45, r: 2.05, period: 4.8, phase: 0.33 },
       ],
     },
-    // 石木构件（Track.#buildStraitProps）：全部按门索引落位，和预览页的 t 值漂移无关
     straitProps: {
-      // 城墙隘口：山谷段的三道石砌夹口
-      wallGates: [17, 18, 20],
-      // 连续隧道：两道柱廊，每段沿折线密排石柱 + 顶梁
-      tunnels: [[21, 23], [34, 36]],
-      // 波浪栈道：抬高的木栈道 + 支撑桩 + 青绿霓虹边条
-      boardwalk: [24, 28],
-      // 发卡弯木护墙：外缘一侧（-1 = 背离近道 B 的一侧）
-      hairpin: { from: 11, to: 15, side: -1 },
-      // 城墙顶的松树（点缀，不做碰撞）
-      pines: { gates: [17, 18, 20] },
+      corridors: [[13.08, 13.93], [25.1, 25.92], [39.06, 39.94], [44.03, 44.95], [54.06, 54.93], [58.04, 58.94]],
+      breakwaters: [[1.78, 1, 7.2], [13.58, -1, 7.6], [18.42, 1, 6.8], [24.5, -1, 8.4],
+        [39.16, 1, 7.8], [44.43, -1, 5.9], [51.46, 1, 7.5], [54.22, -1, 8.2],
+        [58.74, 1, 7.4], [63.5, -1, 6.3]],
+      boardwalk: [29, 30],
+      cave: [16, 18],
+      volcano: { x: 108, z: -678, radius: 51, height: 62 },
     },
   },
   {
     id: 'baked',
     name: '秘境漂流',
     icon: '🏔',
-    desc: '山洞 → 阶梯 → 云端螺旋塔 → 瀑布 → 森林 → 海岸码头返程（单圈 3.5km）',
+    desc: '镜林古渡 → 云上水庭 → 172 米飞瀑 → 双镜峡 → 星祭环湾',
     laps: 1,
     style: 'baked',
-    // 与峡谷险道同一套碧海配色，一起压在深海青绿
-    waterColor: 0x1a5f5e,
-    waterDeep: 0x0e3a3a,
-    waterCrest: 0x9ff2ee,
-    fogColor: 0xbfe6f7,
-    fogDensity: 0.0016,
-    skyTop: 0x3f9ff0,
-    skyBottom: 0xcdeeff,
-    sunColor: 0xfff8e8,
-    gateWidth: 7.5,
-    // 秘境漂流是洞穴水路：可视走廊半宽 7.5m，起点线再宽就会插进洞壁
-    startWidth: 17,
-    boundary: { x: 350, z: 200, r: 900 },
-    gates: BAKED_TRACK.gates,
-    bakedY: BAKED_TRACK.gateY,
-    bakedSections: BAKED_TRACK.sections,
-    bakedObstacles: BAKED_TRACK.obstacles,
-    // 回程闭合（2026-11-01）：森林尽头硬接一条返程 —— 南下 → R32 发卡对 → 长西行 →
-    // 急弯收尾，最后并回 0 号门。整圈因此闭合成环，圈数判定回到通用逻辑
-    // （Game.#checkLocalGates 里那条"最后一门即终点"只对未闭合的开环生效）。
-    baked: {
-      closed: true,
-      returnFrom: BAKED_TRACK.returnFrom,
-      // ---------- 云端螺旋塔（2026-11-12 重做门 30..65） ----------
-      // 原来云端是一段贴着白色平台的大弧，被玩家吐槽"看不出走廊、还有穿模"。
-      // 现在按门中心线程序化生成一座塔：塔柱 + 上升螺旋坡道 + 塔顶平台 + 下降螺旋。
-      // 中心/半径与 scripts/gen_cloud_spiral.mjs 的 CFG 必须一致（那份是数据来源）。
-      tower: {
-        cx: 389.39, cz: 151,     // 塔心（= 门 29 正北 rEntry 处）
-        // 2026-11-16 用户第 4 条：「巨大物体矗立在地面、能穿过去」= 这根塔柱。
-        // 原来 68m，下降螺旋道半径只有 76m → 净空 8m，整根柱子糊满屏幕像一堵墙。
-        // 缩到 44m 之后净空 32m，从坡道上能看见水面包着塔身，不再遮挡视野。
-        // ⚠️ 塔柱只是视觉体（没有碰撞代理），改这个数不影响任何物理逻辑。
-        pillarR: 44,
-        rUp: 88,                 // 上升螺旋半径（外圈）
-        rDown: 76,               // 下降螺旋半径（内圈）
-        from: 29, to: 66,        // 29 门进塔，66 门交给森林（含出口水槽）
-        // 接近段：隧道口（23 门）到塔基（29 门）这 7 个门从 0m 爬到 13m，原来既没有
-        // 水面也没有岸带（旧 stairs_shell 被整段隐藏时连 stairs_water 一起藏了），
-        // 玩家从隧道出来就是"悬空漂移"。现在塔的断面生成往前接到 23 门，水面/渠沿/
-        // 矮墙/支撑柱一路连到塔基，两侧再补一圈浮云。
-        // `clouds: false` = 不再补浮云（2026-11-16 用户：出口那段头上全是白色卡通云，
-        // 挡视线又出戏，全部删掉）。
-        approach: { from: 23, to: 29, clouds: false },
-        towerEnd: 56,            // 塔上坡道到 56 门结束，57 门之后是出口高架水槽
-        bankH: 2.2,              // 坡道外缘矮墙高度（读得出"走廊"）
-      },
-      // ---------- 悬崖边缘（掉落） ----------
-      // 只放塔顶平台（40→45 门，56~63m）这一段：外侧不立护栏，横向越过 edge 就冲出去掉落。
-      // edge 取 8.2 而不是走廊半径 6.9 —— 实测量的可视水面半宽正好 7.5m，
-      // 8.2 的时候船体大半已经悬空，读起来才是"冲出边缘"而不是"撞到空气墙"。
-      // ⚠️ 区间不能盖到下降段（48 门之后）：那里是螺旋坡道，压矮矮墙会让整段
-      //    看起来像一条没有边的水带。
-      edgeDrop: [{ from: 40, to: 45, edge: 8.2 }],
-      // ---------- 起飞点 ----------
-      // 塔顶崖口（44 门，y=63.1；下一门就掉到 56.1，坡 27%）直接进入弹道，而不是贴着螺旋坡道往下滑：
-      // vy 只给 4.2（不是"弹得很高"，而是给一个离坡的分量），真正的高度来自
-      // 崖口本身的 63m。配合 waveJump 的 12m/s² 轻重力，滞空约 3.6s，
-      // 正好飘过螺旋下降段的第一圈 —— 这就是"赛艇飞在空中"。
-      jumps: [{ gate: 44, vy: 4.2, minSpeed: 11 }],
-      // ---------- 回程岸带（2026-11-12 重做门 86..208） ----------
-      // 原来回程就是贴着海面的两条 4m 草带（return_shell.glb 的 return_bank，
-      // 包围盒 y 只有 -0.9~3.5），从船上看完全读不出"这是一条走廊"。
-      // 现在按门中心线重新扫断面：石砌堤身（0.8m 收分）→ 走道 → 女儿墙压顶 →
-      // 外沿一列每 16m 一根的壁柱，做成"跨海石堤 + 柱廊"的体量。
-      //
-      // ⚠️ height 不要上 5m 以上：追随相机 eye 只有 4.2m，堤顶高过视线就变成一条
-      //    看不到海、看不到码头布景的深沟（实拍过 7m 版本，整条回程像运河船闸）。
-      //    现在的剪影高度 = height + parapet + 0.25 ≈ 4.6m，正好在视线上下，
-      //    既有"墙"的存在感，又能从墙头看见远处海面和布景。
-      returnBank: {
-        from: BAKED_TRACK.returnFrom,   // 86
-        to: 209,                        // 开区间：铺到最后一门 208
-        height: 3.4,                    // 堤顶（走道面）离水面
-        parapet: 0.95,                  // 女儿墙高度
-        walk: 2.2,                      // 走道净宽
-        pierStep: 16,                   // 壁柱间距
-        fade: 30,                       // 收尾渐隐长度：最后 30m 沉进水下，别穿进隧道
-        color: 0xcfc3a2,                // 堤身（暖灰石）
-        topColor: 0xe8e0c6,             // 走道 / 压顶（浅色，远看能读出边线）
-        columnColor: 0xbfc7cd,          // 壁柱（冷灰，和水/石分得开）
-      },
-      // ---------- 洞口石拱（2026-11-16 用户第 1 条）----------
-      // cave_shell 的洞口左半边没有几何，断口是锯齿状三角边；玩家从发车格往前看
-      // 就是一个被啃掉半边的大黑洞，起点线还正好压在开阔水面上看不出来。
-      // 这里沿门中心线现扫一段石拱：从 0 号门往回 24m（罩住发车格）一直到 6 号门，
-      // 半宽 9.4m > 走廊 7.5m（只包不挡），拱顶 7.6m。补完之后起点就是"在洞里发车"。
-      startTunnel: { back: 24, to: 6, halfWidth: 9.4, height: 7.6, rise: 2.4, base: -2.2 },
-      // 森林海岸沙滩：forest_bank 的岸顶只有 -0.5~0.6m，海浪一涨就把树根下的沙岸
-      // 整片盖掉（玩家看到"树长在水里、赛道边界没了"）。Track 在航道外侧再铺一条
-      // 0.3→0.95m 的沙洲，保证沙滩常年露出水面。范围到回程岸带起点（86）为止。
-      beach: { from: 64, to: 86 },
-      // 回程堤岸上的动态障碍：垃圾桶左右横扫、机器人沿赛道巡逻、
-      // 岩石卡在路中间、海草贴边。位置由 Track 沿门中心线算，
-      // 这里只给范围（from..to 门号，开区间到 209）。
-      hazards: { from: 92, to: 208 },
-      // 回程两侧布景：全部是 Blender 出的低模原型件，位置由 Track 沿中心线算，
-      // 这里只声明节奏（每多少米一件 / 离中线多远）。
-      // ⚠️ rock / buoy 的 offset 必须 > 岸带外沿（gateWidth 7.5 + 0.4 + walk 2.2 + 0.7 ≈ 10.8），
-      //    否则会整块埋进堤身里（2026-11-12 抬岸带时踩过）。
-      // ⚠️ dock 是例外：它按玩家要求摆到**堤身内侧**（航道里），从堤壁垂直伸出，
-      //    占掉半幅航道形成窄口。所以它不写 offset，只写 passWidth ——
-      //    Track 用 passWidth 反算离中线多远，保证剩下的通道正好能并排两艘赛艇。
-      //    lenScale 只压长边（原型长边在局部 Z），宽度不动，免得码头变细竹签。
-      shore: {
-        from: BAKED_TRACK.returnFrom,
-        dock: { url: '/models/shore/dock_wood.glb', step: 150, y: 0.12, lenScale: 0.455, passWidth: 7.0 },
-        rock: { url: '/models/shore/rock_cluster.glb', step: 95, offset: 16.0, y: -0.35 },
-        buoy: { url: '/models/shore/buoy_marker.glb', step: 42, offset: 11.8, y: -0.35, scale: 1.15 },
-      },
-      models: [
-        { kind: 'cave',   url: '/models/cave/cave_shell.glb?v=14' },
-        { kind: 'stairs', url: '/models/cave/stairs_shell.glb?v=14' },
-        { kind: 'cloud',  url: '/models/cave/cloud_shell.glb?v=14' },
-        { kind: 'fall',   url: '/models/cave/fall_shell.glb?v=14' },
-        { kind: 'forest', url: '/models/cave/forest_shell.glb?v=14' },
-        { kind: 'props',  url: '/models/cave/cave_props.glb?v=14' },
-        { kind: 'return', url: '/models/cave/return_shell.glb?v=1' },
-      ],
-    },
+    waterColor: 0x218d83, waterDeep: 0x083d49, waterCrest: 0xcafff4,
+    fogColor: 0xbce5df, fogDensity: 0.00195,
+    skyTop: 0x418edb, skyBottom: 0xddfff3, sunColor: 0xfff2cc,
+    gateWidth: 11, startWidth: 22,
+    boundary: { x: 350, z: -210, r: 760 },
+    gates: riverGates, bakedY: riverHeights,
+    baked: { closed: true, mirrorRiver: true },
+    courseProps: [],
   },
   // ---------------------------------------------------------------------------
   // 熔岩夜航（Magma Peak 风格）：第 8 张图，纯视觉主题实验。
@@ -1179,6 +1063,7 @@ export const MAPS = [
   },
 ];
 
+export const MAPS = ORIGINAL_MAPS.map(voyageMap);
 export function getMap(id) {
   return MAPS.find((m) => m.id === id) || MAPS[0];
 }

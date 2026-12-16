@@ -12,6 +12,13 @@ const USER_RE = /^[\u4e00-\u9fa5A-Za-z0-9_]{3,16}$/;
 // 用户名和密码只当登录令牌用，不对外展示。
 const NICK_RE = /^[\u4e00-\u9fa5A-Za-z0-9_]{2,10}$/;
 const MAX_TOKENS = 3000;
+// 可选驾驶人角色，白名单与 src/data/characters.js 的 CHARACTERS 保持一致。
+// 老账号没有这个字段时一律按 girl01 处理。
+const CHARACTER_IDS = new Set(['girl01', 'boy01', 'yaoshi01', 'shushi01', 'tank01']);
+const DEFAULT_CHARACTER_ID = 'girl01';
+function safeCharacterId(v) {
+  return CHARACTER_IDS.has(v) ? v : DEFAULT_CHARACTER_ID;
+}
 
 function keyOf(user) {
   return String(user ?? '').trim().toLowerCase();
@@ -62,12 +69,12 @@ export function createAccounts({ store, db }) {
 
   function publicAcc(acc) {
     // nick：进游戏展示的昵称；老账号没有这个字段就退回用户名，不会报错
-    return { uid: acc.uid, user: acc.user, nick: acc.nick || acc.user };
+    return { uid: acc.uid, user: acc.user, nick: acc.nick || acc.user, characterId: safeCharacterId(acc.characterId) };
   }
 
   return {
-    async register(userRaw, pass, nickRaw) {
-      if (proxy) return store.authRequest('register', { user: userRaw, pass, nick: nickRaw });
+    async register(userRaw, pass, nickRaw, characterIdRaw) {
+      if (proxy) return store.authRequest('register', { user: userRaw, pass, nick: nickRaw, characterId: characterIdRaw });
       const user = String(userRaw ?? '').trim();
       if (!USER_RE.test(user)) return { ok: false, error: '用户名需 3~16 位中文 / 字母 / 数字 / 下划线' };
       // 昵称必填（老客户端不传时退回用户名，保持兼容）
@@ -82,6 +89,7 @@ export function createAccounts({ store, db }) {
       const backup = newBackupCode();
       const acc = {
         uid, user, nick,
+        characterId: safeCharacterId(characterIdRaw),
         ...hashSecret(passStr),
         backup: hashSecret(backup),
         backupUsed: false,
@@ -136,10 +144,28 @@ export function createAccounts({ store, db }) {
       return { ok: true, ...publicAcc(acc) };
     },
 
+    /** 大厅角色选择：只改账号的 characterId，不动昵称/钱包，老客户端不受影响。 */
+    async setCharacter(token, characterIdRaw) {
+      const characterId = safeCharacterId(characterIdRaw);
+      if (proxy) return store.authRequest('char', { token, characterId });
+      const t = String(token ?? '');
+      if (!t) return { ok: false, error: '请先登录' };
+      await sync();
+      const rec = tokens[t];
+      if (!rec) return { ok: false, error: '登录已失效，请重新登录' };
+      const key = Object.keys(accounts).find((k) => accounts[k]?.uid === rec.uid);
+      const acc = key ? accounts[key] : null;
+      if (!acc) return { ok: false, error: '账号不存在' };
+      acc.characterId = characterId;
+      acc.at = Date.now();
+      store?.writeAccount?.(key, acc);
+      return { ok: true, characterId };
+    },
+
     async session(token) {
       if (proxy) {
         const res = await store.authRequest('session', { token });
-        return res?.ok ? { ok: true, uid: res.uid, user: res.user, nick: res.nick || res.user } : null;
+        return res?.ok ? { ok: true, uid: res.uid, user: res.user, nick: res.nick || res.user, characterId: safeCharacterId(res.characterId) } : null;
       }
       const t = String(token ?? '');
       if (!t) return null;

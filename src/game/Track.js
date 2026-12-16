@@ -1,5 +1,9 @@
+import { wakeMap } from './RaceMarkings.js';
+import { sweep, deflect } from './VoyageContact.js';
 import * as THREE from 'three';
-import { createGLTFLoader } from './gltfLoader.js';
+import { buildMirrorRiver } from './MirrorRiver.js';
+import { Voyage } from './Voyage.js';
+import { createGLTFLoader, flattenGlbGeometry } from './gltfLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { waveHeight } from '../utils/waves.js';
@@ -8,6 +12,8 @@ import { fallbackHullOutline as FALLBACK_HULL } from '../utils/hull.js';
 import { tidalFactor } from '../data/maps.js';
 import { audio } from '../audio/AudioEngine.js';
 import { buildSurfacePalace } from './SurfacePalace.js';
+import { loadPineVariants } from './Environment.js';
+import { buildStraitScenery } from './StraitScenery.js';
 
 const marineModelCache = new Map();
 
@@ -71,6 +77,33 @@ const MAGMA_OBSTACLE_GLB = {
   boulderA: '/models/props/rock_hazard_a.glb',
   boulderB: '/models/props/rock_hazard_b.glb',
 };
+
+// P2/P3/P4：2026-12-09 用户给的图生 3D 模型，减面压缩到 ~1.4MB / 4 万面。
+// 只替换视觉；漂移/喷发/滚动轨迹、碰撞体、周期全部留 JS，不动数值。
+const MAGMA_VISUAL_GLB = {
+  drum: '/models/props/lava_drum.glb',
+  roller: '/models/props/lava_roller.glb',
+  geyser: '/models/props/lava_geyser.glb',
+};
+// GLB 统一按水平最大边适配到 width，纵向适配到 height，底面贴 bottomY。
+function fitGlb(root, width, height, bottomY = 0) {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const sx = width / (Math.max(size.x, size.z) || 1);
+  const sy = height / (size.y || 1);
+  root.scale.set(sx, sy, sx);
+  root.updateMatrixWorld(true);
+  const fitted = new THREE.Box3().setFromObject(root);
+  root.position.x -= (fitted.min.x + fitted.max.x) * 0.5;
+  root.position.z -= (fitted.min.z + fitted.max.z) * 0.5;
+  root.position.y += bottomY - fitted.min.y;
+  return root;
+}
+function tuneMagmaMats(mesh) {
+  if (!mesh?.isMesh) return;
+  for (const mat of (Array.isArray(mesh.material) ? mesh.material : [mesh.material])) tuneMagmaMat(mat);
+}
 
 // Blender 导出的岩石材质（albedo 平铺图 × 烘焙顶点 AO + 裂纹自发光）统一在这里收口：
 // 贴图必须 REPEAT + 各向异性，否则盒式投影 UV 越界就整块拉伸；
@@ -173,6 +206,7 @@ function fitPropModel(root, { span, maxH, yaw = 0, lift = 0, center = true }) {
 // 原型按"米"建模、原点在底部中心、+Z 朝赛道切线，和 #buildStraitProps 里
 // 原来那套 BoxGeometry 摆位共用同一套坐标，所以可以直接按门架姿态落下。
 const straitProtoCache = new Map();
+
 function loadStraitProto(name) {
   if (!straitProtoCache.has(name)) {
     straitProtoCache.set(name, new Promise((resolve, reject) => {
@@ -186,6 +220,9 @@ function loadStraitProto(name) {
           for (const key of Object.keys(geo.attributes)) {
             if (key !== 'position' && key !== 'normal') geo.deleteAttribute(key);
           }
+          // 先反交错/反量化再套矩阵：否则 Int16 交错属性既不能被合并，
+          // 也会在 applyMatrix4 时把浮点坐标截断成整数。
+          flattenGlbGeometry(geo);
           geo.applyMatrix4(obj.matrixWorld);
           const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
           parts.push({ geo, color: mat?.color ? mat.color.getHex() : 0xffffff });
@@ -425,24 +462,7 @@ function getTideTexture() {
 let padTexture = null;
 function getPadTexture() {
   if (padTexture) return padTexture;
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  ctx.clearRect(0, 0, 128, 128);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 16;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  // 三个朝上的箭头（指向前进方向）
-  for (const cy of [104, 64, 24]) {
-    ctx.beginPath();
-    ctx.moveTo(22, cy + 18);
-    ctx.lineTo(64, cy - 18);
-    ctx.lineTo(106, cy + 18);
-    ctx.stroke();
-  }
-  padTexture = new THREE.CanvasTexture(canvas);
+  padTexture=wakeMap();
   padTexture.wrapS = THREE.RepeatWrapping;
   padTexture.wrapT = THREE.RepeatWrapping;
   return padTexture;
@@ -707,7 +727,7 @@ export class Track {
     this.gateWidth = mapDef.gateWidth;
     // 起点线完整宽度：旗门两腿 / 水面方格线 / 计圈判定共用同一个值，
     // 避免"柱子只横跨一半，两侧留缝，从缝里过线不计圈"。
-    this.startWidth = Number(mapDef.startWidth) || this.gateWidth * 3;
+    this.startWidth = Number(mapDef.startWidth) || this.gateWidth * (mapDef.voyage ? 2 : 3);
     this.laps = mapDef.laps;
     this.group = new THREE.Group();
     this.scene = scene;
@@ -737,15 +757,15 @@ export class Track {
     // 船用自己已通过的门做插值（见 diveHeightAt(pos, gateHint)）。
     this.overpass = mapDef.overpass || null;
     // 烘焙赛道（Blender 中心线）：门的高度直接来自 bakedY，不走 overpass 曲线
-    this.openTrack = !!mapDef.baked;
+    this.openTrack = !!mapDef.baked && !mapDef.voyage;
     // 闭环烘焙赛道：回程接回 0 号门后，"最后一门 = 终点"的开环捷径必须关掉，
     // 护栏/近道投影也要把最后一段连回起点（#probeMain 的 segN）
-    this.loopClosed = !!(mapDef.baked && mapDef.baked.closed);
+    this.loopClosed = !!(mapDef.baked && (mapDef.voyage || mapDef.baked.closed));
     // 中心线弧长表：圈数/进度/终点线判定都靠它（门序号会被"漏门"带偏，弧长不会）。
     // ⚠ 必须放在 openTrack / loopClosed 之后：开环烘焙赛道要少算最后那段"回卷"。
     this.#buildArcTable();
     // 悬崖边缘（无护栏段）：{ from, to, edge }。见 #edgeRule / constrain。
-    this.edgeDrops = (mapDef.baked && mapDef.baked.edgeDrop) || null;
+    this.edgeDrops = (mapDef.voyage && mapDef.baked?.edgeDrop) || (mapDef.baked && mapDef.baked.edgeDrop) || null;
     this.gateMeshes = [];   // 烘焙赛道不建门柱，但要保证数组存在（updateVisual 会读）
     // 烘焙赛道的静态障碍（蘑菇/树）：centerline.json 的 obstacles，i 是中心线索引（每 5 点一个门）
     this.bakedObstacles = this.openTrack
@@ -770,9 +790,14 @@ export class Track {
         ? Float32Array.from(this.gateHeights)
         : this.#computeGateY();
 
-    if (this.openTrack) {
-      // 烘焙赛道：视觉全部来自 Blender 导出的 GLB，这里只加载 + 修材质
-      this.#buildBaked(mapDef.baked);
+    if (this.openTrack || mapDef.voyage) {
+      if (mapDef.voyage) {
+        this.voyage=new Voyage(this,this.#findGameWaterMaterial());
+      } else if (mapDef.baked.mirrorRiver) {
+        this.river = buildMirrorRiver(this, this.#findGameWaterMaterial());
+        this.#spawnWallPines(this.river.pines);
+        this.#buildFallSplash();
+      } else this.#buildBaked(mapDef.baked);
       // GLB 里没有画起点线，但计圈判定/发车位都以 0 号门为准，
       // 补一条贴浪的方格线，玩家才看得出"这就是起跑线"。
       this.#buildStartLine();
@@ -798,7 +823,10 @@ export class Track {
       if (mapDef.palaceGate) this.#buildPalaceGate();
       if (this.coasterDef) this.#buildCoaster();
       if (mapDef.current) this.#buildTideCurrent(mapDef);
-      if (mapDef.straitProps) this.#buildStraitProps(mapDef.straitProps);
+      if (mapDef.straitProps) {
+        this.#buildStraitProps(mapDef.straitProps);
+        this.straitScenery = buildStraitScenery(this, mapDef.straitProps);
+      }
       // 放在最后构建：需要读 shortcuts / marineFeatures / coaster 的占位来避让
       this.#buildCourseProps();
     }
@@ -1934,7 +1962,7 @@ export class Track {
           o.updateMatrixWorld(true);
           o.traverse((m) => {
             if (!m.isMesh || !m.geometry) return;
-            const geo = m.geometry.clone().applyMatrix4(m.matrixWorld);
+            const geo = flattenGlbGeometry(m.geometry.clone()).applyMatrix4(m.matrixWorld);
             const mat = Array.isArray(m.material) ? m.material[0] : m.material;
             if (!mat) return;
             if (!byMat.has(mat)) byMat.set(mat, []);
@@ -2790,7 +2818,7 @@ export class Track {
             if (!o.isMesh || !o.geometry) return;
             const mm = Array.isArray(o.material) ? o.material[0] : o.material;
             if (!mm) return;
-            const geo = o.geometry.clone();
+            const geo = flattenGlbGeometry(o.geometry.clone());
             geo.applyMatrix4(o.matrixWorld);
             if (!byMat.has(mm.uuid)) byMat.set(mm.uuid, { mat: mm, geos: [] });
             byMat.get(mm.uuid).geos.push(geo);
@@ -2812,7 +2840,7 @@ export class Track {
         const geos = [];
         g.scene.traverse((o) => {
           if (!o.isMesh || !o.geometry) return;
-          const geo = o.geometry.clone();
+          const geo = flattenGlbGeometry(o.geometry.clone());
           geo.applyMatrix4(o.matrixWorld);
           // 把材质底色烘进顶点色：四种件各合成一个 InstancedMesh，全图只多 4 个 draw call
           const col = (o.material && o.material.color)
@@ -3306,7 +3334,7 @@ export class Track {
         o.updateMatrixWorld(true);
         o.traverse((m) => {
           if (!m.isMesh || !m.geometry) return;
-          const geo = m.geometry.clone().applyMatrix4(m.matrixWorld);
+          const geo = flattenGlbGeometry(m.geometry.clone()).applyMatrix4(m.matrixWorld);
           const mat = Array.isArray(m.material) ? m.material[0] : m.material;
           if (!mat) return;
           if (!byMat.has(mat)) byMat.set(mat, []);
@@ -3845,7 +3873,10 @@ export class Track {
   #buildEdgeBuoys(weatherId = 'day') {
     this.#clearEdgeBuoys();
     this.buoyWeather = weatherId;
-    const pal = BUOY_PALETTES[weatherId] || BUOY_PALETTES.day;
+    const strait = this.map.id === 'strait';
+    const pal = strait && weatherId === 'day'
+      ? { body: 0x163544, band: 0x46fff6, rope: 0x61dede }
+      : BUOY_PALETTES[weatherId] || BUOY_PALETTES.day;
     const N = this.gates.length;
     const off = Math.max(2, this.gateWidth - 0.6);   // 浮桶中线 = 碰撞走廊半径
     this.edgeOffset = off;
@@ -4096,7 +4127,12 @@ export class Track {
     if (!stations.length) return;
 
     // 桶身：柱体 + 两道环带 + 顶盖（颜色烘进顶点色，一次绘制一个色）
-    const bodyGeo = mergeGeometries([
+    const bodyGeo = mergeGeometries(strait ? [
+      this.#paint(new THREE.CylinderGeometry(0.51, 0.63, 0.75, 12).translate(0, 0.12, 0), pal.body),
+      this.#paint(new THREE.CylinderGeometry(0.55, 0.58, 0.22, 12).translate(0, 0.46, 0), pal.band),
+      this.#paint(new THREE.CylinderGeometry(0.26, 0.48, 0.38, 12).translate(0, 0.76, 0), pal.body),
+      this.#paint(new THREE.CylinderGeometry(0.22, 0.24, 0.27, 12).translate(0, 1.08, 0), pal.band),
+    ] : [
       this.#paint(new THREE.CylinderGeometry(0.52, 0.6, 1.5, 9).translate(0, 0.45, 0), pal.body),
       this.#paint(new THREE.CylinderGeometry(0.58, 0.58, 0.32, 9).translate(0, 0.72, 0), pal.band),
       this.#paint(new THREE.CylinderGeometry(0.56, 0.56, 0.3, 9).translate(0, 1.18, 0), pal.band),
@@ -5697,7 +5733,7 @@ export class Track {
     const explicit = Array.isArray(this.map.boostPads) ? this.map.boostPads : null;
     if (explicit) {
       this.padTex = getPadTexture();
-      this.padTex.repeat.set(1, 3);
+      this.padTex.repeat.set(1, 1);
       this.padMat = new THREE.MeshBasicMaterial({
         map: this.padTex, color: this.map?.padColor ?? 0x35e8ff, transparent: true, opacity: 0.92,
         depthWrite: false, side: THREE.DoubleSide,
@@ -6203,7 +6239,7 @@ export class Track {
         if (!obj.isMesh || !obj.geometry) return;
         const key = PREFIXES.find((p) => (obj.name || '').startsWith(p));
         if (!key) return;
-        const geo = obj.geometry.clone();
+        const geo = flattenGlbGeometry(obj.geometry.clone());
         geo.applyMatrix4(obj.matrixWorld);
         const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
         if (!buckets.has(key)) buckets.set(key, []);
@@ -7116,16 +7152,33 @@ export class Track {
     }
 
     // ---------- 5. 城墙顶松树：给石墙一点生气，也做远景地标 ----------
+    // 旧版走 `pine_tree` 原型，合批时丢 UV 只剩纯色，城墙上就是一排绿色三角片。
+    // 改成复用 Environment 的写实贴图松树（/models/pine_trees.glb），
+    // 收集槽位后走 InstancedMesh，几棵也只多两三次绘制。
+    const wallPines = [];
+    let pineSeed = 0x5f3a91;
+    const pineRng = () => {
+      pineSeed = (pineSeed * 1664525 + 1013904223) >>> 0;
+      return pineSeed / 4294967296;
+    };
     for (const gi of cfg.pines?.gates || []) {
       const f = frameAt(gi);
       for (const side of [-1, 1]) {
         for (const off of [-4.5, 0, 4.5]) {
           const lat = side * (this.gateWidth + 8.4 + off);
-          addProto('pine_tree',
-            f.gx + f.nx * lat, f.y0 + 6.85, f.gz + f.nz * lat);
+          wallPines.push({
+            x: f.gx + f.nx * lat,
+            y: f.y0 + 6.85,
+            z: f.gz + f.nz * lat,
+            h: 4.0 + pineRng() * 1.1,
+            rotY: pineRng() * Math.PI * 2,
+            slim: 0.86 + pineRng() * 0.22,
+            variant: wallPines.length % 3,
+          });
         }
       }
     }
+    if (wallPines.length) this.#spawnWallPines(wallPines);
 
     if (neons.length) {
       const geo = mergeGeometries(neons, false);
@@ -7373,6 +7426,45 @@ export class Track {
     });
   }
 
+  /**
+   * 城墙顶 / 长赛道布景的写实松树。
+   * 复用 Environment 模块级缓存的 pine_trees.glb 变体（带贴图），按槽位缩放旋转后
+   * 走 InstancedMesh。加载失败就静默放弃——宁可城墙顶空着，也不退回没有贴图的绿色三角片。
+   */
+  #spawnWallPines(slots) {
+    loadPineVariants().then((variants) => {
+      if (!variants?.length || !this.group.parent) return;
+      const byVariant = new Map();
+      for (const s of slots) {
+        const vi = (s.variant ?? 0) % variants.length;
+        if (!byVariant.has(vi)) byVariant.set(vi, []);
+        byVariant.get(vi).push(s);
+      }
+      const dummy = new THREE.Object3D();
+      for (const [vi, list] of byVariant) {
+        const v = variants[vi];
+        const im = new THREE.InstancedMesh(v.geo, v.material, list.length);
+        im.name = 'strait_wall_pines_' + vi;
+        im.castShadow = true;
+        im.receiveShadow = true;
+        // 城墙顶这一排分布在几百米长的赛道上，包围球太大，视锥剔除反而不划算
+        im.frustumCulled = false;
+        // 几何体/材质是模块级共享缓存，dispose 时不能跟着释放
+        im.userData.sharedAsset = true;
+        list.forEach((s, i) => {
+          const sy = s.h / v.height;
+          dummy.position.set(s.x, s.y, s.z);
+          dummy.rotation.set(0, s.rotY ?? 0, 0);
+          dummy.scale.set(sy * (s.slim ?? 1), sy, sy * (s.slim ?? 1));
+          dummy.updateMatrix();
+          im.setMatrixAt(i, dummy.matrix);
+        });
+        im.instanceMatrix.needsUpdate = true;
+        this.group.add(im);
+      }
+    }).catch(() => {});
+  }
+
   #buildCourseProps() {
     this.courseProps.length = 0;
     const N = this.gates.length;
@@ -7505,6 +7597,8 @@ export class Track {
     model.then((gltf) => {
       if (!this.group.parent) return;
       const root = gltf.scene.clone(true);
+      if (def.url?.includes('fantasy_island')) root.userData.propTag = 'fantasyIsland';
+      if (def.url?.includes('tunnel_clean')) root.userData.propTag = 'tunnelClean';
       root.traverse((obj) => {
         if (obj.isMesh) {
           obj.castShadow = false;
@@ -7686,7 +7780,9 @@ export class Track {
     for (const spec of def.drifters || []) {
       const gi = ((Math.round(spec.gate) % N) + N) % N;
       // side 单位与 courseProps 一致（gateWidth/2）：不写就是压在航道中线上
-      const pose = this.#routePose(gi, (spec.side ?? 0) * this.gateWidth * 0.5);
+      const start = this.gates[gi], end = this.gates[(gi + 1) % N];
+      const offset = ((spec.t ?? 0.5) - 0.5) * Math.hypot(end[0] - start[0], end[1] - start[1]);
+      const pose = this.#routePose(gi, (spec.side ?? 0) * this.gateWidth * 0.5, offset);
       const r = spec.r ?? 2.2;
       const group = new THREE.Group();
       // rock：用 Blender 出的带贴图岩石（横向直径归一化到 2r），不再堆圆柱几何体
@@ -7734,40 +7830,39 @@ export class Track {
       }
       // lamp 提到 if 外面声明：rock 分支不走程序化几何体，但下面 push 时要带上这个字段
       let lamp = null;
-      if (spec.visual !== 'rock') {
-      const bodyMat = new THREE.MeshStandardMaterial({
-        color: 0x241a18, roughness: 0.92, metalness: 0.35, flatShading: true,
-        emissive: 0x2a0703, emissiveIntensity: 0.6,
-      });
-      const body = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.86, r, 2.6, 10), bodyMat);
-      body.position.y = 1.1;
-      group.add(body);
-      const rimMat = new THREE.MeshStandardMaterial({
-        color: 0x3c2a22, roughness: 0.6, metalness: 0.7, flatShading: true,
-      });
-      for (const y of [0.35, 2.15]) {
-        const rim = new THREE.Mesh(new THREE.TorusGeometry(r * 0.92, 0.16, 6, 12), rimMat);
-        rim.rotation.x = Math.PI / 2;
-        rim.position.y = y;
-        group.add(rim);
-      }
-      // 熔岩裂缝：三条发光的竖条（bloom 抓得到，夜里才看得出"这是个活物"）
-      const crackMat = new THREE.MeshBasicMaterial({
-        color: core.clone().multiplyScalar(2.2), toneMapped: false,
-      });
-      for (let k = 0; k < 3; k++) {
-        const crack = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.9, 0.12), crackMat);
-        const a = (k / 3) * Math.PI * 2 + 0.4;
-        crack.position.set(Math.cos(a) * r * 0.9, 1.1, Math.sin(a) * r * 0.9);
-        crack.rotation.y = -a;
-        group.add(crack);
-      }
-      lamp = new THREE.Mesh(
-        new THREE.SphereGeometry(0.42, 8, 6),
-        new THREE.MeshBasicMaterial({ color: 0xff5a24, toneMapped: false }),
-      );
-      lamp.position.y = 2.75;
-      group.add(lamp);
+      if (spec.visual === 'beacon') {
+        const geometry = mergeGeometries([
+          this.#paint(new THREE.CylinderGeometry(r * 0.87, r, 1.5, 16).translate(0, 0.42, 0), 0x192e3b),
+          this.#paint(new THREE.CylinderGeometry(r * 0.95, r * 0.95, 0.3, 16).translate(0, 0.82, 0), 0xff6321),
+          this.#paint(new THREE.CylinderGeometry(r * 0.44, r * 0.83, 1.32, 16).translate(0, 1.82, 0), 0xc6301d),
+          this.#paint(new THREE.CylinderGeometry(r * 0.62, r * 0.72, 0.28, 16).translate(0, 1.85, 0), 0xffdfaa),
+          this.#paint(new THREE.CylinderGeometry(r * 0.3, r * 0.42, 0.58, 16).translate(0, 2.76, 0), 0xffab19),
+        ]);
+        const beacon = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38 }));
+        beacon.castShadow = beacon.receiveShadow = true;
+        group.add(beacon);
+      } else if (spec.visual !== 'rock') {
+        // P2 火山浮桶：GLB 到位后替换程序化桶体；加载失败仍有可见碰撞代理。
+        const bodyMat = new THREE.MeshStandardMaterial({
+          color: 0x241a18, roughness: 0.92, metalness: 0.35, flatShading: true,
+          emissive: 0x2a0703, emissiveIntensity: 0.6,
+        });
+        const fallback = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.86, r, 2.6, 10), bodyMat);
+        fallback.position.y = 1.1;
+        group.add(fallback);
+        loadMarineModel(MAGMA_VISUAL_GLB.drum).then((gltf) => {
+          if (!this.group?.parent) return;
+          const root = fitGlb(gltf.scene.clone(true), r * 2, 3.0, 0);
+          root.userData.propTag = 'lavaDrum';
+          root.traverse((o) => {
+            if (!o.isMesh) return;
+            o.castShadow = false;
+            o.receiveShadow = false;
+            tuneMagmaMats(o);
+          });
+          group.remove(fallback);
+          group.add(root);
+        }).catch(() => { /* 保留程序化桶体兜底 */ });
       }
       group.position.set(pose.x, 0, pose.z);
       this.group.add(group);
@@ -7801,6 +7896,21 @@ export class Track {
       const base = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.15, r * 1.35, 0.9, 10), baseMat);
       base.position.y = 0.35;
       group.add(base);
+      // P4 泉眼：石圈 + 岩浆池 GLB。警告圈与喷柱仍由 JS 驱动，不碰碰撞窗口。
+      const baseTop = r * 0.75 - 0.1;
+      loadMarineModel(MAGMA_VISUAL_GLB.geyser).then((gltf) => {
+        if (!this.group?.parent) return;
+        const root = fitGlb(gltf.scene.clone(true), r * 2.7, r * 0.75, -0.1);
+        root.userData.propTag = 'lavaGeyser';
+        root.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          o.receiveShadow = false;
+          tuneMagmaMats(o);
+        });
+        group.remove(base);
+        group.add(root);
+      }).catch(() => { /* 保留程序化底座兜底 */ });
       // 预警圈：喷发前亮起（红 → 白热）
       const ringMat = new THREE.MeshBasicMaterial({
         color: 0xff3a10, transparent: true, opacity: 0,
@@ -7808,7 +7918,7 @@ export class Track {
       });
       const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 1.1, 0.28, 6, 20), ringMat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.95;
+      ring.position.y = baseTop + 0.05;
       group.add(ring);
       // 喷柱：加法混合锥体，随 up01 从 0 长到满高（底边始终贴着泉眼）
       const colMat = new THREE.MeshBasicMaterial({
@@ -7819,14 +7929,14 @@ export class Track {
       const column = new THREE.Mesh(
         new THREE.CylinderGeometry(r * 0.55, r * 0.9, 13, 12, 1, true), colMat,
       );
-      column.position.y = 6.5;
+      column.position.y = baseTop + 6.5;
       column.visible = false;
       group.add(column);
       group.position.set(pose.x, 0, pose.z);
       this.group.add(group);
 
       this.magmaHazards.geysers.push({
-        gate: gi, x: pose.x, z: pose.z, r,
+        gate: gi, x: pose.x, z: pose.z, r, baseTop,
         period: spec.period ?? 5.2, phase: spec.phase ?? 0,
         group, ring, ringMat, column, colMat, up01: 0,
       });
@@ -7839,26 +7949,32 @@ export class Track {
       color: 0x1a1113, roughness: 0.98, metalness: 0.05, flatShading: true,
       emissive: 0x3a0a02, emissiveIntensity: 0.75,
     });
-    const rockCrackMat = new THREE.MeshBasicMaterial({
-      color: core.clone().multiplyScalar(1.8), toneMapped: false,
-    });
     for (const spec of def.rollers || []) {
       const gi = ((Math.round(spec.gate) % N) + N) % N;
       const pose = this.#routePose(gi, 0);
       const r = spec.r ?? 3.2;
       const group = new THREE.Group();
-      const body = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), rockMatBase);
+      // 自转枢轴放在球心，不是地面：滚石绕自己的中心转，不会绕地面公转。
+      const body = new THREE.Group();
       body.position.y = r * 0.92;
-      body.castShadow = false;
+      const fallback = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), rockMatBase);
+      fallback.castShadow = false;
+      body.add(fallback);
+      // P3 熔岩滚石：GLB 替换；碰撞半径 r 与运行轨迹保持原样。
+      loadMarineModel(MAGMA_VISUAL_GLB.roller).then((gltf) => {
+        if (!this.group?.parent) return;
+        const root = fitGlb(gltf.scene.clone(true), r * 2, r * 2, -r);
+        root.userData.propTag = 'lavaRoller';
+        root.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          o.receiveShadow = false;
+          tuneMagmaMats(o);
+        });
+        body.remove(fallback);
+        body.add(root);
+      }).catch(() => { /* 保留程序化滚石兜底 */ });
       group.add(body);
-      // 熔岩裂纹：几片薄盒贴在岩面，随滚动一起转
-      for (let k = 0; k < 5; k++) {
-        const a = (k / 5) * Math.PI * 2 + 0.7;
-        const band = new THREE.Mesh(new THREE.BoxGeometry(r * 0.9, 0.16, 0.22), rockCrackMat);
-        band.position.set(Math.cos(a) * r * 0.62, r * 0.92 + (k % 2 ? 0.5 : -0.4), Math.sin(a) * r * 0.62);
-        band.rotation.y = -a;
-        group.add(band);
-      }
       this.group.add(group);
       const runLen = Math.min(120, (spec.speed ?? 15) * (spec.period ?? 9) * 0.5);
       this.magmaHazards.rollers.push({
@@ -7987,7 +8103,7 @@ export class Track {
           o.frustumCulled = true;
           tuneMagmaMat(o.material);
           if (o.geometry?.attributes?.uv) {
-            const g = o.geometry.clone();
+            const g = flattenGlbGeometry(o.geometry.clone());
             const uv = g.attributes.uv;
             for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) + ox, uv.getY(i) + oy);
             uv.needsUpdate = true;
@@ -8391,7 +8507,11 @@ export class Track {
   }
 
   updateMechs(dt, t) {
+    this.lastMechTime=t;
     this.mechColliders.length = 0;
+    this.straitScenery?.update(t, this.mechColliders);
+    this.river?.update(t);
+    this.voyage?.update(t);
     // 回程堤岸的动态障碍：位置是 elapsed 的纯函数，碰撞点与视觉同帧回写
     // dt 用来推进机器人骨骼动画（mixer），位置仍由 t 决定，主机/客机一致
     this.#updateBakedHazards(t, dt);
@@ -8460,7 +8580,7 @@ export class Track {
         g.column.visible = up > 0.02;
         const grow = Math.max(0.02, up);
         g.column.scale.set(0.6 + up * 0.4, grow, 0.6 + up * 0.4);
-        g.column.position.y = 0.9 + 6.5 * grow;
+        g.column.position.y = g.baseTop + 6.5 * grow;
         g.colMat.opacity = 0.72 * Math.min(1, up * 1.6);
         g.ringMat.opacity = 0.12 + warn * 0.78;
         g.ringMat.color.setRGB(1, 0.22 + warn * 0.58, 0.04 + warn * 0.52);
@@ -8471,7 +8591,7 @@ export class Track {
         if (up > 0.02) {
           this.mechColliders.push({
             type: 'magmaGeyser', x: g.x, z: g.z, r: g.r * 0.8,
-            bottomY: 0, topY: 0.9 + 13 * grow,
+            bottomY: 0, topY: g.baseTop + 13 * grow,
           });
         }
       }
@@ -8574,7 +8694,7 @@ export class Track {
     }
     // 加速带：箭头向前流动 + 呼吸亮度
     if (this.padTex) {
-      this.padTex.offset.y = (this.padTex.offset.y - dt * 1.4) % 1;
+      this.padTex.offset.y = (this.padTex.offset.y - dt * .48) % 1;
       this.padMat.opacity = 0.55 + 0.2 * Math.sin(t * 4);
     }
     // 近道：金色箭头流动 + 拱门呼吸 + 顶标旋转
@@ -8722,6 +8842,7 @@ export class Track {
   }
 
   applyMechs(boat, dt) {
+    this.voyage?.apply(boat,dt);
     // 加速带
     if (boat.padCooldown > 0) {
       boat.padCooldown -= dt;
@@ -8932,6 +9053,22 @@ export class Track {
     // 烘焙赛道的静态障碍（蘑菇/树）：圆碰撞 + 推出 + 正常反弹
     if (this.bakedObstacles.length) {
       for (const c of this.bakedObstacles) {
+        if(c.kind==='tube'){
+          const f={x:c.x,y:c.y,z:c.z,dx:0,dz:1};
+          const dx=c.px-c.x,dz=c.pz-c.z;
+          const old={side:dx*f.dz-dz*f.dx,along:dx*f.dx+dz*f.dz,lift:0};
+          const hit=sweep(boat,f,{w:c.r,depth:c.r,bottom:-.78,top:.78},
+            old,{side:0,along:0,lift:0},.86);
+          if(hit){
+            const fresh=boat.lastTubeHit!==c||this.lastMechTime-(boat.lastTubeHitTime??-Infinity)>1.2;
+            deflect(boat,hit,f,0);
+            if(fresh){
+              boat.lastTubeHit=c;boat.lastTubeHitTime=this.lastMechTime;boat.speed*=.72;boat.stunTimer=Math.max(boat.stunTimer,.2);
+              boat.cancelDriftForCollision?.();
+            }
+          }
+          continue;
+        }
         const dx = boat.pos.x - c.x;
         const dz = boat.pos.z - c.z;
         if (Math.abs(dx) > 14 || Math.abs(dz) > 14) continue;
@@ -9035,6 +9172,7 @@ export class Track {
    * - 潜行区：端部 22% 平滑斜坡下潜/上浮；靠近水面近道走廊时不潜水
    */
   diveHeightAt(pos, gateHint = null, deckState = null) {
+    if(this.map.voyage)return this.voyage?.depthAt(pos,gateHint)??0;
     // 烘焙赛道：高度直接由 gateY 沿中心线插值（云端 63m / 瀑布 55m 落差全靠它）
     if (this.openTrack) return this.#bakedHeightAt(pos, gateHint);
     if (this.overpass) {
@@ -9269,18 +9407,63 @@ export class Track {
 
   /** 逆行检测 */
   isWrongWay(pos, heading, gateIndex) {
-    // 抄近道时船头背离主道下一门，不判逆行
-    if (this.#shortcutLoc(pos, gateIndex)) return false;
-    const [gx, gz] = this.gates[gateIndex];
-    const toGateX = gx - pos.x;
-    const toGateZ = gz - pos.z;
-    const dist = Math.hypot(toGateX, toGateZ) || 1;
-    // 门口附近方向本身没有意义：急 Z 弯 / 发卡弯就是在门边打方向的，
-    // 站在门口用"指向门心的向量"判断必然误报。
-    if (dist < this.gateWidth * 2.2) return false;
+    const N = this.gates.length;
+    if (N < 2) return false;
     const fx = Math.sin(heading);
     const fz = Math.cos(heading);
-    return (fx * toGateX + fz * toGateZ) / dist < -0.3;
+    const gi = ((Math.round(gateIndex) % N) + N) % N;
+
+    // 近道内：船头是否背对近道自身的前进方向
+    const inSc = this.#shortcutLoc(pos, gateIndex);
+    if (inSc) {
+      const pts = inSc.sc.points;
+      const seg = Math.min(Math.max(0, inSc.loc.seg), pts.length - 2);
+      const dx = pts[seg + 1][0] - pts[seg][0];
+      const dz = pts[seg + 1][1] - pts[seg][1];
+      const len = Math.hypot(dx, dz) || 1;
+      return (fx * dx + fz * dz) / len < -0.35;
+    }
+
+    // 门口附近方向本身没有意义：急 Z 弯 / 发卡弯就是在门边打方向的，
+    // 站在门口用"指向门心的向量"判断必然误报。
+    const [gx, gz] = this.gates[gi];
+    if (Math.hypot(gx - pos.x, gz - pos.z) < this.gateWidth * 2.2) return false;
+
+    // 主道：用"离船最近的那段中心线"的前进方向当参照。
+    //
+    // 旧版拿"指向下一门中心的向量"比：霓虹海峡 ±34m 的 Z 弯里，门还没到
+    // 就被判定通过（门判定是半径 10.8m），下一门已经在侧后方；船头还朝
+    // 刚过的弯心，点积会长时间为负 —— 正常沿赛道开也一直报"逆行"。
+    // 换成局部切线后，只要船还在顺着赛道跑（哪怕正在门边打方向/切内线），
+    // dot 都接近 +1；只有真的掉头逆着跑才会小于 -0.35。
+    let bestD = Infinity;
+    let tx = 0;
+    let tz = 0;
+    for (let k = -1; k <= 1; k++) {
+      const s = ((gi - 1 + k) % N + N) % N;      // gi-1 是驶向 gi 的那一段
+      const a = this.gates[s];
+      const b = this.gates[(s + 1) % N];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const l2 = dx * dx + dz * dz || 1;
+      let t = ((pos.x - a[0]) * dx + (pos.z - a[1]) * dz) / l2;
+      t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(pos.x - (a[0] + dx * t), pos.z - (a[1] + dz * t));
+      if (d < bestD) {
+        bestD = d;
+        const len = Math.sqrt(l2);
+        tx = dx / len;
+        tz = dz / len;
+      }
+    }
+    // 船离本门段太远（抄近道失败/被撞飞）：退回"指向下一门"的旧判定
+    if (bestD > this.gateWidth * 3.5) {
+      const dx = gx - pos.x;
+      const dz = gz - pos.z;
+      const dist = Math.hypot(dx, dz) || 1;
+      return (fx * dx + fz * dz) / dist < -0.3;
+    }
+    return fx * tx + fz * tz < -0.35;
   }
 
   /** 计算发车位：按实际参赛数均匀落在起点线内分点上 */
@@ -9411,9 +9594,13 @@ export class Track {
   }
 
   dispose() {
+    this.straitScenery?.dispose();
+    this.river?.dispose();
+    this.voyage?.dispose();
     this.scene.remove(this.group);
     this.group.traverse((obj) => {
-      if (obj.isMesh) {
+      // 共享缓存资产（例如写实松树的几何体/材质）不属于本赛道，不能在这里释放
+      if (obj.isMesh && !obj.userData.sharedAsset) {
         obj.geometry.dispose();
         obj.material.dispose();
       }

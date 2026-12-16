@@ -189,7 +189,7 @@ export class ChatUI {
   // 位置：贴在玩家列表（.lobby-roster-wrap）上沿、左对齐，不再遮住玩家信息列。
   // 玩家列表高度随人数变化，所以每次打开/名单变化/窗口缩放都要重新量一次。
   // 消息区高度按剩余空间收缩：空间不足（小窗）时最低压到 ~64px，
-  // 保证聊天框顶端永远碰不到左上角的「激流勇进」标题。
+  // 保证聊天框顶端永远碰不到左上角的「狂澜竞渡」标题。
   placeLobby() {
     if (this.screen !== 'lobby' || !this.lobbyEl) return;
     const lobby = document.getElementById('lobby');

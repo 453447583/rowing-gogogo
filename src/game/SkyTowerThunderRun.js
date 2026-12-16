@@ -222,7 +222,15 @@ export class SkyTowerThunderRun {
       const t = pool[i]; pool[i] = pool[j]; pool[j] = t;
     }
     const half = Math.max(1, Math.floor(pool.length / 2));
-    const cells = pool.slice(0, half);
+    // 先保证每个 2×2 区块至少有一处安全落点，再填满本波的危险格总数。
+    const protectedCells = new Map();
+    for (const index of pool) {
+      const block = Math.floor((index % this.cols) / 2)
+        + Math.ceil(this.cols / 2) * Math.floor(Math.floor(index / this.cols) / 2);
+      if (!protectedCells.has(block)) protectedCells.set(block, index);
+    }
+    const safe = new Set(protectedCells.values());
+    const cells = pool.filter((index) => !safe.has(index)).slice(0, half);
     const msg = {
       t: 'towerBoltWave', seq, cells,
       cols: this.cols, rows: this.rows, span: +this.span.toFixed(2),
@@ -266,6 +274,19 @@ export class SkyTowerThunderRun {
       // v=1 落在 -Z 侧，所以 cy=0（z 最负）就画在画布顶部，正好和判定同格。
       const py = cy * ch;
       g.fillRect(cx * cw + 1, py + 1, cw - 2, ch - 2);
+      g.save();
+      g.beginPath();
+      g.rect(cx * cw + 2, py + 2, cw - 4, ch - 4);
+      g.clip();
+      g.strokeStyle = 'rgba(255,225,167,0.68)';
+      g.lineWidth = 4;
+      for (let stripe = -ch; stripe < cw; stripe += 21) {
+        g.beginPath();
+        g.moveTo(cx * cw + stripe, py + ch);
+        g.lineTo(cx * cw + stripe + ch, py);
+        g.stroke();
+      }
+      g.restore();
     }
     g.strokeStyle = 'rgba(255,214,200,0.32)';
     g.lineWidth = 1.5;

@@ -66,22 +66,6 @@ const NOISE_GLSL = /* glsl */`
     float d = hash21(i + vec2(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
   }
-  // 值噪声 + 解析梯度：一次取 4 个角哈希，同时返回噪声值和 ∂n/∂x、∂n/∂y。
-  // 细节法线原来用中心差分（每个倍频采样 3 次 = 12 次哈希），
-  // 改成解析梯度后每倍频只要 4 次，片元开销降到三分之一，涟漪观感不变。
-  vec3 vnoiseGrad(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    vec2 du = 6.0 * f * (1.0 - f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    float n = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-    float nx = du.x * mix(b - a, d - c, u.y);
-    float ny = du.y * mix(c - a, d - b, u.x);
-    return vec3(n, nx, ny);
-  }
 `;
 
 // 水面网格精度：波浪是低频大浪，法线细节在片元里算，
@@ -328,7 +312,12 @@ export class Water {
     // 冰原挖洞：有 iceZone 的地图把冰壳覆盖区的水面挖掉（冰壳本身不透明）
     const iceHole = makeIceHoleMask(mapDef);
     const holeMask = iceHole || faultMask;
+    // Linear tangent-space normals from a periodic, directional wave spectrum.
+    const ripples = new THREE.TextureLoader().load('/wind-ripples.png');
+    ripples.wrapS = ripples.wrapT = THREE.RepeatWrapping;
+    ripples.flipY = false;
     this.uniforms = {
+      uRipples: { value: ripples },
       uTime: { value: 0 },
       uWaveScale: { value: 1.0 },
       // 兼容保留：波浪相位已改为用 modelMatrix 取真实世界坐标（见 vertexShader wpos），
@@ -365,6 +354,7 @@ export class Water {
       uTrailSegs: { value: 0 },
       // 船首：xy=船首世界坐标 zw=前向单位向量；uBowFoam x=浪冠 y=V形双臂 z=臂厚度
       uBow: { value: new THREE.Vector4(0, 0, 0, 1) },
+      uBossShadow: { value: new THREE.Vector4(0, 0, 0, 0) },
       uBowFoam: { value: new THREE.Vector3(0, 0, 0.4) },
       // 泡沫三层配色：核心实心白 / 外圈半透明水带
       uFoamCore: { value: new THREE.Color(0xf4fcff) },
@@ -610,6 +600,7 @@ export class Water {
         uniform vec4 uTrailB[${MAX_TRAIL_SEG}];
         uniform int uTrailSegs;
         uniform vec4 uBow;
+        uniform vec4 uBossShadow;
         uniform vec3 uBowFoam;
         uniform vec3 uFoamCore;
         uniform vec3 uFoamBand;
@@ -617,6 +608,7 @@ export class Water {
         uniform float uFoamStrength;
         uniform float uSat;
         uniform float uExposure;
+        uniform sampler2D uRipples;
         uniform float uGlint;
         uniform float uRough;
         uniform float uSpecGain;
@@ -680,28 +672,10 @@ export class Water {
           return normalize(vec3(-dhx * uWaveScale, 1.0, -dhz * uWaveScale));
         }
 
-        // 方向性波纹的解析梯度：返回 (∂h/∂x, ∂h/∂z)。
-        // 真实海面的短波不是各向同性的噪点，而是顺风向拉长的一组组波列，
-        // 所以这里用正弦波（梯度 = A*k*cos(phase)*dir），比噪声便宜也更像水。
-        // foot = 一个像素覆盖的水面尺度：像素跨度超过 1/3 波长就开始淡出（奈奎斯特），
-        // 不做这层过滤，远处的短波会退化成满屏爬动的噪点。
-        vec2 rippleGrad(vec2 p, float ang, float len, float amp, float speed, float t,
-                        float warp, float foot) {
-          vec2 d1 = vec2(cos(ang), sin(ang));
-          // 交叉的第二列波：单列正弦一眼就能看出"平行条纹"，交叉后读作碎浪
-          vec2 d2 = vec2(cos(ang + 1.9), sin(ang + 1.9));
-          float k = 6.2831853 / len;
-          float ph1 = dot(p, d1) * k - t * speed + warp;
-          float ph2 = dot(p, d2) * k * 1.37 - t * speed * 1.21 + warp * 1.3;
-          vec2 g = d1 * (amp * k * cos(ph1)) + d2 * (amp * k * 0.55 * cos(ph2));
-          float lod = 1.0 - smoothstep(0.33, 1.0, foot / len);
-          return g * lod;
-        }
-
         // 1~5m 中频波列的解析梯度（只管法线，不动顶点/物理浪高）。
         //
         // 为什么需要这一段：Gerstner 主波的波长是 52/29/17/11/7m，最短 7m；
-        // 再往下 1~7m 是**空的**，而 0.2~0.7m 的细纹（rippleGrad）又太碎。
+        // 再往下 1~7m 是**空的**，而 0.2~0.7m 的细纹又太碎。
         // 于是 5~40m 这一段只剩"被长波压平的平面"，人眼读作塑料膜 —— P0 把细节
         // 权重拉高一倍也只补了 0.2~1m，中间这档始终没有内容。
         //
@@ -793,37 +767,6 @@ export class Water {
           vec2 fwp = fwidth(vWorldPos.xz);
           float foot = max(max(fwp.x, fwp.y), 1e-4);
 
-          // ---- 细节法线：噪声碎波 + 三组方向性波纹（近处清晰，远处衰减）----
-          // 写实水面的分工原则：大起伏归顶点位移（Gerstner），
-          // 细节法线只负责"近处看得清的水纹"。之前三层噪声全在 1m 以下、
-          // 又衰减到 325m 才干净，等于中远景铺满均匀碎光 → 读起来就是锡纸。
-          //
-          // 2026-11-21 P0：0.016 → 0.008。旧值 120m 外细纹就归零，导致 20~80m
-          // 这一段（人眼最敏感的距离）水平成一块纯色膜。新值 100m 保留 45%、
-          // 200m 保留 20%，中景重新有"皱"，远处仍会被雾吃掉。
-          float detailFade = exp(-dist * 0.008);
-          // 三层各转一个角度再叠：同一份值噪声平铺会出现肉眼可见的格子/重复条，
-          // 转开就散（比再写两套噪声便宜得多）。缩放取 0.9 / 1.7 / 3.4 —— 非整数倍率，
-          // 三层的格子不会周期对齐。
-          mat2 rotA = mat2(0.5403, -0.8415, 0.8415, 0.5403);    // +57.3°
-          mat2 rotB = mat2(-0.4161, 0.9093, -0.9093, -0.4161);  // +114.6°
-          vec2 p1 = vWorldPos.xz * 0.9 + vec2(uTime * 0.55, uTime * 0.32);
-          vec2 p2 = (rotA * vWorldPos.xz) * 1.7 - vec2(uTime * 0.42, uTime * 0.71);
-          vec2 p3 = (rotB * vWorldPos.xz) * 3.4 + vec2(uTime * 0.95, -uTime * 0.66);
-          // 2026-11-18「流动真实感」：纯线性滚动像传送带，纹路不会跟着大涌浪走。
-          // 用主浪相位做低频域扭曲，让细涟漪被大浪推前/拉后，两层反向滚动
-          // 再叠一次，读起来才是"水在流"而不是"贴图在平移"。
-          // 幅度 1.8m ≈ 最短物理波的 1/3：再大就会把细纹扭成短划线。
-          vec2 swellDir = vec2(0.0, 1.0);
-          if (uWaveCount > 0) {
-            vec2 d0 = vec2(uWaves[0].x, uWaves[0].y);
-            if (dot(d0, d0) > 1e-6) swellDir = normalize(d0);
-          }
-          float flowPhase = dot(vWorldPos.xz, swellDir) * 0.12 - uTime * 0.35;
-          vec2 flow = vec2(sin(flowPhase), cos(flowPhase * 0.83)) * 1.8;
-          p1 += flow;
-          p2 -= flow * 0.62;
-          // 基础法线走片元重算，不用顶点插值的 vNormal（详见 gerstnerNormal 注释）
           vec3 normal = gerstnerNormal(vWorldPos.xz, uTime, foot);
           // 中频波列（5~15m）：补 Gerstner 最短波与细纹之间的空档，见 midWaveGrad 注释。
           // 刻意放在下面那个 dist<300 截断之外：中频波在 200~400m 仍有可见的浪脊，
@@ -836,44 +779,20 @@ export class Water {
           // 300 米外细纹早被雾吃掉，整块跳过。
           // 注意：衰减放宽到 0.008 后，单看阈值要 489m 才触发，等于中远景白算
           // 三次噪声 + 三组波列 —— 必须显式按距离截断，否则帧率会悄悄掉。
-          if (dist < 300.0 && detailFade > 0.02) {
-            // 解析梯度（原中心差分每个倍频要 3 次采样，这里 1 次搞定）
-            vec3 g1 = vnoiseGrad(p1);
-            vec3 g2 = vnoiseGrad(p2);
-            vec3 g3 = vnoiseGrad(p3);
-            // 0.09 是原差分步长，乘回去让涟漪强度与旧版保持一致
-            // 分层权重：1.1m 那层最重（读作"水纹走向"），0.43m 中层减半，
-            // 0.16m 高频压到几乎只做微光——高频铺满屏幕正是"锡纸感"的元凶。
-            // 合计强度约为旧版的 0.40 倍（对应法线贴图 normalScale 0.35 的量级）。
-            // 2026-11-21 P0：三层权重整体 ×2（0.46/0.26/0.13 → 0.92/0.52/0.26）。
-            // 旧值净坡度只有约 3.5°，而 Gerstner 长波坡度接近 20° —— 细纹被
-            // 长波整个盖住，画面里只剩规则斜条纹（"搓衣板"）。×2 后约 8°，
-            // 细碎感回来了，但仍明显弱于长波，不会和涌浪抢主导。
-            vec2 grad = vec2(g1.y, g1.z) * (0.92 * 0.09)
-                      + vec2(g2.y, g2.z) * (0.52 * 0.09)
-                      + vec2(g3.y, g3.z) * (0.26 * uGlint * 0.09);
-
-            // 方向性波列：只补 Gerstner 覆盖不到的短波段（0.72 / 0.34 / 0.19m）。
-            // 三组方向刻意错开，任何两组都不能接近平行——平行就会读出搓衣板条纹。
-            // 幅度又压了约 40%：旧值在近景已经是"揉皱的纸"，现在 0.003 量级
-            // 只在水面被太阳擦过时才显出细波纹。
-            if (uGlint > 0.5) {
-              float warp = (vnoise(vWorldPos.xz * 1.7 + uTime * 0.23) - 0.5) * 6.0;
-              // 只补 Gerstner 覆盖不到的短波段（5m 以下）——长波已经由片元解析法线给出，
-              // 这里再叠一遍纯属重复开销。三组波长差 3~4 倍，方向各自错开
-              grad += rippleGrad(vWorldPos.xz, 0.15, 0.72, 0.0034, 2.60, uTime, warp, foot);
-              grad += rippleGrad(vWorldPos.xz, 2.30, 0.34, 0.0022, 3.30, uTime, warp * 1.5, foot);
-              grad += rippleGrad(vWorldPos.xz, -1.80, 0.19, 0.0013, 4.10, uTime, warp * 2.0, foot);
-            }
-            // 合成乘数 0.86+0.12 → 0.65+0.06：整段细节法线再压 25%，
-            // 近景进一步接近"镜面"。风险是船头附近会偏"死"——补偿手段不是把这
-            // 一项调回去，而是靠下面 GGX 高光的宽瓣和波列残余把水面撑住。
-            normal = normalize(normal + vec3(-grad.x, 0.0, -grad.y) * (0.86 + 0.08 * uGlint) * detailFade);
+          // Wave slopes in world metres. Filter the two opposing trains by
+          // pixel footprint before combining them with the geometric normal.
+          vec2 uv = vWorldPos.xz;
+          mat2 turn = mat2(0.6, 0.8, -0.8, 0.6);
+          float lod = max(0.0, log2(foot * 32.0));
+          vec2 slope = textureLod(uRipples, (uv - vec2(.83,.45)*uTime)/32.0, lod).rg * 2.0 - 1.0;
+          if (uGlint > 0.001) {
+            vec2 crossUV = (turn * uv + vec2(.49,.27)*uTime) / 13.7;
+            vec2 fine = textureLod(uRipples, crossUV, max(0.0,log2(foot*74.75))).rg * 2.0 - 1.0;
+            slope += (fine * turn) * (.58 * uGlint);
           }
+          float strength = (0.28 + 0.08*uGlint) * exp(-dist*.011);
+          normal = normalize(normal + vec3(slope.x,0.0,slope.y)*strength);
 
-          // ---- 漩涡阵：在现有水面上直接卷出漏斗 ----
-          // 不摆任何漩涡模型：法线做等角螺旋扰动 + 中心压暗 + 泡沫带 + 外圈涟漪，
-          // 和 Gerstner 长波、天空反射共用同一套光照，所以漩涡是"长"在水里的。
           float whirlMask = 0.0;
           float whirlCore = 0.0;
           float whirlFoam = 0.0;
@@ -940,7 +859,9 @@ export class Water {
           bodyCol += deepen(uColorSSS, uSat) * sss * sssDot * 0.22 * uExposure * lit;
 
           // 树影/岛影落在水上：压一档水体亮度（阴影里没有直射天光）
-          bodyCol *= mix(0.82, 1.0, shadowMask);
+          // Wind-facing ripples admit more light into the water column.
+          float sunSlope = clamp(dot(normal.xz, uSunDir.xz), -.42, .42);
+          bodyCol *= (0.96 + 0.46 * sunSlope + 0.09 * heightN) * mix(0.82, 1.0, shadowMask);
 
           // ---- 菲涅尔天空反射 ----
           vec3 reflDir = reflect(-viewDir, normal);
@@ -982,7 +903,7 @@ export class Water {
           }
           // 天空色只掺一点深水（0.18 → 0.10）：倒影越"纯"，越像水而不是磨砂塑料
           vec3 sky = mix(skyLit * uExposure, uColorDeep * uExposure * 0.85, 0.10);
-          float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(viewDir, normal), 0.0), 5.0);
+          float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(viewDir, normal), 0.0, 1.0), 5.0);
           // 反射上限：真实水面的掠射反射率接近 1，但全给到 0.92 会让整片
           // 中景变成天空色（浅蓝白），海水的青绿全被洗掉。具体削到多少交给
           // 天气（uReflMax）：晴天太阳高挂，反射给满会把水面糊成天空色；
@@ -1039,7 +960,7 @@ export class Water {
           // 近处 0.11（≈7° 瓣，光路边缘锋利）、远处 0.29（≈17°，点连成带）。
           // 下限 0.15 → 0.11、上限 0.46 → 0.40：瓣收窄一档，光路才是一条"带"
           // 而不是一团椭圆光斑（太宽的话近处和远处的高光糊在一起）。
-          float alpha = clamp(mix(0.11, 0.29, smoothstep(0.005, 0.85, foot)) * uRough, 0.06, 0.40);
+          float alpha = clamp(mix(0.092, 0.29, smoothstep(0.012, 0.5, foot)) * uRough, 0.06, 0.40);
           float a2 = alpha * alpha;
           float dn = ndh * ndh * (a2 - 1.0) + 1.0;
           float D = a2 / (3.14159265 * dn * dn);
@@ -1060,15 +981,6 @@ export class Water {
           // 旧值在削峰后仍会把整片中景抬成一团灰白，光路反而糊掉。
           float wide = pow(ndh, 26.0) * 0.055;
           col += uSunColor * (spec + wide) * (0.35 + 0.65 * shadowMask);
-
-          // ---- 碎波反光：细碎亮点（不是一道道白划痕），随距离衰减 ----
-          // 噪声频率从 9.0 降到 5.4：亮点成组地落在波纹上，而不是碎成一层浮尘
-          if (uGlint > 0.001) {
-            float gFade = exp(-dist * 0.045);
-            float gn = vnoise(vWorldPos.xz * 5.4 + vec2(uTime * 1.2, -uTime * 0.95));
-            float glint = smoothstep(0.74, 0.97, gn) * gFade * uGlint;
-            col += uSunColor * glint * (0.05 + 0.14 * fresnel) * 0.6;
-          }
 
           // ================= 泡沫场 =================
           // 260 米外的泡沫早被雾吞掉了，肉眼看不见：整块跳过，
@@ -1098,7 +1010,7 @@ export class Water {
           // 破碎项只做很轻的明暗起伏，**不许把一条白沫切成一排短线**。
           float ridgeBreak = vnoise(vec2(dot(vWorldPos.xz, waveDir0) * 0.7 + uTime * 0.11,
                                          dot(vWorldPos.xz, wavePerp) * 1.1));
-          float crestFoam = smoothstep(0.42, 1.05, crestN * 0.95 + heightN * 0.72)
+          float crestFoam = smoothstep(mix(0.76, 0.42, min(uFoamStrength,1.0)), 1.05, crestN * 0.95 + heightN * 0.72)
                           * smoothstep(0.32, 0.78, ridgeNoise)
                           * mix(0.78, 1.0, smoothstep(0.2, 0.8, ridgeBreak));
           // 天气决定的翻白强度 + 距离收敛：远处只留雾，不再铺一层白噪点
@@ -1181,9 +1093,11 @@ export class Water {
 
           // ---- 气泡纹理：大小不一的气泡，明暗自然 ----
           float bubble = vnoise(vWorldPos.xz * 6.5 + vec2(uTime * 0.6, -uTime * 0.4));
-          if (uFoamDetail > 0.5) {
+          // 一个像素跨过整个噪声单元时退到均值，保留泡沫覆盖率，避免远处跳白点。
+          bubble = mix(bubble, 0.5, smoothstep(0.35, 1.0, foot * 6.5));
+          if (uFoamDetail > 0.5 && foot < 0.0625) {
             float fine = vnoise(vWorldPos.xz * 16.0 - vec2(uTime * 1.3, uTime * 0.9));
-            bubble = bubble * 0.66 + fine * 0.34;
+            bubble = mix(bubble, fine, 0.34 * (1.0 - smoothstep(0.35, 1.0, foot * 16.0)));
           }
           float grain = smoothstep(0.22, 0.80, bubble);
 
@@ -1212,6 +1126,13 @@ export class Water {
               float shore = texture2D(uShoreShadow, shoreUV).r;
               col *= 1.0 - shore * uShoreStrength;
             }
+          }
+
+          // 直接贴合波面，避免大体型 BOSS 的平面阴影被浪峰切开。
+          if (uBossShadow.w > 0.0) {
+            vec2 delta = (vWorldPos.xz - uBossShadow.xy) * uBossShadow.z;
+            float falloff = max(0.0, 1.0 - dot(delta, delta));
+            col *= 1.0 - uBossShadow.w * falloff * falloff;
           }
 
           // ---- 指数雾（远处融入天际线）----
@@ -1566,6 +1487,19 @@ export class Water {
     this.farSea.geometry = geo;
   }
 
+  setBossShadow(boss) {
+    const shadow = this.uniforms.uBossShadow.value;
+    if (!boss?.group?.visible || !boss.model || boss.dead) {
+      shadow.w = 0;
+      return;
+    }
+    const radius = Math.max(1, boss.def.radius || 5);
+    const height = (boss.hopY || 0) + (boss.liftY || 0) + (boss.diveSink || 0);
+    const opacity = 0.32 * (1 - THREE.MathUtils.smoothstep(height, 0, radius * 1.5));
+    const pos = boss.group.position;
+    shadow.set(pos.x, pos.z, 1 / (radius * 1.45), opacity);
+  }
+
   /** 画质档位降级：低画质只留 4 段尾迹、关掉细气泡噪声，中画质减到 7 段 */
   setQuality(q) {
     this.quality = q;
@@ -1587,11 +1521,13 @@ export class Water {
     // 具体数值交给 #applyWaterGrade：天气可以带自己的水体档（星空要比白天压得更狠），
     // 画质切换时按当前天气重新写一遍，不会被这里的默认值冲掉。
     this.#applyWaterGrade();
-    // 细节项：碎波反光、云影倒影、方向性波纹只在中/高画质开
+    // 细节项：碎波反光、方向性波纹只在中/高画质开
     const rich = q !== 'low';
     this.glintBase = rich ? 1 : 0;
     this.uniforms.uGlint.value = this.glintBase;
-    this.uniforms.uCloudAmt.value = rich ? 0.36 : 0;
+    // 程序化云影没有真实的云形状，只会在水面反射上糊出一层灰白斑；
+    // 云倒影统一交给天空 cubemap（烘图时已把云压到 18%），这里彻底关掉。
+    this.uniforms.uCloudAmt.value = 0;
     // 低画质：高光瓣加粗一档（细碎闪点在低分辨率下会抖成噪点），总强度收一点
     this.uniforms.uRough.value = rich ? 1 : 1.5;
     this.qSpec = rich ? 1 : 0.7;
@@ -1734,11 +1670,7 @@ export class Water {
     // 2026-11-18：晴天/星空/雪天的自然白头整体下调（旧值在晴天就撒一层白碎点）。
     // 暴风雨保留成片白浪（那是暴风雨该有的样子），但形状也按上面的新噪声走连续浪脊。
     // 船尾/船首泡沫**不走这个系数**，所以调这里不会削弱玩家尾迹。
-    // 2026-11-21 P0：晴天 0.10 → 0.25。旧值下晴天几乎没有自然白头，
-    // 船跑起来也看不出"水被搅动"，读起来像船在塑料板上滑。
-    // 风险是 11-18 调掉的中远景白碎点会回来（见上面那条注释），
-    // 所以这一档要用截图验收：中景若重新出现成片白噪点就退回 0.16。
-    const foamByWeather = { day: 0.25, dusk: 0.34, storm: 1.0, blizzard: 0.32, starry: 0.12 };
+    const foamByWeather = { day: 0.115, dusk: 0.17, storm: 1.0, blizzard: 0.26, starry: 0.08 };
     this.uniforms.uFoamStrength.value = foamByWeather[w.id]
       ?? Math.min(1.35, Math.max(0.3, 0.3 + (waveScale - 1) * 0.55));
     // 反射里的云色跟随天气（暴雨压暗，晴天发白），和天空云层同一套色
@@ -1876,11 +1808,27 @@ export class Water {
       hidden.push([o, o.visible]);
       o.visible = false;
     }
+    // 水面倒影只需要天空的整体亮度/色温，不需要把一朵朵云原样映下来：
+    // 云被波纹法线和 mip 模糊后会变成一块块白斑（用户反馈的“水面白色斑点”）。
+    // 烘图期间把两层云压到 18%，烘完立即还原 —— 天空穹顶本身完全不变。
+    const skyU = skyMesh?.material?.uniforms;
+    const cloudOpacity = skyU?.uCloudOpacity;
+    const cloudCirrus = skyU?.uCloudCirrus;
+    const prevCloudOpacity = cloudOpacity?.value;
+    const prevCloudCirrus = cloudCirrus?.value;
+    if (cloudOpacity) {
+      cloudOpacity.value = typeof prevCloudOpacity === 'number' ? prevCloudOpacity * 0.18 : 0.03;
+    }
+    if (cloudCirrus) {
+      cloudCirrus.value = typeof prevCloudCirrus === 'number' ? prevCloudCirrus * 0.18 : 0;
+    }
     try {
       this.#envCam.update(renderer, scene);
     } finally {
       // 必须 finally：中途抛错（显存/驱动）时若把 autoUpdate 留在 false，
       // 整局游戏的阴影就再也不更新了 —— 比烘不出倒影严重得多。
+      if (cloudOpacity && prevCloudOpacity !== undefined) cloudOpacity.value = prevCloudOpacity;
+      if (cloudCirrus && prevCloudCirrus !== undefined) cloudCirrus.value = prevCloudCirrus;
       for (const [o, v] of hidden) o.visible = v;
       renderer.shadowMap.autoUpdate = autoShadow;
       this.#envCam.layers.mask = prevLayers;
@@ -1948,6 +1896,7 @@ export class Water {
 
   /** 释放 GPU 资源：环境反射的 cubemap 是本类唯一持有的 render target */
   dispose() {
+    this.uniforms.uRipples.value.dispose();
     this.#propRefl?.dispose();
     this.#propRefl = null;
     this.uniforms.uPropRefl.value = null;

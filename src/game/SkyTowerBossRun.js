@@ -409,7 +409,8 @@ export class SkyTowerBossRun {
 
   #applyDamage(amount, fromId, kind) {
     if (!this.running || !this.boss || this.boss.dead) return;
-    const dealt = this.boss.applyDamage(amount);
+    // 破韧后的跪地阶段为全场共享的输出窗口，账本仍记录实际扣血。
+    const dealt = this.boss.applyDamage(this.boss.staggerTimer > 0 ? amount * 1.25 : amount);
     if (dealt <= 0) return;
     this.damageBy.set(fromId, (this.damageBy.get(fromId) || 0) + dealt);
     this._lastFlash = { id: fromId, dmg: dealt };
@@ -418,7 +419,7 @@ export class SkyTowerBossRun {
     // 命中要立刻补一份「完整」状态：以前这里只发 { dmg, bump }，没有 x/z/h/hp。
     // 客机把它当成一份位置快照塞进回放缓冲，插值出来就是 NaN —— 模型整块消失
     // 约 0.1 秒再被下一次 10Hz 全量状态救回来，正是"龙骑士受击闪一下"。
-    if (!this.solo) this.#sendState({ dmg: { [fromId]: dealt }, bump: 1 });
+    if (!this.solo) this.#sendState({ bump: 1 });
     if (this.boss.dead) this.#finish(true);
   }
 
@@ -485,6 +486,7 @@ export class SkyTowerBossRun {
       x: +b.pos.x.toFixed(2), z: +b.pos.z.toFixed(2),
       h: +b.heading.toFixed(3), hp: Math.max(0, b.hp),
       dead: !!b.dead, dmg: Object.fromEntries(this.damageBy),
+      vulnerable: b.staggerTimer > 0,
       flash: this._lastFlash,
       ...extra,
     });
@@ -497,6 +499,7 @@ export class SkyTowerBossRun {
     switch (e.t) {
       case 'towerBossState':
         if (!this.isHost && b) {
+          this.remoteVulnerable = e.vulnerable === true;
           // 位姿只用「完整」快照：缺 x/z 的增量包（老版本客户端 / 任何新加的
           // 精简消息）一律不许进回放缓冲，否则插值出 NaN、模型整块消失。
           const hasPose = Number.isFinite(e.x) && Number.isFinite(e.z);

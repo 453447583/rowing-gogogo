@@ -60,6 +60,16 @@ const TABS = [
         k: 'showFps', type: 'switch', label: '显示帧率',
         hint: '左上角实时显示 FPS，排查卡顿用',
       },
+      {
+        type: 'button', label: '集成显卡推荐', hint: '切换到低画质和 85% 渲染分辨率，可随时调回',
+        buttonText: '应用推荐',
+        onClick: () => {
+          settings.set('quality', 'low');
+          settings.set('renderScale', 0.85);
+          settings.set('autoQuality', true);
+          return '已应用集显推荐设置';
+        },
+      },
     ],
   },
   {
@@ -90,6 +100,7 @@ const TABS = [
         hint: '改名、说明、结算等对话框的整体缩放',
         fmt: (v) => `${Math.round(v * 100)}%`,
       },
+      { k: 'highContrast', type: 'switch', label: '高对比度界面', hint: '提高常用文字、边框与焦点状态的辨识度，立即生效' },
     ],
   },
   // 选关入口不在这个面板里：它挂在大厅「游戏设置」抽屉的底部（单人怪物模式）。
@@ -121,6 +132,17 @@ const TABS = [
       },
     ],
   },
+  {
+    id: 'items', name: '道具赛',
+    items: [
+      { k: 'itemWarningsAudio', type: 'switch', label: '道具来袭预警音', hint: '仅在危险道具可能命中自己时播放带方向感的预警音' },
+      { k: 'itemTextHints', type: 'switch', label: '道具文字反馈', hint: '控制自己船只上方的道具使用、拦截与受击飘字' },
+      { k: 'reduceItemFlash', type: 'switch', label: '关闭道具闪屏', hint: '关闭道具赛受击时的整屏闪光，保留场景中的命中特效' },
+    ],
+  },
+  { id: 'network', name: '联机', items: [
+    { k: 'showLatency', type: 'switch', label: '显示联机延迟', hint: '在线时显示往返延迟，连接中断时仍显示连接状态' },
+  ] },
   { id: 'keys', name: '键位', keys: true },
   { id: 'credits', name: '素材来源', credits: true },
 ];

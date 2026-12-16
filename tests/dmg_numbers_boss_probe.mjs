@@ -122,6 +122,8 @@ try {
       if (t1 !== t0) continue;
       try {
         await waitFor('typeof document.querySelector("#btn-solo")?.onclick === "function"', 40000, 'lobby ready');
+        // 账号门：与其余 E2E 探针同口径，dev 环境没有 /auth/session 后端，占位 token 不会被清掉。
+        await ev('localStorage.setItem("rr-account-token","probe-token")');
         await ev('document.querySelector("#btn-solo").click()');
         await waitFor('!document.querySelector("#lobby").classList.contains("hidden")', 30000, 'lobby');
         await ev('document.querySelector("#btn-lobby-mode").click()');

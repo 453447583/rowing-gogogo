@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createGLTFLoader } from '../game/gltfLoader.js';
+import { loadBoatModel as loadModel } from '../game/gltfLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { getBoat } from '../data/boats.js';
 import { measureModelBox } from '../game/modelBounds.js';
@@ -37,15 +37,7 @@ const DEMO_CYCLE = 2.0;
 const NITRO_SHOW_YAW = Math.PI * 0.62;
 const NITRO_SHOW_RATE = 2.2; // rad/s
 
-const modelCache = new Map();
-/** 共享模型缓存：选艇台、大厅展示台和缩略图共用同一份 GLB，避免重复下载解析 */
-export function loadModel(url) {
-  if (!modelCache.has(url)) {
-    const loader = createGLTFLoader();
-    modelCache.set(url, new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject)));
-  }
-  return modelCache.get(url);
-}
+export { loadModel };
 
 // 展示台上统一船长（世界单位）
 // 归一化目标长度：合并屏里展示台变宽变矮，3.5 太小（船只占屏面 1/3），提到 4.4
@@ -286,6 +278,8 @@ export class BoatShowcase {
     water.rotation.x = -Math.PI / 2;
     water.position.y = -0.02;
     water.renderOrder = 0;
+    this.dock = this.container.classList.contains('lobby-stage-canvas');
+    water.visible = !this.dock;
     this.scene.add(water);
     this.waterTex = tex;
 
@@ -297,6 +291,7 @@ export class BoatShowcase {
     pad.rotation.x = -Math.PI / 2;
     pad.position.y = 0.01;
     pad.renderOrder = 1;
+    pad.visible = !this.dock;
     this.scene.add(pad);
 
     // 魔法阵双环：环向条纹纹理沿 u 轴滚动，形成旋转流光
@@ -324,6 +319,7 @@ export class BoatShowcase {
       ring.rotation.x = -Math.PI / 2;
       ring.position.y = 0.02;
       ring.renderOrder = 2;
+      ring.visible = !this.dock;
       this.scene.add(ring);
       this.rings.push({ mesh: ring, tex: stripeTex, dir: i ? -1 : 1 });
     });
@@ -349,6 +345,7 @@ export class BoatShowcase {
         depthWrite: false, blending: THREE.AdditiveBlending,
       }),
     );
+    this.particles.visible = !this.dock;
     this.particles.renderOrder = 4;
     this.scene.add(this.particles);
 
@@ -364,6 +361,7 @@ export class BoatShowcase {
       );
       rip.rotation.x = -Math.PI / 2;
       rip.position.y = 0.03;
+      rip.visible = !this.dock;
       rip.renderOrder = 3;
       this.scene.add(rip);
       this.ripples.push({ mesh: rip, t0: -i * 1.75 });
@@ -772,7 +770,7 @@ export class BoatShowcase {
     const shakeY = Math.sin(t * 73 + 1.2) * 0.022 * env;
     this.camera.position.x = 4.6 + shakeX;
     this.camera.position.y = camBase * (1 - this.manual) + this.userCamY * this.manual + shakeY;
-    const fovTarget = 38 + 2.6 * env;
+    const fovTarget = (this.dock ? Math.max(35, 45 / Math.max(.6, this.camera.aspect)) : 38) + 2.6 * env;
     if (Math.abs(this.camera.fov - fovTarget) > 0.02) {
       this.camera.fov = fovTarget;
       this.camera.updateProjectionMatrix();

@@ -13,6 +13,7 @@ const MIME = {
   '.json': 'application/json',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.mp4': 'video/mp4',
   '.wasm': 'application/wasm',
   '.glb': 'model/gltf-binary',

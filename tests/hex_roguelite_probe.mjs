@@ -71,7 +71,9 @@ assert.equal(matchHexSynergies({ rules: [] }, null, []).length, 0, '空配置不
 console.log('② 10 条跨体系联动全部能被正确识别（规则 / 前缀 / 天气 / 危险物 / 场地 / 核心 / 遗物）');
 
 // ---------- ③ 加法字段 + 总倍率护栏 ----------
-for (const k of ['overload', 'detonate', 'reflectPct', 'comboStackPct', 'rewind', 'boxShield']) {
+for (const k of ['overload', 'detonatePct', 'reflectEvery', 'reflectFlat', 'comboStackPct',
+  'rewind', 'boxShield', 'bossHighHpBonus', 'stageShield', 'rageStackPct', 'rageMax',
+  'staggerFallback']) {
   assert.ok(HEX_ADD_KEYS.has(k), `${k} 是加法字段`);
 }
 const m = mergeMods(['overload'], HEX_CORES);
@@ -88,14 +90,14 @@ const plan = buildRunPlan(20261122, 6);
 assert.equal(plan.stages.length, 6, '生成 6 层计划');
 assert.equal(new Set(plan.stages.slice(0, 4).map((s) => s.bossId)).size, 4, '前 4 层四头 BOSS 各一次（5 头里取 4 头，不重复）');
 const dangers = plan.stages.slice(0, 4).map((s) => s.danger);
-// 2026-11-22：池子从 4 头扩到 5 头，前 4 层是「5 头环上的连续 4 头」，
-// 所以危险度是 [1..5] 的某个环状窗口（例：[5,1,2,3] / [3,4,5,1]），不再是 [1..4] 的旋转。
+// 池子扩到 6 头后，前 4 层仍是「当前 BOSS 池环上的连续 4 头」；
+// 窗口长度取实际池大小，避免以后加 BOSS 又踩死数字。
 const ringOk = (() => {
-  const N = 5;
-  return [0, 1, 2, 3, 4].some((k) => dangers
+  const N = HEX_BOSS_ORDER.length;
+  return Array.from({ length: N }, (_, k) => k).some((k) => dangers
     .every((v, i) => v === ((k + i) % N) + 1));
 })();
-assert.ok(ringOk, `前 4 层危险度是 5 头环上的连续窗口（实际 ${dangers}）`);
+assert.ok(ringOk, `前 4 层危险度是 ${HEX_BOSS_ORDER.length} 头环上的连续窗口（实际 ${dangers}）`);
 assert.equal(plan.stages[2].quiet, true, '第 3 层是静水层');
 assert.equal(plan.stages[2].hazards.length, 0, '静水层没有危险物');
 assert.ok(plan.stages[4].arena, '第 5 层有场地主题');
@@ -180,16 +182,17 @@ assert.ok(/const lastOfRun = this\.variant === 'hex'[\s\S]{0,140}if \(!lastOfRun
 assert.ok(/this\.endlessPendingPortal = true;/.test(bossSrc)
   && /if \(this\.endlessPendingPortal\)[\s\S]{0,220}portalMode = 'next'/.test(bossSrc),
   '选完卡由 endlessPendingPortal 触发出下一层的门');
-assert.ok(/hexCards: 1/.test(bossSrc) && /msg\.hexCards/.test(bossSrc),
+assert.ok(/hexCards:\s*this\.hexCardOffer\.cards/.test(bossSrc) && /msg\.hexCards/.test(bossSrc),
   '联机客机也跟着弹同一层的三选一（bossState 捎带 hexCards 标记，不用新协议）');
 console.log('④d 无尽顺序：先问继续/领奖 → 选了继续再选卡 → 选完卡才升去下一层的门');
 
 // ---------- ④e 新 BOSS（深渊传令官）必须真的进前 4 层（2026-11-22 用户要求） ----------
 // 以前 5 头里只有 4 头参与轮转，新 BOSS 要打到第 5 层才有 1/5 概率，常规 4 层局永远见不到。
-assert.equal(HEX_BOSS_ORDER.length, 5, 'BOSS 池是 5 头（新 BOSS 追加在池尾 = 危险评级 5 星）');
+assert.ok(HEX_BOSS_ORDER.length >= 5, 'BOSS 池至少 5 头（新 BOSS 追加在池尾 = 危险评级 5 星）');
 assert.ok(HEX_BOSS_ORDER.includes('abyss_herald'), '深渊传令官在轮转池里，不只是无尽池');
-assert.equal(HEX_BOSS_ORDER[HEX_BOSS_ORDER.length - 1], 'abyss_herald',
-  '新 BOSS 必须留在池尾（originStage / danger 靠 index+1 推，插在中间会把别家的星级顶乱）');
+assert.equal(HEX_BOSS_ORDER[4], 'abyss_herald', '传令官固定在第 5 位（危险评级 5 星）');
+assert.equal(HEX_BOSS_ORDER[HEX_BOSS_ORDER.length - 1], 'seraph_ascendant',
+  '圣天使必须留在池尾（originStage / danger 靠 index+1 推，插在中间会把别家的星级顶乱）');
 assert.deepEqual(HEX_ENDLESS_BOSSES, HEX_BOSS_ORDER, '无尽池与轮转池同一份');
 assert.equal(HEX_START_BOSS_SLOTS, 4, '开局轮转占前 4 层');
 {
@@ -208,8 +211,8 @@ assert.equal(HEX_START_BOSS_SLOTS, 4, '开局轮转占前 4 层');
       if (s.bossId === 'abyss_herald') assert.equal(s.danger, 5, '传令官危险评级 5 星');
     }
   }
-  assert.equal(all.size, 5, `80 局里 5 头 BOSS 都出现过（实际 ${[...all]}）`);
-  assert.equal(seenAtLayer1.size, 5, `第 1 层也能轮到 5 头里的任何一头（实际 ${[...seenAtLayer1]}）`);
+  assert.ok(all.size >= 5, `80 局里至少 5 头 BOSS 出现过（实际 ${[...all]}）`);
+  assert.ok(seenAtLayer1.size >= 5, `第 1 层也能轮到至少 5 头 BOSS（实际 ${[...seenAtLayer1]}）`);
   assert.ok(heraldFirst > 0, '80 局里至少有一局第 1 层就是深渊传令官');
 }
 // 技能池够抽：每头 BOSS 至少 HEX_SKILL_COUNT 个技能，否则该层技能会少于 5 个

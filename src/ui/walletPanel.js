@@ -8,6 +8,9 @@ import { accountPanel, clearAccountToken, getAccountToken } from './accountPanel
 import { AVATAR_ART } from './icons.js';
 import { DEFAULT_AVATAR_ID, FRAME_GEO, isCustomAvatar } from './avatars.js';
 import { badgeChips } from './badges.js';
+import { BADGE_PLACEHOLDER } from './glyphIconManifest.js';
+import { LobbyCharPreview } from './lobbyCharPreview.js';
+import { OrnamentPreview } from './OrnamentPreview.js';
 import * as UI from './ui.js';
 
 const CACHE_KEY = 'rr-wallet-cache';
@@ -39,6 +42,7 @@ export function styleFromEquip(equip = {}) {
     fx: equip.fx || '', fxColor: fx?.color || '',
     paint: equip.paint || '', paintColor: paint?.color || '',
     nitroFx: equip.nitroFx || '', badges,
+    ornament: equip.ornament || '', pose: equip.pose || '',
   };
 }
 
@@ -83,6 +87,11 @@ export class WalletPanel {
     this.onRename = () => {};
     this.onLuckyItem = () => {};
     this.getName = () => '';
+    // 右侧预览：穿搭 / 登场姿势（3D）
+    this.sideMode = 'fit';
+    this.charPreview = null;
+    this.ornPreview = null;
+    this.getCharacterId = () => '';
     // 头像编辑入口在右侧预览：主进程传 myAvatar，避免从 DOM 上猜 dataURL
     this.getAvatar = () => {
       const img = document.querySelector('#name-plate img, #lobby .lp-av img');
@@ -96,10 +105,12 @@ export class WalletPanel {
     this.ensureLink = opts.ensureLink || this.ensureLink;
     this.getSolo = opts.getSolo || this.getSolo;
     this.getName = opts.getName || this.getName;
+    this.getCharacterId = opts.getCharacterId || this.getCharacterId;
     this.getAvatar = opts.getAvatar || this.getAvatar;
     this.onRename = opts.onRename || this.onRename;
     this.onLuckyItem = opts.onLuckyItem || this.onLuckyItem;
     this.onAvatar = opts.onAvatar || this.onAvatar;
+    this.onAchievements = opts.onAchievements || this.onAchievements;
     this.root = document.getElementById('wallet-panel');
     if (!this.root) return this;
     this.root.innerHTML = `
@@ -109,12 +120,14 @@ export class WalletPanel {
             <span class="ws-logo" aria-hidden="true"></span>
             <div><b>激流小店</b><i data-ws="sub">积分跟着账号走，换电脑也不丢</i></div>
           </div>
+          <button class="ws-ach-tab" type="button" data-ws="ach" title="查看成就">成 就</button>
           <label class="ws-search">
             <input type="text" data-ws="q" autocomplete="off" spellcheck="false"
               placeholder="输入想找的道具名，比如 浪花框">
             <span>搜 索</span>
           </label>
           <div class="ws-bal"><span class="ws-gem" aria-hidden="true"></span><b data-ws="pts">0</b><i data-ws="balnote">积分</i></div>
+          <button class="ws-help" type="button" data-ws="help" title="怎么攒积分？" aria-label="怎么攒积分？">?</button>
           <button class="ws-x" type="button" data-ws="close" title="关闭（Esc）"></button>
         </header>
         <nav class="ws-nav" data-ws="nav"></nav>
@@ -122,8 +135,29 @@ export class WalletPanel {
         <div class="ws-main" data-ws="main"></div>
         <aside class="ws-side" data-ws="side"></aside>
         <footer class="ws-foot" data-ws="foot"></footer>
+        <div class="ws-helpbox" data-ws="helpbox" hidden>
+          <div class="ws-helpcard" role="dialog" aria-label="积分获取说明">
+            <header>
+              <b>积分怎么攒？</b>
+              <button type="button" data-ws="helpclose" aria-label="关闭">×</button>
+            </header>
+            <div class="ws-helpbody">
+              <p><b>竞速 / 道具 / 发射赛</b><span>真人完赛按名次发：第 1 名 120，第 2 名 80，第 3 名 50；第 4~10 名从 35 递减到 5（每人差 5）；第 10 名以后 10 分。</span></p>
+              <p><b>云端天梯</b><span>名次分与上面相同，另外只要爬到第 5 层及以上，再额外 +40。</span></p>
+              <p><b>海克斯</b><span>每通过一层 +10；同一次逃出 4 层及以上，额外 +30。</span></p>
+              <p><b>经典怪物</b><span>通关 +120，失败 0 分。</span></p>
+              <p class="ws-helpnote">只有真人完赛 / 通关才发分，中途退出、拖到超时都不算。每天最多获得 300 分（按服务器日期切日）。</p>
+            </div>
+          </div>
+        </div>
       </div>`;
     this.root.querySelector('[data-ws="close"]').onclick = () => this.close();
+    this.root.querySelector('[data-ws="help"]').onclick = () => this.#toggleHelp();
+    this.root.querySelector('[data-ws="helpclose"]').onclick = () => this.#toggleHelp(false);
+    // 点说明卡外的暗色区域也能关掉，别让玩家只能去找小叉
+    this.root.querySelector('[data-ws="helpbox"]').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) this.#toggleHelp(false);
+    });
     this.root.addEventListener('mousedown', (e) => { if (e.target === this.root) this.close(); });
 
     // 搜索只重绘中间那一块，不重建输入框（否则每敲一个字都失焦）
@@ -184,6 +218,14 @@ export class WalletPanel {
         this.#send('shopUnequip', { item: off.dataset.wsUnequip || '', slot: off.dataset.wsSlot });
         return;
       }
+      // 右侧预览室切换：穿搭 / 登场姿势（3D）
+      const sideMode = e.target.closest?.('[data-ws-sidemode]');
+      if (sideMode) {
+        this.sideMode = sideMode.dataset.wsSidemode === 'pose' ? 'pose' : 'fit';
+        audio.play('uiClick', { gap: 0 });
+        this.#renderSide();
+        return;
+      }
       const pick = e.target.closest?.('[data-ws-pick]');
       if (pick) {
         // 积分够但当前不能买：灰按钮点不动，玩家只能点卡片，这里补一句原因。
@@ -198,12 +240,18 @@ export class WalletPanel {
             : '还没连上服务器，进联机房间后即可购买');
         }
         this.picked = this.picked === pick.dataset.wsPick ? '' : pick.dataset.wsPick;
+        // 点姿势卡自动切到「姿势预览」，否则玩家买了动作也看不到它长什么样；
+        // 点挂件卡则切回「穿搭」，在右侧直接 3D 试穿
+        const pickedItem = SHOP_MAP[this.picked];
+        if (pickedItem?.type === 'pose') this.sideMode = 'pose';
+        else if (pickedItem?.type === 'ornament') this.sideMode = 'fit';
         audio.play('uiClick', { gap: 0 });
         this.#render();
         return;
       }
       // 穿搭预览里的头像 = 换头像入口；选择弹窗由 main.js 复用既有那套。
       if (e.target.closest?.('[data-ws-avatar]')) { this.onAvatar?.(); return; }
+      if (e.target.closest?.('[data-ws="ach"]')) { this.onAchievements?.(); return; }
       if (e.target.closest?.('[data-ws="rename"]')) { this.close(); this.onRename(); return; }
       if (e.target.closest?.('[data-ws="log"]')) { this.view = 'log'; this.picked = ''; this.#render(); return; }
       // 退出登录：token / 钱包缓存 / 昵称一起清掉，刷新后右上角如实显示「请登录」，
@@ -213,6 +261,7 @@ export class WalletPanel {
         this.data = null;
         try {
           localStorage.removeItem('rr-wallet-cache');
+          localStorage.removeItem('rr-ach-cache');
           localStorage.removeItem('rr-name');
         } catch { /* 隐私模式忽略 */ }
         location.reload();
@@ -276,7 +325,19 @@ export class WalletPanel {
   close() {
     if (!this.isOpen) return;
     this.root.classList.add('hidden');
+    // 商城关掉就停 3D 预览的渲染循环，别在后台白烧 GPU
+    this.charPreview?.pause();
+    this.ornPreview?.pause();
+    this.#toggleHelp(false);
     audio.play('uiClose', { gap: 0 });
+  }
+
+  /** 顶栏问号：展开 / 收起「积分怎么攒」说明卡 */
+  #toggleHelp(show) {
+    const box = this.root?.querySelector('[data-ws="helpbox"]');
+    if (!box) return;
+    const next = show == null ? box.hasAttribute('hidden') : !!show;
+    box.toggleAttribute('hidden', !next);
   }
 
   /** 头像在商城里改完：卡片里的框预览和右侧穿搭都要立刻跟上 */
@@ -418,10 +479,55 @@ export class WalletPanel {
     this.root.querySelector('[data-ws="nav"]').innerHTML = this.#navView();
     this.root.querySelector('[data-ws="tabs"]').innerHTML = this.#tabsView();
     this.#renderMain();
-    this.root.querySelector('[data-ws="side"]').innerHTML = this.#sideView();
+    this.#renderSide();
     this.root.querySelector('[data-ws="foot"]').innerHTML = this.#footView();
     const q = this.root.querySelector('[data-ws="q"]');
     if (q && q.value !== this.q) q.value = this.q;
+  }
+
+  #renderSide() {
+    const side = this.root?.querySelector('[data-ws="side"]');
+    if (!side) return;
+    side.innerHTML = this.#sideView();
+    this.#syncShopPose();
+    this.#syncShopOrnament();
+  }
+
+  /**
+   * 商城预览室里的 3D 角色：只在「姿势」页签下挂载，
+   * 复用大厅那套 LobbyCharPreview（同一角色 rig + 动作表）。
+   */
+  #syncShopPose() {
+    const stage = this.root?.querySelector('[data-ws="posestage"]');
+    if (!stage) {
+      this.charPreview?.pause();
+      return;
+    }
+    const picked = SHOP_MAP[this.picked];
+    const poseKey = picked?.type === 'pose' ? picked.key : (this.#equip().pose || '');
+    if (!this.charPreview) this.charPreview = new LobbyCharPreview();
+    // 每次重绘都会换一个新的容器：把已有 canvas 搬过去，别重建 WebGL 上下文
+    this.charPreview.attachStage(stage);
+    this.charPreview.setCharacter(this.getCharacterId());
+    this.charPreview.setPose(poseKey);
+    this.charPreview.resume();
+  }
+
+  /**
+   * 商城「试穿」的挂件 3D 预览：只有选中挂件卡时出现。
+   * 与游戏内共用同一份 GLB，GLB 带骨骼动画就循环第一段。
+   */
+  #syncShopOrnament() {
+    const stage = this.root?.querySelector('[data-ws="ornstage"]');
+    const picked = SHOP_MAP[this.picked];
+    if (!stage || picked?.type !== 'ornament') {
+      this.ornPreview?.pause();
+      return;
+    }
+    if (!this.ornPreview) this.ornPreview = new OrnamentPreview();
+    this.ornPreview.attachStage(stage);
+    this.ornPreview.setOrnament(picked.key);
+    this.ornPreview.resume();
   }
 
   /** 每页固定两行：桌面 4 列 × 2 行，窄屏 2 列 × 2 行。
@@ -469,6 +575,8 @@ export class WalletPanel {
       ['paint', '船体涂装', '#FF8C61', counts.paint || 0],
       ['badge', '徽章', '#B9A6F2', counts.badge || 0],
       ['nitroFx', '喷射尾焰', '#FF8C61', counts.nitroFx || 0],
+      ['ornament', '随船摆件', '#FFA9C9', counts.ornament || 0],
+      ['pose', '登场姿势', '#FFD166', counts.pose || 0],
       ['ticket', '道具券', '#B9A6F2', counts.ticket || 0],
     ];
     const ownedCount = SHOP_ITEMS.filter((it) => this.#owned(it.key) > 0).length;
@@ -601,7 +709,9 @@ export class WalletPanel {
     if (it.type === 'badge') {
       return it.img
         ? `<img class="ws-badgeimg" src="${esc(it.img)}" alt="${esc(it.name)}">`
-        : `<div class="ws-badgeart" style="--c:${c}">${esc(it.glyph || '★')}</div>`;
+        : BADGE_PLACEHOLDER
+          ? `<img class="ws-badgeimg" src="${BADGE_PLACEHOLDER}" alt="${esc(it.name)}">`
+          : `<div class="ws-badgeart" style="--c:${c}">${esc(it.glyph || '★')}</div>`;
     }
     if (it.type === 'title') {
       return it.img
@@ -613,6 +723,20 @@ export class WalletPanel {
       return it.img
         ? `<img class="ws-nimg" src="${esc(it.img)}" alt="${esc(it.name)}">`
         : `<div class="ws-nimg off"></div>`;
+    }
+    if (it.type === 'ornament') {
+      // 棒棒糖 / 冰雪奖杯用模型实渲的透明底卡面；没有图才退回色块 + 单字
+      return it.img
+        ? `<img class="ws-ornimg" src="${esc(it.img)}" alt="${esc(it.name)}">`
+        : BADGE_PLACEHOLDER
+          ? `<img class="ws-ornimg" src="${BADGE_PLACEHOLDER}" alt="${esc(it.name)}">`
+          : `<div class="ws-badgeart" style="--c:${c}">${esc(it.glyph || '饰')}</div>`;
+    }
+    if (it.type === 'pose') {
+      // 卡面 = 对应角色的静止模型实渲图；老缓存没有 img 时退回文字牌
+      return it.img
+        ? `<img class="ws-poseimg" src="${esc(it.img)}" alt="${esc(it.name)}">`
+        : `<div class="ws-tpill" style="color:${c}">${esc(it.name)}</div>`;
     }
     if (it.type === 'ticket') {
       const w = Math.round(size * 1.16);
@@ -685,6 +809,8 @@ export class WalletPanel {
     const fx = SHOP_MAP[picked?.type === 'fx' ? picked.key : equip.fx];
     const paint = SHOP_MAP[picked?.type === 'paint' ? picked.key : equip.paint];
     const jet = SHOP_MAP[picked?.type === 'nitroFx' ? picked.key : equip.nitroFx];
+    const orn = SHOP_MAP[picked?.type === 'ornament' ? picked.key : equip.ornament];
+    const pose = SHOP_MAP[picked?.type === 'pose' ? picked.key : equip.pose];
     const badges = (Array.isArray(equip.badges) ? equip.badges : []).map((k) => SHOP_MAP[k]).filter(Boolean);
     const tickets = this.#owned('hex_ticket');
     const support = this.#owned('hex_support');
@@ -717,10 +843,33 @@ export class WalletPanel {
         : `<button class="ws-act ws-a1" type="button" disabled>${can ? `还差 ${need.toLocaleString('en-US')} 积分` : '联机后才能兑换'}</button>`;
     }
 
+    const poseMode = this.sideMode === 'pose';
+    const ornMode = !poseMode && picked?.type === 'ornament';
     return `
       <div class="ws-panel">
-        <div class="ws-ph"><b>穿搭预览</b><span>${picked ? '试穿中' : '当前装备'}</span></div>
-        <div class="ws-stage">
+        <div class="ws-ph">
+          <b>${poseMode ? '登场姿势' : ornMode ? '挂件试穿' : '穿搭预览'}</b>
+          <div class="ws-side-tabs">
+            <button type="button" class="${poseMode ? '' : 'on'}" data-ws-sidemode="fit">穿搭</button>
+            <button type="button" class="${poseMode ? 'on' : ''}" data-ws-sidemode="pose">姿势</button>
+          </div>
+        </div>
+        <div class="ws-stage${poseMode || ornMode ? ' pose' : ''}">
+          ${poseMode ? `
+          <div class="ws-posebox">
+            <div class="ws-posestage" data-ws="posestage"></div>
+            <div class="ws-posecap">
+              <b>${esc(pose?.name || '角色默认庆祝动作')}</b>
+              <span>${pose ? '装备后开局登台时播放' : '还没有装备登场姿势'}</span>
+            </div>
+          </div>` : ornMode ? `
+          <div class="ws-posebox orn">
+            <div class="ws-posestage" data-ws="ornstage"></div>
+            <div class="ws-posecap">
+              <b>${esc(orn?.name || '随船摆件')}</b>
+              <span>${esc(orn?.desc || '装备后会出现在船尾驾驶位旁')}</span>
+            </div>
+          </div>` : `
           <div class="ws-plate">
             <!-- 同心三层：头像（里）→ 头像框（中）→ 名牌光效（外）。
                  框按素材镂空比放大，镂空＝头像直径；光效放大到比框外径再大一圈，
@@ -740,7 +889,7 @@ export class WalletPanel {
               ? `<img class="ws-ptitle-img" src="${esc(title.img)}" alt="${esc(title.name)}">`
               : '<i class="ws-plate-t off">未装备称号</i>'}
             ${jet?.img ? `<span class="ws-plate-jet"><img src="${esc(jet.img)}" alt="${esc(jet.name)}"></span>` : ''}
-          </div>
+          </div>`}
         </div>
         <div class="ws-tags">
           <div class="ws-tagline"><span>头像框</span><b>${esc(frame?.name || '未装备')}</b></div>
@@ -749,6 +898,8 @@ export class WalletPanel {
           <div class="ws-tagline"><span>涂 装</span><b>${lineImg(paint)}${esc(paint?.name || '未装备')}</b></div>
           <div class="ws-tagline"><span>徽 章</span><b>${badges.length ? badges.map((b) => `${lineImg(b)}${esc(b.name)}`).join(' / ') : '未装备'}</b></div>
           <div class="ws-tagline"><span>喷 射</span><b class="${jet ? '' : 'off'}">${esc(jet?.name || '未装备')}</b></div>
+          <div class="ws-tagline"><span>挂 件</span><b class="${orn ? '' : 'off'}">${lineImg(orn)}${esc(orn?.name || '未装备')}</b></div>
+          <div class="ws-tagline"><span>姿 势</span><b class="${pose ? '' : 'off'}">${esc(pose?.name || '未装备')}</b></div>
           <div class="ws-tagline"><span>道 具</span><b class="${ticketText ? '' : 'off'}">${ticketText || '无'}</b></div>
         </div>
         <div class="ws-acts">

@@ -275,6 +275,7 @@ export class SkyTowerShrinkRun {
       const prev = this.prev.get(id);
       this.prev.set(id, { x: px, z: pz });
       if (!prev || !count) continue;
+      if (Math.hypot(px, pz) > this.ringR || Math.hypot(prev.x, prev.z) > this.ringR) continue;
       const step = Math.hypot(px - prev.x, pz - prev.z);
       // 传送过滤：按船自己报的速度算"这一帧最多能走多远"（4 倍余量 + 2.5m），
       // 比写死阈值稳 —— 低帧率机器上一帧可能真走 6~7m（20m/s × 0.35s），

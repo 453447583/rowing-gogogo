@@ -12,13 +12,14 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import WebSocket from 'ws';
+import { ensureTestAccount, seedExpr } from './_account.mjs';
 
 const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const stamp = `${Date.now()}`;
 const profile = path.resolve(`D:/3dgame-tmp/browser/palace-${stamp}`);
 const port = 9680 + (Number(stamp.slice(-3)) % 100);
 const url = process.env.WB_URL || 'http://127.0.0.1:5173/';
-const outDir = path.resolve('shots/verify');
+const outDir = path.resolve(process.env.OUT_DIR || 'shots/verify');
 const mapId = process.env.MAP || 'palace';
 // 水下等级：默认拉满拍水下；UW=0 拍水面视角（改布景后确认没把水上画面搞坏）
 const uw = Number(process.env.UW ?? 1);
@@ -37,9 +38,9 @@ const cams = (process.env.CAMS || DEFAULT_CAMS.join(';'))
   });
 
 const child = spawn(edge, [
-  '--headless', '--no-sandbox', '--disable-gpu',
+  '--headless=new', '--no-sandbox', '--use-angle=d3d11', '--enable-gpu',
   `--remote-debugging-port=${port}`,
-  `--user-data-dir=${profile}`, '--window-size=1280,760', url,
+  `--user-data-dir=${profile}`, '--window-size=1280,760', 'about:blank',
 ], { stdio: 'ignore' });
 
 let ws; let seq = 0; const pending = new Map();
@@ -98,26 +99,39 @@ async function main() {
   // （连上再监听时，页面往往已经跑完了，加载期异常会被完全漏掉 —— 表现就是
   //  "某个按钮点了没反应"，却一条报错都看不到。）
   await cdp('Page.enable');
-  await cdp('Page.reload');
+  const token = await ensureTestAccount(process.env.AUTH_BASE || 'http://127.0.0.1:3000');
+  if (!token) console.log('WARN 测试账号获取失败，可能被账号门拦住');
+  else await cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: `try { ${seedExpr({ name: 'e2e探针', token })} } catch (e) {}`,
+  });
+  await cdp('Page.navigate', { url });
   await sleep(1200);
 
   const t0 = Date.now();
   // 必须等 main.js 整个模块图执行完（用 __audio 当哨兵）：
   // #btn-solo 是静态标签，页面一解析就存在，抢在它挂上 onclick 之前点等于没点。
   while (Date.now() - t0 < 40000) {
-    if ((await evaluate('!!window.__audio && !!document.querySelector("#btn-solo")')).result?.value) break;
+    if ((await evaluate('typeof document.querySelector("#btn-solo")?.onclick === "function"')).result?.value) break;
     await sleep(250);
   }
-  await evaluate('document.querySelector("#btn-solo")?.click(); 1');
+  await evaluate('document.querySelector("#btn-solo").click(); 1');
   await sleep(900);
   // 大厅改版后：单人 → 大厅 → 抽屉里选图 → 发车。
   // 选图卡片是 .lp-card[data-map]，不是选艇屏的 .map-card。
-  await evaluate('document.querySelector("#btn-lobby-map")?.click(); 1');
+  await evaluate('document.querySelector("#btn-lobby-map").click(); 1');
   const tPick = Date.now();
   while (Date.now() - tPick < 15000) {
     if ((await evaluate('!!document.querySelector(".lp-card[data-map]")')).result?.value) break;
     await sleep(200);
   }
+  const dbg = await evaluate(`(() => ({
+    url: location.href, token: 'skip',
+    lobbyHidden: document.querySelector('#lobby')?.classList.contains('hidden'),
+    drawerOpen: document.querySelector('#lobby-pick-drawer')?.classList.contains('open'),
+    cards: document.querySelectorAll('.lp-card[data-map]').length,
+    text: document.body.innerText.slice(0, 240),
+  }))()`);
+  console.log('DEBUG', JSON.stringify(dbg).slice(0, 1400));
   const picked = await evaluate(`(() => {
     const cards = [...document.querySelectorAll('.lp-card[data-map]')];
     const c = cards.find(x => x.dataset.map === ${JSON.stringify(mapId)});

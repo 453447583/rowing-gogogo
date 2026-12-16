@@ -226,6 +226,17 @@ export class SkyTowerDefense {
   }
 
   /** 把 walk/attack/die 三集骨骼动画拼到同一只怪上（同 BossMode.#loadMinionRig） */
+  preloadVisuals() {
+    if (!this.visualLoad) {
+      const urls = ['beast', 'penguin', 'blood', 'whale_shark'].flatMap((type) => {
+        const def = BOSS_MINIONS[type];
+        return [def.model, ...(def.clipModels || [])];
+      });
+      this.visualLoad = Promise.allSettled([...new Set(urls)].map(loadMonsterModel));
+    }
+    return this.visualLoad;
+  }
+
   async #loadRig(m) {
     const def = m.def;
     let gltf;
@@ -413,7 +424,13 @@ export class SkyTowerDefense {
       }
       return;
     }
-    m.hp -= dmg;
+    const dealt = Math.min(m.hp, dmg);
+    if (!(dealt > 0)) return;
+    if (ownerId && this.teamOf?.(ownerId)) {
+      m.contributors ??= new Map();
+      m.contributors.set(ownerId, (m.contributors.get(ownerId) || 0) + dealt);
+    }
+    m.hp -= dealt;
     this.#spawnDamage(Math.round(dmg), m.pos.x, this.deckY + 2.6, m.pos.z);
     if (m.hp <= 0) this.#kill(m, ownerId);
   }
@@ -430,6 +447,12 @@ export class SkyTowerDefense {
     const pts = D.POINTS[m.type] || 1;
     if (ownerId) {
       this.kills.set(ownerId, (this.kills.get(ownerId) || 0) + pts);
+      const team = this.teamOf?.(ownerId);
+      for (const [id, damage] of m.contributors || []) {
+        if (id !== ownerId && team && this.teamOf(id) === team && damage >= m.maxHp * .2) {
+          this.onEvent({ type: 'assist', id, monster: m.type });
+        }
+      }
       this.onScore(ownerId, pts, 'kill');
     }
     this.onEvent({ type: 'kill', id: ownerId, pts, monster: m.type });

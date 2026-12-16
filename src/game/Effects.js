@@ -159,11 +159,32 @@ Object.assign(FX_DEFS, {
 });
 
 // 2026-12-02 第六关「圣翼裁决者」：补上素材包里一直没接进游戏的三段 Effekseer。
-// 目录没有 fxres.json，按原文件名直连加载；加载失败只会禁用这几段，不影响其它特效。
 Object.assign(FX_DEFS, {
-  fxLightningStrike: { url: '/effects/LightningStrike/LightningStrike.efkefc', scale: 0.5 }, // 天雷落地（圣痕引爆）
-  fxMagicWater:      { url: '/effects/MagicWater/MagicWater.efkefc', scale: 0.5 },           // 水面法阵（圣光回廊）
-  fxMagicArea:       { url: '/effects/MagicArea/MagicArea.efkefc', scale: 0.5 },             // 地面法阵（圣印·天锁）
+  fxMagicWater: { url: '/effects/MagicWater/MagicWater.efkefc', scale: 0.5, hashedPng: true },
+  fxMagicArea: { url: '/effects/MagicArea/MagicArea.efkefc', scale: 0.5, hashedPng: true },
+});
+
+// 2026-12-08 前三关 BOSS 机制专用：从素材库里挑出此前完全没进过游戏的包，
+// 只负责「机制起手 / 爆发」的一层演出，预警圈仍沿用项目统一的红环贴地环。
+Object.assign(FX_DEFS, {
+  fxMeteo1:     FX_PACK('M_Meteo1', 0.45),      // 熔岩潮汐：外圈熔岩翻涌
+  fxShockwave:  FX_PACK('A_Shockwave', 0.5),    // 潮汐 / 热浪的冲击波前
+  fxSalamander: FX_PACK('M_Salamander11', 0.45),// 焚海热浪：整场热浪翻卷
+  fxSnowstorm:  FX_PACK('S1_Snowstorm', 0.4),   // 焚海热浪：安全冷却柱的冰雾
+  fxThunder3:   FX_PACK('M_Thunder3', 0.45),    // 雷狱磁场：柱状落雷
+  fxTornade:    FX_PACK('N_MagicTornade', 0.4), // 雷狱磁场：电场漩涡
+});
+
+// 2026-12-08 第 4~6 关 BOSS 机制 / 连招专用：
+// 全部是素材库里此前一次都没进过游戏的包（A_CureAura2 / T2_Blow1 / M_Holy2 /
+// M_Magic1Holy / A_Light1 / M_GohlemShield），每关挑 2 段接进机制起手与连招。
+Object.assign(FX_DEFS, {
+  fxCureAura2:  FX_PACK('A_CureAura2', 0.5),   // 第四关：血雾光环（实例染成暗红）
+  fxBlow1:      FX_PACK('T2_Blow1', 0.45),     // 第四关：裂魂连斩的血色爆点
+  fxHoly2:      FX_PACK('M_Holy2', 0.5),       // 第五关：堕翼禁言的圣光穹顶
+  fxMagic1Holy: FX_PACK('M_Magic1Holy', 0.45), // 第五关：裁决连斩的圣光法阵
+  fxLight1:     FX_PACK('A_Light1', 0.5),      // 第六关：圣阳灼世的刺目白光
+  fxGohlemShield: FX_PACK('M_GohlemShield', 0.5), // 第六关：圣阳阴影柱的金色护罩
 });
 
 // 小怪技能：同一批官方素材按小怪体量（1.5~4m）重新定标。
@@ -175,7 +196,7 @@ Object.assign(FX_DEFS, {
   minionClaw:    { url: '/effects/EffectMaterials/ef_parts_hit02.efkefc', scale: 0.3 }, // 蟹钳爪痕
   minionBoltFly: { url: '/effects/EffectMaterials/ef_lightning02.efkefc', scale: 0.14 },// 放电弹体（电流束）
   minionBoltHit: { url: '/effects/EffectMaterials/ef_lightning03.efkefc', scale: 0.2 }, // 放电命中（连锁光柱）
-  minionWaterSplash: { url: '/effects/M_WaterImpact/M_WaterImpact.efkefc', scale: 0.24 },// 撕咬/钳击水面爆点
+  minionWaterSplash: FX_PACK('M_WaterImpact', 0.24),
 });
 
 // 2026-11-13 怪物模式新增道具的专属特效。
@@ -203,6 +224,87 @@ Object.assign(FX_DEFS, {
   fxHolySandstorm: FX_PACK('P1_HolySandstorm', 0.5), // 金色沙暴柱（罩住第一名）
   fxGateOfCalve:   FX_PACK('P2_GateOfCalve', 0.4),   // 紫金传送门（逆流之门两端）
   fxSwordStorm:    FX_PACK('P2_SwordStorm', 0.36),   // 环形剑刃风暴（跟随施放者）
+});
+
+// 2026-12-06 角色战斗特效：从 CC-0 素材包批量导出。
+// 注意：char* 全部是「按需预载」——开局 #loadAll 会跳过，进入 BOSS 角色战时
+// 由 BossMode 按参战职业调用 fx.preload([...]) 再加载，船战模式不背这部分内存。
+Object.assign(FX_DEFS, {
+  // 大剑挥砍
+  charSlash2:  FX_PACK('T2_Sword2', 0.4),
+  charSlash3:  FX_PACK('T2_Sword3', 0.4),
+  charSlash7:  FX_PACK('T1_Sword7', 0.4),
+  charSlash12: FX_PACK('T1_Sword12', 0.4),
+  charS1Sword: FX_PACK('S1_Sword', 0.4),
+  // 大剑武器光圈（多层叠加，保留素材原色）
+  charHalo:        FX_PACK('A_Halo', 0.4),
+  charHalo2:       FX_PACK('A_Halo2', 0.4),
+  charRadial:      FX_PACK('A_Radial', 0.4),
+  charHozyo:       FX_PACK('T1_Hozyo1', 0.4),
+  charS1MagmaAura: FX_PACK('S1_MagmaAura', 0.4),
+  // 弓箭射击
+  charArrow1: FX_PACK('T1_Arrow1', 0.4),
+  charArrow2: FX_PACK('T1_Arrow2', 0.4),
+  charSpear2: FX_PACK('T2_Spear2', 0.4),
+  charLance3: FX_PACK('M_Lance3', 0.4),
+  // 药师治疗
+  charCure1:      FX_PACK('T1_Cure1', 0.4),
+  charCure3:      FX_PACK('T1_Cure3', 0.4),
+  charCure5:      FX_PACK('T1_Cure5', 0.4),
+  charMagicHeal:  FX_PACK('N_MagicHeal1', 0.4),
+  charHealPotion: FX_PACK('N_HealPotion1', 0.4),
+  // 术士攻击魔法
+  charFire1:      FX_PACK('T1_Fire1', 0.4),
+  charFire5:      FX_PACK('T1_Fire5', 0.4),
+  charDark1:      FX_PACK('T1_Dark1', 0.4),
+  charMagicFire:  FX_PACK('N_MagicFire1', 0.4),
+  charMagic2Fire: FX_PACK('M_Magic2Fire', 0.4),
+});
+
+// 2026-12-06 药师/术士武器光圈（用户从预览图第 2/4/6/8/9 与第 2/3 个中选定）。
+Object.assign(FX_DEFS, {
+  // 药师：金色底座环 + 蓝色环绕光球；A_Hozyo3/A_CureAura4/A_Hozyo5 用于治疗与大招
+  charCure7:      FX_PACK('A_Cure7', 0.4),
+  charMagicLight: FX_PACK('N_MagicLight', 0.4),
+  charHozyo3:     FX_PACK('A_Hozyo3', 0.4),
+  charCureAura4:  FX_PACK('A_CureAura4', 0.4),
+  charHozyo5:     FX_PACK('A_Hozyo5', 0.4),
+  // 术士：血红五芒星 + 紫暗光球（模型就位后由 attachWarlockAura 使用）
+  charMagicOrbit2: FX_PACK('T1_Magic2', 0.4),
+  charDarkAura:    FX_PACK('T1_Dark2', 0.4),
+});
+
+// 2026-12-14 第五角色「磐盾」专用：只登记素材库里 BOSS 与其余角色都没用过的两段。
+// N_MagicShield 是白色半球护盾（后段才显形），N_MagicHeal2 是金色符文阵 + 光柱；
+// 无 fxres.json 以外的哈希贴图问题，走 FX_PACK 正常加载。
+Object.assign(FX_DEFS, {
+  charShieldDome: FX_PACK('N_MagicShield', 0.42), // 护盾半球（盾击 / 铁壁 / 大招罩）
+  charGuardRune:  FX_PACK('N_MagicHeal2', 0.42),  // 金色守护符文阵 + 光柱（震地 / 守护号令）
+});
+
+// 2026-12-06 大招候选：第一批 8 个 + 第二批 11 个，按「演出时刻」分配。
+Object.assign(FX_DEFS, {
+  // 第一批（09 图）
+  charBlow6:       FX_PACK('T2_Blow6', 0.5),   // 火焰斩击
+  charBlow15:      FX_PACK('T1_Blow15', 0.5),  // 红色大爆发（F 汇聚点）
+  charLight4:      FX_PACK('T1_Light4', 0.5),   // 彩色烟花（胜利/击杀）
+  charGohlem5:     FX_PACK('M_Gohlem5', 0.5),  // 金色符阵召唤
+  charSylph15:     FX_PACK('M_Sylph15', 0.5),  // 金色龙卷
+  charUndine5:     FX_PACK('M_Undine5', 0.5),  // 水柱（F 光束）
+  charFlame:       FX_PACK('P1_Flame', 0.5),   // 火球
+  charPhantasmMeteorSingle: FX_PACK('P1_PhantasmMeteorSingle', 0.5), // 阶段转换闪光
+  // 第二批（10 图）
+  charUltBlow1:  FX_PACK('T1_Blow1', 0.5),
+  charUltBlow3:  FX_PACK('T1_Blow3', 0.5),   // 金色圣光爆发
+  charUltBlow5:  FX_PACK('T1_Blow5', 0.5),
+  charUltBlow7:  FX_PACK('T1_Blow7', 0.5),   // 粉红星爆
+  charUltBlow9:  FX_PACK('T1_Blow9', 0.5),   // 白闪烟尘
+  charUltBlow11: FX_PACK('T1_Blow11', 0.5),  // 白橙大爆炸
+  charUltBlow13: FX_PACK('T1_Blow13', 0.5),
+  charUltBlow3B: FX_PACK('T2_Blow3', 0.5),   // 蓝色能量束
+  charUltBlow5B: FX_PACK('T2_Blow5', 0.5),   // 蓝红双色放射
+  charUltThunder1: FX_PACK('M_Thunder1', 0.5), // 金色雷环
+  charUltThunder2: FX_PACK('M_Thunder2', 0.5), // 紫雷爆发
 });
 // 巨鲸鲨吐泡泡没有新增素材：泡泡本体是 three.js 的菲涅尔球（位置要逐帧控，efk 追不上），
 // 只有「嘴里那口气」和「破裂」两下借现成的 M_Magic1Water 蓝水环（fxMagic1Water），
@@ -249,6 +351,10 @@ export class Effects {
     // 之后每次 ctx.play 都抛 "null function or function signature mismatch"，直接卡死主循环。
     // 这里给单个特效做"一次失败即拉黑"，并把整层 FX 调用包在 try 里，保证游戏逻辑不受牵连。
     this.brokenFx = new Set();
+    // 角色特效是「按需预载」：ctx/WASM 还没就绪时先把名字排队，init 完再补载。
+    this.preloadQueue = [];
+    // 挂载型特效（武器光圈）如果比素材先到，先记住，加载完立刻补播，避免永久缺失。
+    this.pendingAttached = new Map();
   }
 
   /**
@@ -271,6 +377,10 @@ export class Effects {
       // 快速渲染模式：跳过状态回读（每帧后需 renderer.resetState()）
       this.ctx.setRestorationOfStatesFlag(false);
       this.#loadAll(names);
+      // BossMode 可能在 WASM 还没就绪时就调用了 preload，这里补载排队项。
+      const queued = this.preloadQueue;
+      this.preloadQueue = [];
+      for (const name of queued) this.#loadOne(name, FX_DEFS[name]);
     }, () => {
       console.warn('[fx] Effekseer WASM 加载失败，特效已禁用');
       this.failed = true;
@@ -281,37 +391,73 @@ export class Effects {
     const allow = names ? new Set(names) : null;
     for (const [name, def] of Object.entries(FX_DEFS)) {
       if (allow && !allow.has(name)) continue;
-      const onError = (reason, path) => {
-        console.warn('[fx] 特效加载失败:', name, reason, path);
-        this.effects[name] = null;
-      };
-      if (!def.fxres) {
-        this.effects[name] = this.ctx.loadEffect(def.url, def.scale, null, onError);
-        continue;
-      }
-      // fx-projects 素材：先取同目录 fxres.json（哈希名 → 实际文件名）再加载。
-      // 音频统一指向静音占位：工程引用的 wav 不在素材包里，缺一整个特效都会加载失败。
-      const dir = def.url.slice(0, def.url.lastIndexOf('/') + 1);
-      fetch(def.fxres)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null)
-        .then((manifest) => {
-          if (this.disposed || !this.ctx) return;
-          const map = (manifest && manifest.res) || {};
-          const redirect = (p) => {
-            const base = p.split('/').pop();
-            const lower = base.toLowerCase();
-            if (/\.(wav|ogg|mp3)$/.test(lower)) return '/effects/_silence.wav';
-            if (map[base]) return dir + map[base];
-            return dir + (lower.endsWith('.png') ? base : `${base}.png`);
-          };
-          this.effects[name] = this.ctx.loadEffect(def.url, def.scale, null, onError, redirect);
-        });
+      // char* 是角色战专用素材：船战/大厅不加载，等 BossMode 按职业 preload。
+      if (!allow && name.startsWith('char')) continue;
+      this.#loadOne(name, def);
     }
   }
 
-  /** 一次性播放（scale 可选：BOSS 级技能需要放大才看得见） */
-  play(name, x, y, z, scale = null) {
+  /** 按名字预载角色特效（重复调用/已加载都会安全跳过）。 */
+  preload(names = []) {
+    for (const name of names) {
+      const def = FX_DEFS[name];
+      if (!def) continue;
+      if (!this.ctx) { this.preloadQueue.push(name); continue; }
+      this.#loadOne(name, def);
+    }
+  }
+
+  #loadOne(name, def) {
+    if (!def || name in this.effects) return;
+    if (!this.ctx) { this.preloadQueue.push(name); return; }
+    const onError = (reason, path) => {
+      console.warn('[fx] 特效加载失败:', name, reason, path);
+      this.effects[name] = null;
+      // 加载失败就别再等这个素材，清掉排队中的挂载请求。
+      for (const [key, p] of this.pendingAttached) {
+        if (p.name === name) this.pendingAttached.delete(key);
+      }
+    };
+    if (!def.fxres) {
+      const redirect = def.hashedPng
+        ? (path) => def.url.slice(0, def.url.lastIndexOf('/') + 1) + path.split('/').pop().replace(/^([a-f0-9]{32}-[a-f0-9]{8})$/i, '$1.png')
+        : undefined;
+      this.effects[name] = this.ctx.loadEffect(def.url, def.scale, null, onError, redirect);
+      this.#flushPending(name);
+      return;
+    }
+    // fx-projects 素材：先取同目录 fxres.json（哈希名 → 实际文件名）再加载。
+    // 音频统一指向静音占位：工程引用的 wav 不在素材包里，缺一整个特效都会加载失败。
+    const dir = def.url.slice(0, def.url.lastIndexOf('/') + 1);
+    fetch(def.fxres)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((manifest) => {
+        if (this.disposed || !this.ctx) return;
+        const map = (manifest && manifest.res) || {};
+        const redirect = (p) => {
+          const base = p.split('/').pop();
+          const lower = base.toLowerCase();
+          if (/\.(wav|ogg|mp3)$/.test(lower)) return '/effects/_silence.wav';
+          if (map[base]) return dir + map[base];
+          return dir + (lower.endsWith('.png') ? base : `${base}.png`);
+        };
+        this.effects[name] = this.ctx.loadEffect(def.url, def.scale, null, onError, redirect);
+        this.#flushPending(name);
+      });
+  }
+
+  /** 素材加载完成后，补播在等待期间登记的挂在武器/角色上的光圈。 */
+  #flushPending(name) {
+    for (const [key, p] of this.pendingAttached) {
+      if (p.name !== name) continue;
+      this.pendingAttached.delete(key);
+      this.playAttached(key, p.name, p.follow, p.opts);
+    }
+  }
+
+  /** 一次性播放（scale、color 可选；color 为大招实例染色，不改素材默认色） */
+  play(name, x, y, z, scale = null, color = null) {
     if (DISABLED_FX.has(name)) return null;
     const effect = this.effects[name];
     if (!this.ctx || !effect || this.brokenFx.has(name)) return null;
@@ -319,6 +465,10 @@ export class Effects {
       const handle = this.ctx.play(effect, x, y, z);
       if (handle) {
         if (scale != null && handle.setScale) handle.setScale(scale, scale, scale);
+        if (Number.isFinite(color) && handle.setAllColor) {
+          const c = effectColorValue(color);
+          if (c) handle.setAllColor(c.r, c.g, c.b, c.a);
+        }
         this.transient.push(handle);
         while (this.transient.length > this.maxTransient) {
           const stale = this.transient.shift();
@@ -343,7 +493,14 @@ export class Effects {
    */
   playAttached(key, name, follow, opts = {}) {
     if (DISABLED_FX.has(name)) return;
-    if (!this.ctx || !this.effects[name] || this.brokenFx.has(name)) return;
+    if (!this.ctx || !this.effects[name]) {
+      // 只有常驻光圈（life=0）值得等：战斗一次性特效应立刻出，不能延后到素材加载完。
+      if (opts.life === 0 && !this.brokenFx.has(name)) {
+        this.pendingAttached.set(key, { name, follow, opts });
+      }
+      return;
+    }
+    if (this.brokenFx.has(name)) return;
     this.stopAttached(key);
     const effect = this.effects[name];
     let handle;
@@ -370,6 +527,13 @@ export class Effects {
     this.attached.set(key, {
       handles: [handle], effect, follow, life: opts.life || 0, rot: opts.rot || null,
       scale: opts.scale ?? null, loop: opts.loop === true, color: opts.color ?? null,
+      // 收缩汇聚：实例 scale 随剩余生命从 shrinkFrom 倍递减到 shrinkTo 倍。
+      // Effekseer 素材本身不支持倒放，"从大收到小"是唯一能读出"向内聚拢"的办法。
+      // 用于团队大招蓄力（原本是展开的球/环，倒过来读成聚能）。
+      shrink: opts.shrink === true,
+      shrinkFrom: Number.isFinite(opts.shrinkFrom) ? opts.shrinkFrom : 1.6,
+      shrinkTo: Number.isFinite(opts.shrinkTo) ? opts.shrinkTo : 0.15,
+      totalLife: opts.life || 0,
       // 拖尾模式：每一发在出生点"定住"，船开走后在身后留一串，看起来就是从
       // 喷口连续喷射出去的尾焰（否则永远只有喷口处一颗光球，像挂着个球）。
       trail: opts.trail === true,
@@ -408,6 +572,7 @@ export class Effects {
   }
 
   stopAttached(key) {
+    this.pendingAttached.delete(key);
     const a = this.attached.get(key);
     if (!a) return;
     const list = a.handles ?? (a.handle ? [a.handle] : []);
@@ -470,6 +635,13 @@ export class Effects {
         this.#placeHandle(a.handles[a.handles.length - 1], a);
         continue;
       }
+      // 收缩汇聚的当前倍率：life 从 totalLife → 0，倍率从 shrinkFrom → shrinkTo。
+      // 放在 handle 循环外，一帧算一次，所有实例共用。
+      let shrinkK = 1;
+      if (a.shrink && a.totalLife > 0) {
+        const t = Math.max(0, Math.min(1, a.life / a.totalLife));
+        shrinkK = a.shrinkTo + (a.shrinkFrom - a.shrinkTo) * t;
+      }
       try {
         const p = a.follow();
         const r = a.rot ? a.rot() : null;
@@ -477,7 +649,7 @@ export class Effects {
           handle.setLocation(p.x, p.y, p.z);
           if (a.scale != null && handle.setScale) {
             const s = effectScaleValue(a.scale);
-            handle.setScale(s.x, s.y, s.z);
+            handle.setScale(s.x * shrinkK, s.y * shrinkK, s.z * shrinkK);
           }
           const c = effectColorValue(a.color);
           if (c && handle.setAllColor) handle.setAllColor(c.r, c.g, c.b, c.a);

@@ -13,8 +13,31 @@
 // 这样 Environment#updatePalace 只需要多调一个函数，不用把动画散进 900 行的建场代码里。
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { createGLTFLoader } from './gltfLoader.js';
 
 const SEABED = -14;
+const CLAM_URL = '/models/props/giant_clam.glb';
+const WRECK_URL = '/models/shipwreck.glb';
+const VOLCANO_URL = '/models/props/undersea_volcano.glb';
+// canyon/arch.glb 实际是 2.07×9.9×16.1 的窄深模型，fitGlb(52,26) 后会变成 52m 长灰墙。
+// 换成 Blender 生成的带石纹水下拱桥：44×26.25×3.8m，竖直轴已按 glTF Y-up 导出。
+const BRIDGE_URL = '/models/props/stone_arch_undersea.glb';
+
+/** 与 Environment#fitStaticGlb 同口径：按横向/纵向目标缩放，并把底面贴到 bottomY */
+function fitGlb(root, width, height, bottomY = 0) {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const sx = width / (Math.max(size.x, size.z) || 1);
+  const sy = height / (size.y || 1);
+  root.scale.set(sx, sy, sx);
+  root.updateMatrixWorld(true);
+  const fitted = new THREE.Box3().setFromObject(root);
+  root.position.x -= (fitted.min.x + fitted.max.x) * 0.5;
+  root.position.z -= (fitted.min.z + fitted.max.z) * 0.5;
+  root.position.y += bottomY - fitted.min.y;
+  return root;
+}
 
 /** 把 x 轴朝向的鱼身拼成单个几何体，整条鲨鱼只占 1 次 draw call */
 function fishGeometry(len, opts = {}) {
@@ -216,231 +239,85 @@ export function buildPalaceUndersea({ group, rng, seabedY, gateWidth = 12 }) {
     life.fishTails = tails;
   }
 
-  // ============ 4. 发光巨蚌：张合的两片壳 + 中间一颗亮珍珠 ============
+  // ============ 4. 发光巨蚌：Blender 导出的 giant_clam.glb，只保留开合动画 ============
   {
-    const N = 5;
-    const shellGeo = new THREE.SphereGeometry(2.4, 12, 7, 0, Math.PI * 2, 0, Math.PI * 0.5);
-    const shellMat = new THREE.MeshStandardMaterial({
-      color: 0xe8d3b4, roughness: 0.62, flatShading: true,
-      emissive: 0x4a3a5c, emissiveIntensity: 0.3, side: THREE.DoubleSide,
-    });
-    const pearlGeo = new THREE.SphereGeometry(0.62, 12, 10);
-    const pearlMat = new THREE.MeshStandardMaterial({
-      color: 0xfff4d6, emissive: 0xffd98a, emissiveIntensity: 2.2, roughness: 0.15,
-    });
     const spots = [[138, 108], [-134, -86], [66, 146], [-96, -122], [12, 122]];
-    for (let i = 0; i < N; i++) {
-      const [x, z] = spots[Math.floor(i % spots.length)];
-      const g = new THREE.Group();
-      const lower = new THREE.Mesh(shellGeo, shellMat);
-      lower.rotation.x = Math.PI;           // 下半壳朝上开口
-      const upper = new THREE.Mesh(shellGeo, shellMat);
-      const pearl = new THREE.Mesh(pearlGeo, pearlMat);
-      pearl.position.y = 0.5;
-      g.add(lower, upper, pearl);
-      g.position.set(x + (rng() - 0.5) * 10, seabedY(x, z) + 0.7, z + (rng() - 0.5) * 10);
-      g.rotation.y = rng() * 6.28;
-      const s = 1.5 + rng() * 1.1;
-      g.scale.setScalar(s);
-      life.group.add(g);
-      life.clams.push({ group: g, upper, phase: rng() * 6.28, rate: 0.35 + rng() * 0.3 });
-    }
-  }
-
-  // ============ 5. 海藻：成片的细长叶片，随水流整体轻摆 ============
-  // 用 InstancedMesh 一次出 72 片；摆动实现成"整片绕根部小角度偏航"，
-  // 不做顶点弯曲（那要自定义 shader），远看已经够像水草在动。
-  {
-    const bladeGeo = new THREE.PlaneGeometry(1.5, 9, 1, 4);
-    bladeGeo.translate(0, 4.5, 0);       // 原点移到根部，方便绕根旋转
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0x2f8f6a, roughness: 0.95, flatShading: true,
-      side: THREE.DoubleSide, emissive: 0x0a2b22, emissiveIntensity: 0.5,
-    });
-    const matB = mat.clone();
-    matB.color.setHex(0x4fae7e);
-    const N = 36;
-    const beds = [
-      { cx: 146, cz: 116, r: 22 }, { cx: -120, cz: -74, r: 20 },
-      { cx: 28, cz: 134, r: 24 }, { cx: -60, cz: -128, r: 18 },
-    ];
-    for (const [mi, m] of [mat, matB].entries()) {
-      const inst = new THREE.InstancedMesh(bladeGeo, m, N);
-      inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      inst.frustumCulled = false;
-      inst.visible = false;
-      const dummy = new THREE.Object3D();
-      for (let i = 0; i < N; i++) {
-        const bed = beds[(i + mi) % beds.length];
-        const a = rng() * Math.PI * 2;
-        const rr = Math.sqrt(rng()) * bed.r;
-        const x = bed.cx + Math.cos(a) * rr;
-        const z = bed.cz + Math.sin(a) * rr;
-        life.kelp.push({
-          inst, index: i,
-          x, z, y: seabedY(x, z),
-          h: 0.7 + rng() * 0.9,
-          lean: (rng() - 0.5) * 0.35,
-          yaw: rng() * 6.28,
-          phase: rng() * 6.28,
-        });
+    createGLTFLoader().load(CLAM_URL, (g) => {
+      for (const [x, z] of spots) {
+        const root = g.scene.clone(true);
+        const s = 1.5 + rng() * 1.1;
+        fitGlb(root, 5.2 * s, 2.2 * s, 0);
+        const group = new THREE.Group();
+        group.add(root);
+        group.position.set(
+          x + (rng() - 0.5) * 10,
+          seabedY(x, z) + 0.5,
+          z + (rng() - 0.5) * 10,
+        );
+        group.rotation.y = rng() * 6.28;
+        const upper = root.getObjectByName('RR_ShellUpper');
+        life.group.add(group);
+        life.clams.push({ group, upper, phase: rng() * 6.28, rate: 0.35 + rng() * 0.3 });
       }
-      life.group.add(inst);
-    }
+    }, undefined, (err) => console.warn('giant_clam 加载失败', err));
   }
 
-  // ============ 6. 复古沉船：断成两截的木质船体 + 断桅 ============
-  {
-    const wreck = new THREE.Group();
-    const wood = new THREE.MeshStandardMaterial({
-      color: 0x4b3826, roughness: 0.95, flatShading: true,
-      emissive: 0x140d06, emissiveIntensity: 0.6,
-    });
-    const woodDark = wood.clone();
-    woodDark.color.setHex(0x2e2117);
-    // 船体：侧倾 22° 斜插在沙里，前半截还连着，后半截断在不远处
-    const hull = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 4.4, 17, 9, 1, true, 0, Math.PI), wood);
-    hull.rotation.z = Math.PI / 2;
-    hull.rotation.y = 0.2;
-    hull.material.side = THREE.DoubleSide;
-    wreck.add(hull);
-    // 肋骨
-    for (let i = -3; i <= 3; i++) {
-      const rib = new THREE.Mesh(new THREE.TorusGeometry(3.5, 0.24, 4, 10, Math.PI), woodDark);
-      rib.position.x = i * 2.4;
-      rib.rotation.z = Math.PI / 2;
-      wreck.add(rib);
-    }
-    // 断桅 + 残帆
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.42, 13, 7), woodDark);
-    mast.position.set(2.5, 5.2, 0);
-    mast.rotation.z = 0.42;
-    wreck.add(mast);
-    const sailMat = new THREE.MeshStandardMaterial({
-      color: 0x8d8577, roughness: 1, side: THREE.DoubleSide,
-      transparent: true, opacity: 0.72,
-    });
-    const sail = new THREE.Mesh(new THREE.PlaneGeometry(7, 5.4), sailMat);
-    sail.position.set(4.4, 8.4, 0);
-    sail.rotation.set(0.1, 0.5, 0.34);
-    wreck.add(sail);
-    // 后半截
-    const stern = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 3.6, 9, 9, 1, true, 0, Math.PI), wood);
-    stern.rotation.set(Math.PI / 2, 0, 1.9);
-    stern.material.side = THREE.DoubleSide;
-    stern.position.set(-11, 0.6, 3.4);
-    wreck.add(stern);
+  // 海藻已统一交给 Environment 的 hazard_kelp GLB，本模块不再生成绿色平面。
 
+  // ============ 6. 沉船：换成带贴图的 shipwreck.glb ============
+  {
     const wx = -34, wz = 96;
-    wreck.position.set(wx, seabedY(wx, wz) + 2.6, wz);
-    wreck.rotation.set(0.16, 0.9, 0.32);
-    life.group.add(wreck);
-    life.wreck = wreck;
+    createGLTFLoader().load(WRECK_URL, (g) => {
+      const root = g.scene.clone(true);
+      fitGlb(root, 28, 11, 0);
+      const wreck = new THREE.Group();
+      wreck.add(root);
+      wreck.position.set(wx, seabedY(wx, wz) + 0.2, wz);
+      wreck.rotation.set(0.16, 0.9, 0.32);
+      life.group.add(wreck);
+      life.wreck = wreck;
+    }, undefined, (err) => console.warn('shipwreck（水下）加载失败', err));
   }
 
-  // ============ 7. 远景海底火山：暗色锥体 + 发红岩浆口 + 上升热流 ============
+  // ============ 7. 远景海底火山：Blender 生成 GLB，保留岩浆口/热流动画 ============
   {
-    const vg = new THREE.Group();
-    const cone = new THREE.Mesh(
-      new THREE.ConeGeometry(92, 74, 12, 3),
-      new THREE.MeshStandardMaterial({ color: 0x232b33, roughness: 1, flatShading: true }),
-    );
-    cone.position.y = -18;
-    vg.add(cone);
-    // 火山口：一层自发光的橙红圆盘，水下看就是一条发亮的裂缝
-    const crater = new THREE.Mesh(
-      new THREE.CircleGeometry(26, 16),
-      new THREE.MeshBasicMaterial({ color: 0xff7a3c, transparent: true, opacity: 0.85, fog: true }),
-    );
-    crater.rotation.x = -Math.PI / 2;
-    crater.position.y = 19.6;
-    vg.add(crater);
-    // 热流：向上渐隐的锥体（加色混合），模拟岩浆柱被水压冲淡
-    const plume = new THREE.Mesh(
-      new THREE.CylinderGeometry(9, 26, 70, 10, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xff9a5c, transparent: true, opacity: 0.16,
-        blending: THREE.AdditiveBlending, depthWrite: false,
-        side: THREE.DoubleSide, fog: true,
-      }),
-    );
-    plume.position.y = 52;
-    vg.add(plume);
     const vx = 58, vz = 232;
-    vg.position.set(vx, seabedY(vx, vz), vz);
-    vg.visible = false;
-    life.group.add(vg);
-    life.volcano = vg;
-    life.volcanoGlow = crater;
-    life.volcanoPlume = plume;
-  }
-
-  // ============ 8. 石桥：横跨遗迹走廊的半圆拱 + 两根桥墩 ============
-  {
-    const bridge = new THREE.Group();
-    const stone = new THREE.MeshStandardMaterial({
-      color: 0x9a9386, roughness: 0.92, flatShading: true,
-      emissive: 0x1b2430, emissiveIntensity: 0.35,
-    });
-    const stoneDark = stone.clone();
-    stoneDark.color.setHex(0x74706a);
-    const R = 26;
-    const arch = new THREE.Mesh(new THREE.TorusGeometry(R, 1.5, 6, 18, Math.PI), stone);
-    arch.position.y = 0;
-    bridge.add(arch);
-    for (const sx of [-1, 1]) {
-      const pier = new THREE.Mesh(new THREE.CylinderGeometry(1.9, 2.6, 12, 8), stoneDark);
-      pier.position.set(sx * R, -6, 0);
-      bridge.add(pier);
-    }
-    // 桥面：沿拱顶铺几块石板
-    for (let i = -2; i <= 2; i++) {
-      const slab = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.6, 6), stoneDark);
-      const a = (i / 2.4) * (Math.PI / 2) * 0.55;
-      slab.position.set(Math.sin(a) * R * 0.02 + i * 4.2, R + Math.cos(a * 0.4) * 1.2, 0);
-      bridge.add(slab);
-    }
-    // 遗迹段走廊中点：(-137, -87)，桥横跨方向与走廊垂直
-    const bx = -137, bz = -87;
-    bridge.position.set(bx, -16, bz);
-    bridge.rotation.set(0, Math.atan2(-(-155 - -120), -(-15 - -110)), 0);
-    life.group.add(bridge);
-    life.bridge = bridge;
-  }
-
-  // ============ 9. 彩色珊瑚丛：给灰白沙地上色 ============
-  {
-    const geo = new THREE.IcosahedronGeometry(1, 0);
-    const colors = [0xe07a63, 0x8f7cc8, 0xffb057, 0x4fb8a8];
-    const beds = [[150, 104], [104, 140], [-146, -60], [-104, -118], [36, 128], [96, 118]];
-    colors.forEach((hex, ci) => {
-      const mat = new THREE.MeshStandardMaterial({
-        color: hex, roughness: 0.78, flatShading: true,
-        emissive: hex, emissiveIntensity: 0.12,
-      });
-      const N = 26;
-      const inst = new THREE.InstancedMesh(geo, mat, N);
-      inst.frustumCulled = false;
-      inst.visible = false;
-      const dummy = new THREE.Object3D();
-      for (let i = 0; i < N; i++) {
-        const bed = beds[(i + ci * 2) % beds.length];
-        const a = rng() * Math.PI * 2;
-        const rr = Math.sqrt(rng()) * 13;
-        const x = bed[0] + Math.cos(a) * rr;
-        const z = bed[1] + Math.sin(a) * rr;
-        dummy.position.set(x, seabedY(x, z) + 0.6, z);
-        dummy.rotation.set(rng() * 3, rng() * 6, rng() * 3);
-        dummy.scale.set(0.7 + rng() * 1.1, 0.5 + rng() * 0.9, 0.7 + rng() * 1.1);
-        dummy.updateMatrix();
-        inst.setMatrixAt(i, dummy.matrix);
+    createGLTFLoader().load(VOLCANO_URL, (g) => {
+      const root = g.scene.clone(true);
+      fitGlb(root, 96, 44, 0);
+      const vg = new THREE.Group();
+      vg.add(root);
+      vg.position.set(vx, seabedY(vx, vz) - 32, vz);
+      vg.visible = false;
+      const crater = root.getObjectByName('RR_Crater');
+      const plume = root.getObjectByName('RR_Plume');
+      if (crater) {
+        crater.material.transparent = true;
+        crater.material.opacity = 0.85;
       }
-      inst.instanceMatrix.needsUpdate = true;
-      life.group.add(inst);
-      life.coralBeds = life.coralBeds || [];
-      life.coralBeds.push(inst);
-    });
+      life.group.add(vg);
+      life.volcano = vg;
+      life.volcanoGlow = crater;
+      life.volcanoPlume = plume;
+    }, undefined, (err) => console.warn('undersea_volcano 加载失败', err));
   }
+
+  // ============ 8. 石桥：换成 canyon/arch.glb ============
+  {
+    const bx = -137, bz = -87;
+    createGLTFLoader().load(BRIDGE_URL, (g) => {
+      const root = g.scene.clone(true);
+      fitGlb(root, 52, 26, 0);
+      const bridge = new THREE.Group();
+      bridge.add(root);
+      bridge.position.set(bx, -16, bz);
+      bridge.rotation.set(0, Math.atan2(-(-155 - -120), -(-15 - -110)), 0);
+      life.group.add(bridge);
+      life.bridge = bridge;
+    }, undefined, (err) => console.warn('石桥 arch 加载失败', err));
+  }
+
+  // 彩色珊瑚丛按用户要求全部删除；海草由 Environment 的 hazard_kelp GLB 承担。
 
   // ============ 10. 水面压暗层：从水下抬头看，水面不该是一片蓝天 ============
   // Water 是双面渲染的，从下面看就是一张亮蓝色的大图，读起来像"天空"。
@@ -783,8 +660,6 @@ export function updatePalaceUndersea(life, t, dt, camera, uw = 0) {
   for (const key of ['jellies', 'jellyBells', 'sharks', 'fish', 'fishTails', 'volcano', 'surfaceTint']) {
     if (life[key]) life[key].visible = on;
   }
-  for (const inst of life.coralBeds || []) inst.visible = uw > 0.2;
-  for (const k of life.kelp) k.inst.visible = uw > 0.2;
   for (const c of life.clams) c.group.visible = uw > 0.2;
   if (life.wreck) life.wreck.visible = uw > 0.2;
   if (life.bridge) life.bridge.visible = uw > 0.2;
@@ -873,22 +748,12 @@ export function updatePalaceUndersea(life, t, dt, camera, uw = 0) {
     life.fishTails.instanceMatrix.needsUpdate = true;
   }
 
-  // 巨蚌张合
+  // 巨蚌张合（GLB 的 RR_ShellUpper 命名来自 Blender 导出，找不到就跳过）
   for (const c of life.clams) {
+    if (!c.upper) continue;
     const open = 0.18 + 0.5 * (0.5 + 0.5 * Math.sin(t * c.rate + c.phase));
     c.upper.rotation.x = -open;
   }
-
-  // 海藻：绕根部小角度整体摆动（yaw + lean），不做弯曲
-  for (const k of life.kelp) {
-    const sway = Math.sin(t * 0.8 + k.phase) * 0.16;
-    _dummy.position.set(k.x, k.y - 0.4, k.z);
-    _dummy.rotation.set(k.lean + sway * 0.5, k.yaw + sway, sway * 0.7);
-    _dummy.scale.set(1, k.h, 1);
-    _dummy.updateMatrix();
-    k.inst.setMatrixAt(k.index, _dummy.matrix);
-  }
-  for (const inst of new Set(life.kelp.map((k) => k.inst))) inst.instanceMatrix.needsUpdate = true;
 
   // 火山：岩浆口呼吸 + 热流缓慢上飘
   if (life.volcanoGlow) {

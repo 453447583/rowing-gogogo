@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { SKY_TOWER, layerY } from '../data/skyTowerRun.js';
 import { makeBubbleMaterial } from '../utils/bubbleMaterial.js';
 import { cloneProp } from './propLoader.js';
+import { towerSign, disposeTowerDecoration } from './skyTowerSign.js';
+import { audio } from '../audio/AudioEngine.js';
 import { addGateColliders } from './skyTowerPropColliders.js';
 
 /**
@@ -137,6 +139,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.authority = opts.authority !== false;
     this.myId = opts.myId || null;
     this.indexOf = typeof opts.indexOf === 'function' ? opts.indexOf : () => 0;
+    this.teamOf = opts.teamOf || (() => null);
     this.onScore = opts.onScore || (() => {});
     this.onEvent = opts.onEvent || (() => {});
     this.netSend = opts.netSend || (() => {});
@@ -157,7 +160,6 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.cooldown = new Map();
     this.scores = new Map();
     this.elapsed = 0;
-    this.arriveFlash = 0;
     this.disposed = false;
     // 客机本地预判抢货：线上 RTT 接近 1s 时，等房主 deliverGrab 才会"背上了"。
     // 命中先本地附着，房主确认后清标记；若房主判给别人/货掉了，权威状态会覆盖。
@@ -198,7 +200,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.group.add(ring);
   }
 
-  /** 两个终点门：先摆程序化的光幕 + 底座光环（GLB 到了再叠上去），保证任何情况下都能玩 */
+  /** 两个终点门共用旗门 GLB，布帘和标牌挂在开口上方。 */
   #buildGates() {
     this.gates = [];
     for (const s of [-1, 1]) {
@@ -209,20 +211,36 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       holder.position.set(x, 0, 0);
       this.group.add(holder);
 
-      // 光幕：一张竖向渐变 + 细条纹的 canvas 贴图。
+      // Overhead shop curtain. Its lowest edge stays above the entire opening.
       // 第一版用加色混合 → 在这层明亮的夕阳天空前等于没画（加色只能提亮，天空已经够亮）。
       // 改成普通混合的染色玻璃，才看得出"这里是一道能量墙"。
       const curtain = new THREE.Mesh(
-        new THREE.PlaneGeometry(D.GATE_SPAN, 9.5),
-        new THREE.MeshBasicMaterial({
-          map: this.#curtainTexture(tint),
-          transparent: true, opacity: 0.52, depthWrite: false,
-          blending: THREE.NormalBlending, side: THREE.DoubleSide,
-        }),
+        new THREE.PlaneGeometry(D.GATE_SPAN * .66, 1.65, 32, 4),
+        new THREE.MeshStandardMaterial({ color: warm ? 0xb74737 : 0x325c91,
+          roughness: .88, side: THREE.DoubleSide }),
       );
-      curtain.rotation.y = Math.PI / 2;
-      curtain.position.set(0, 4.9, 0);
-      holder.add(curtain);
+      const cloth = curtain.geometry.attributes.position;
+      for (let i = 0; i < cloth.count; i++) {
+        const x = cloth.getX(i);
+        cloth.setZ(i, Math.cos(x * 2.6) * .16);
+        cloth.setY(i, cloth.getY(i) - .82);
+      }
+      curtain.geometry.computeVertexNormals();
+      const curtainPivot = new THREE.Group();
+      curtainPivot.rotation.y = Math.PI / 2;
+      curtainPivot.position.set(0, 8.1, 0);
+      curtainPivot.add(curtain);
+      holder.add(curtainPivot);
+      const sign = towerSign(warm ? '日之门' : '月之门', '包子送达处',
+        { width: 4.2, height: 1.48, color: warm ? '#a64032' : '#34587d' });
+      sign.position.set(0, 9.05, 0);
+      sign.rotation.y = Math.PI / 2;
+      holder.add(sign);
+      const delivered = towerSign('已送达', '', { width: 3.3, height: 1.18 });
+      delivered.position.set(0, 5.15, 0);
+      delivered.rotation.y = Math.PI / 2;
+      delivered.visible = false;
+      holder.add(delivered);
       // 地面判定环
       const zone = new THREE.Mesh(
         new THREE.RingGeometry(D.GATE_R - 0.5, D.GATE_R, 56),
@@ -252,19 +270,21 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       chevron.rotation.x = Math.PI;      // 尖端朝下
       chevron.position.set(0, 11.2, 0);
       holder.add(chevron);
-      this.gateFx.push({ curtain, zone, tint, chevron });
+      this.gateFx.push({ curtain, zone, chevron, sign, delivered, x, deliveredTime: 0 });
       this.gates.push({ side: s, x, zone, holder });
 
       // 旗门开口仍可走，只给两侧立柱加碰撞（判定环本身留在门洞中央）
-      addGateColliders(this.colliders, x, 0, this.deckY, D.GATE_SPAN,
-        { r: 1.0, h: 11, axis: 'z' });
+      // The normalized flag_gate model is 8 m wide in source units, with
+      // post centers at ±3.55 m and 0.45 m wide-radius floats.
+      const gateScale = D.GATE_SPAN / 8;
+      addGateColliders(this.colliders, x, 0, this.deckY, 7.1 * gateScale,
+        { r: .45 * gateScale, h: 4 * gateScale, axis: 'z' });
       // GLB 旗门：赛道上现成的 `/models/props/flag_gate.glb`（开口朝 ±Z，按 yaw 转 90°）
       cloneProp('/models/props/flag_gate.glb', D.GATE_SPAN, { by: 'max' })
         .then((model) => {
           if (this.disposed) return;
           model.rotation.y = Math.PI / 2;
           // 旗门底部贴地，往两侧各让一点，别挡在判定环正中
-          model.position.set(0, 0, 0);
           model.traverse((o) => { if (o.isMesh) o.castShadow = true; });
           // 冷色那一侧的旗子染成蓝的：两扇门原本一模一样，跑错门是常事。
           // 门框保留原木色 —— 试过整体染蓝，metalness 0.75 的柱子会黑成两根炭
@@ -272,32 +292,17 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
           holder.add(model);
           holder.userData.glb = model;
         })
-        .catch(() => { /* 没加载出来就只留光幕，玩法不受影响 */ });
+        .catch(() => {
+          if (this.disposed) return;
+          const material = new THREE.MeshStandardMaterial({ color: 0x8c5739, roughness: .8 });
+          for (const dir of [-1, 1]) {
+            const post = new THREE.Mesh(new THREE.CylinderGeometry(.15 * gateScale, .45 * gateScale,
+              4 * gateScale, 16), material);
+            post.position.set(0, 2 * gateScale, dir * 3.55 * gateScale);
+            holder.add(post);
+          }
+        });
     }
-  }
-
-  #curtainTexture(tint) {
-    const c = document.createElement('canvas');
-    c.width = 128; c.height = 256;
-    const ctx = c.getContext('2d');
-    const col = new THREE.Color(tint);
-    const r = Math.round(col.r * 255), g = Math.round(col.g * 255), b = Math.round(col.b * 255);
-    const grad = ctx.createLinearGradient(0, 256, 0, 0);
-    grad.addColorStop(0, `rgba(${r},${g},${b},0.85)`);
-    grad.addColorStop(0.55, `rgba(${r},${g},${b},0.22)`);
-    grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 128, 256);
-    // 竖向细条纹：让光幕有"扫描线"的电子感
-    ctx.globalCompositeOperation = 'lighter';
-    for (let i = 0; i < 10; i++) {
-      const x = (i / 10) * 128 + 3;
-      ctx.fillStyle = `rgba(255,255,255,0.10)`;
-      ctx.fillRect(x, 0, 2, 256);
-    }
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    return tex;
   }
 
   /**
@@ -320,6 +325,44 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     slab.castShadow = true;
     slab.receiveShadow = true;
     this.group.add(slab);
+
+    // 2026-12-14：混元3D「浮空石台」替换这块薄板（1.1MB / 3.9 万面）。
+    // 生成模型厚:直径 ≈ 1:2.7，直接按直径 9.8m 缩放会长成 3.5m 厚的石墩 ——
+    // 和上面 3 轮截图迭代出来的"0.36m 薄台 = 停机坪"读感完全相反，所以按直径缩完
+    // 必须把 y 单独压回 0.36m。碰撞/取货半径（4.4~4.9 圆）与光柱底一点不动。
+    // 加载失败就继续用上面那块程序化薄板（不隐藏），不会出现空台。
+    cloneProp('/models/props/skytower_stone_platform.glb', 9.8, { by: 'max' })
+      .then((m) => {
+        if (this.disposed) return;
+        const b0 = new THREE.Box3().setFromObject(m);
+        const h0 = Math.max(0.01, b0.getSize(new THREE.Vector3()).y);
+        m.scale.y *= 0.36 / h0;
+        m.updateMatrixWorld(true);
+        const b1 = new THREE.Box3().setFromObject(m);
+        const off = m.position.clone();
+        m.position.set(off.x, off.y + (0.02 - b1.min.y), off.z + pz);
+        m.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = true;
+          o.receiveShadow = true;
+          const mats = Array.isArray(o.material) ? o.material : [o.material];
+          for (const mt of mats) {
+            if (!mt) continue;
+            // 同 slab 的冷调理由：这层天空是暖粉的，石头别被染成橙色
+            mt.roughness = Math.max(mt.roughness ?? 0.5, 0.8);
+            mt.metalness = Math.min(mt.metalness ?? 0, 0.1);
+            // 混元3D 折出的壳层法线可能整体朝内：单面渲染时顶面"消失"，
+            // 会直接透过去看到下层水球赛。双面渲染 + 背面法线自动翻转最稳。
+            if (mt.side !== undefined) mt.side = THREE.DoubleSide;
+            mt.needsUpdate = true;
+          }
+        });
+        m.name = 'pedestal-model';
+        m.userData.glb = 'skytower_stone_platform';
+        slab.visible = false;
+        this.group.add(m);
+      })
+      .catch(() => {});
 
     // 光柱：货在台子上时一眼能找到，也用来"托住"悬空的包子
     this.beacon = new THREE.Mesh(
@@ -438,19 +481,24 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       }
     }
     if (this.authority && !this.cargo.held && this.respawnIn <= 0) {
+      let closest = null;
+      let closestDistance = D.CARGO_PICK_R;
       for (const e of entries) {
         const d = Math.hypot(e.boat.pos.x - this.cargo.x, e.boat.pos.z - this.cargo.z);
-        if (d > D.CARGO_PICK_R) continue;
-        this.#grab(e.id, e.index);
-        break;
+        if (d > closestDistance) continue;
+        if (d === closestDistance && closest && String(e.id) > String(closest.id)) continue;
+        closest = e;
+        closestDistance = d;
       }
+      if (closest) this.#grab(closest.id, closest.index);
     }
 
+    this.#updateBubbles(dt, entries);
     // 送达判定（同样只在房主做）
     if (this.carrierId) {
       const e = entries.find((x) => x.id === this.carrierId);
       if (e && this.authority) {
-        const gx = this.#gateX(e.index);
+        const gx = this.#gateX(e.id, e.index);
         if (Math.hypot(e.boat.pos.x - gx, e.boat.pos.z) < D.GATE_R) this.#deliver(e);
       } else if (this.authority) {
         // 持货者掉线/落海：货回中央（防"鬼握着货"）
@@ -458,7 +506,6 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       }
     }
 
-    this.#updateBubbles(dt, entries);
     this.#updateVisuals(dt, entries);
   }
 
@@ -467,8 +514,10 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     return e ? { x: e.boat.pos.x, z: e.boat.pos.z } : null;
   }
 
-  #gateX(index) {
-    return (index % 2 === 0 ? -1 : 1) * D.GATE_X;
+  #gateX(id, index) {
+    const team = this.teamOf(id);
+    const left = team ? team === 'blue' : index % 2 === 0;
+    return (left ? -1 : 1) * D.GATE_X;
   }
 
   #grab(id, index) {
@@ -545,12 +594,21 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     this.respawnIn = D.CARGO_RESPAWN;
     this.cargoGroup.visible = false;
     this.beacon.visible = false;
-    this.scores.set(id, (this.scores.get(id) || 0) + 1);
-    this.arriveFlash = 0.9;
+    const count = (this.scores.get(id) || 0) + 1;
+    this.scores.set(id, count);
+    const side = Math.sign(this.#gateX(id, e.index));
+    this.#showDelivery(side);
     this.fx?.play?.('explosion', e.boat.pos.x, this.deckY + 2, e.boat.pos.z, 1.4);
     this.fx?.play?.('ring', e.boat.pos.x, this.deckY + 2, e.boat.pos.z, 2.2);
     this.onScore(id, D.SCORE, e.index);
-    this.netSend({ t: 'deliverScore', id });
+    this.netSend({ t: 'deliverScore', id, side, count });
+  }
+
+  #showDelivery(side) {
+    const gate = this.gateFx.find((entry) => Math.sign(entry.x) === side);
+    if (!gate) return;
+    gate.deliveredTime = 1.4;
+    audio.play('tower_delivery_bell', { gap: 120 });
   }
 
   // ---------------------------------------------------------------- 泡泡
@@ -663,12 +721,14 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
     if (!this.authority) return;
     const carrier = entries.find((e) => e.id === this.carrierId);
     if (!carrier) return;
+    const team = this.teamOf(b.owner);
+    if (team && team === this.teamOf(carrier.id)) return;
     const d = Math.hypot(carrier.boat.pos.x - b.x, carrier.boat.pos.z - b.z);
     if (d > D.BUBBLE_R) return;
     carrier.boat.stunTimer = Math.max(carrier.boat.stunTimer || 0, D.STUN);
     carrier.boat.vel.multiplyScalar(0.5);
     this.#dropCargo('bubble', { x: b.x, z: b.z });
-    this.onEvent({ type: 'hit', id: this.carrierId, by: b.owner });
+    this.onEvent({ type: 'hit', id: carrier.id, by: b.owner });
   }
 
   // ---------------------------------------------------------------- 视觉
@@ -711,13 +771,19 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.cargoGroup.visible = this.respawnIn <= 0.001;
     }
 
-    // 终点光幕呼吸 + 送达瞬间闪一下
-    this.arriveFlash = Math.max(0, this.arriveFlash - dt);
+    const carrier = entries.find((entry) => entry.id === this.carrierId);
     for (let i = 0; i < this.gateFx.length; i++) {
       const g = this.gateFx[i];
-      g.curtain.material.opacity = 0.46 + Math.sin(this.elapsed * 1.7) * 0.07 + this.arriveFlash * 0.3;
-      g.zone.material.opacity = 0.42 + Math.sin(this.elapsed * 1.7 + 1.2) * 0.10;
+      const destination = carrier && this.#gateX(carrier.id, carrier.index) === g.x;
+      g.deliveredTime = Math.max(0, g.deliveredTime - dt);
+      const open = THREE.MathUtils.smoothstep(g.deliveredTime, 0, .35)
+        * (1 - THREE.MathUtils.smoothstep(g.deliveredTime, 1.18, 1.4));
+      g.curtain.rotation.x = -.09 + Math.sin(this.elapsed * 2.2 + i) * .1 - open * 1.05;
+      g.delivered.visible = g.deliveredTime > 0;
+      g.delivered.scale.setScalar(.62 + .38 * THREE.MathUtils.smoothstep(open, 0, .5));
+      g.zone.material.opacity = destination ? .68 : .31;
       if (g.chevron) {
+        g.chevron.visible = !!destination;
         g.chevron.rotation.y += dt * 1.1;
         g.chevron.position.y = 11.2 + Math.sin(this.elapsed * 1.9 + i * 2) * 0.45;
       }
@@ -754,13 +820,15 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
    */
   aiPlan(id, index, boats) {
     if (this.carrierId === id) {
-      return { x: this.#gateX(index), z: 0, fire: false };
+      return { x: this.#gateX(id, index), z: 0, fire: false };
     }
     if (this.carrierId) {
       const b = boats?.get?.(this.carrierId);
       if (b) {
         const d = Math.hypot(b.pos.x - (boats.get(id)?.pos.x ?? 0), b.pos.z - (boats.get(id)?.pos.z ?? 0));
-        return { x: b.pos.x, z: b.pos.z, fire: d < 34 && d > 8 };
+        const team = this.teamOf(id);
+        const friendly = team && team === this.teamOf(this.carrierId);
+        return { x: b.pos.x, z: b.pos.z, fire: !friendly && d < 34 && d > 8 };
       }
     }
     return { x: this.cargo.x, z: this.cargo.z, fire: false };
@@ -785,6 +853,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
         this.fx?.play?.('ring', e.x, this.deckY + 1.2, e.z, 1.6);
       }
     } else if (e.t === 'deliverGrab') {
+      const fresh = this.carrierId !== e.id || this.predGrab?.id === e.id;
       if (this.predGrab?.id === e.id) this.predGrab = null;
       this.carrierId = e.id;
       this.cargo.held = true;
@@ -793,6 +862,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.cargoReturn = false;
       this.cargoGroup.visible = true;
       this.beacon.visible = false;
+      if (fresh) this.onEvent({ type: 'grab', id: e.id, remote: true });
     } else if (e.t === 'deliverDrop') {
       this.predGrab = null;
       this.carrierId = null;
@@ -809,8 +879,11 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.respawnIn = this.cargoReturn ? D.CARGO_RESPAWN : 0.7;
       this.cargoGroup.visible = true;
     } else if (e.t === 'deliverScore') {
+      const previous = this.scores.get(e.id) || 0;
+      if (Number.isInteger(e.count) && e.count <= previous) return;
       this.predGrab = null;
-      this.scores.set(e.id, (this.scores.get(e.id) || 0) + 1);
+      this.scores.set(e.id, Number.isInteger(e.count) ? e.count : previous + 1);
+      if (e.side === -1 || e.side === 1) this.#showDelivery(e.side);
       this.carrierId = null;
       this.cargo.held = false;
       // 送成后回中央石台重生（和房主 #deliver → #placeFreeCargo 同一口径）
@@ -818,7 +891,7 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
       this.cargo.x = 0;
       this.cargo.z = D.PEDESTAL_Z;
       this.respawnIn = D.CARGO_RESPAWN;
-      this.arriveFlash = 0.9;
+      return true;
     }
   }
 
@@ -834,6 +907,10 @@ export class SkyTowerBubbleRun {  constructor(scene, opts = {}) {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    for (const { sign, delivered } of this.gateFx) {
+      disposeTowerDecoration(sign);
+      disposeTowerDecoration(delivered);
+    }
     this.group.traverse((o) => {
       if (o.geometry) o.geometry.dispose();
       if (o.material) {

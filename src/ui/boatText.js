@@ -27,6 +27,7 @@ export class BoatTexts {
   constructor() {
     this.layer = null;
     this.items = new Map();
+    this.reduceMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
   }
 
   #ensureLayer() {
@@ -34,21 +35,21 @@ export class BoatTexts {
     const el = document.createElement('div');
     el.id = 'boat-text';
     el.style.cssText = 'position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:39;';
-    document.body.appendChild(el);
+    (document.getElementById('hud') || document.body).appendChild(el);
     this.layer = el;
     return el;
   }
 
   #create(f) {
     const el = document.createElement('div');
-    el.className = 'bt-item';
+    el.className = 'bt-item race-callout';
     el.dataset.tone = f.tone || 'blue';
     el.style.cssText = 'position:absolute;left:0;top:0;opacity:0;will-change:transform,opacity;';
 
     const main = document.createElement('span');
-    main.className = 'bt-main';
+    main.className = 'bt-main race-callout-title';
     const sub = document.createElement('span');
-    sub.className = 'bt-sub';
+    sub.className = 'bt-sub race-callout-detail';
     el.appendChild(main);
     el.appendChild(sub);
 
@@ -88,7 +89,7 @@ export class BoatTexts {
       const prog = f.life > 0 ? Math.max(0, Math.min(1, 1 - f.ttl / f.life)) : 0;
       const stack = (arr.length - 1 - i) * STACK_GAP;
       const x = f.x;
-      const y = f.y - stack - prog * RISE_PX;
+      const y = f.y - stack - (this.reduceMotion?.matches ? 0 : prog * RISE_PX);
       // 水平居中到锚点：只给像素位移会导致左上角对着船头，字整体偏右
       it.el.style.transform = `translate3d(${x.toFixed(1)}px,${y.toFixed(1)}px,0) translateX(-50%)`;
 

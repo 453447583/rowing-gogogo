@@ -108,6 +108,7 @@ try {
       await sleep(2000);
     }
   }
+  await ev('localStorage.setItem("rr-account-token","probe-token")');
   await ev('document.querySelector("#btn-solo").click()');
   await waitFor('!document.querySelector("#lobby").classList.contains("hidden")', 30000, 'lobby');
   await ev('document.querySelector("#btn-lobby-mode").click()');
@@ -478,6 +479,24 @@ try {
   console.log('  海草堆截图：', JSON.stringify({ ...kelpInfo, ...kelpStealth }), '->', kelpShot);
   report(!kelpInfo.error && kelpStealth.inKelp && kelpStealth.mix > 0.8 && kelpStealth.minOpacity <= 0.55,
     `进草半隐身生效（kelpMix=${kelpStealth.mix} / 最低不透明度=${kelpStealth.minOpacity}）`);
+  // 断锁定：BOSS 的可选目标池必须排除草里的人（草外还有人时）。
+  // 单人探针里 AI 可能已经倒地，先扶一个到草外当可见目标，避免 fallback-all 口径干扰断言。
+  const kelpLock = JSON.parse(await ev(`(function(){
+    const g = window.__game, bm = g.bossMode, boss = bm.boss;
+    const zones = [...(bm.arena?.kelpZones || []), ...(bm.arena?.decorKelpZones || [])];
+    let sx = boss?.pos?.x ?? 0, sz = boss?.pos?.z ?? 0;
+    if (zones.some((z) => Math.hypot(sx - z.x, sz - z.z) <= z.r)) { sx = 70; sz = 0; }
+    for (const p of bm.players.values()) {
+      if (p.id === bm.myId) continue;
+      p.alive = true;
+      p.boat.pos.x = sx; p.boat.pos.z = sz;
+      break;
+    }
+    const ids = (boss?.opts?.getPlayers?.() || []).map((p) => p.id);
+    return JSON.stringify({ self: bm.myId, ids, players: bm.players.size });
+  })()`));
+  report(!kelpLock.ids.includes(kelpLock.self),
+    `进草后 BOSS 丢失该玩家锁定（可选目标=${kelpLock.ids.join(',') || '空'}）`);
 
   // 弹射台爬台段截图：把船钉在台面高度（rampRide 的 dur 拉长，速度归零），
   // 确认视觉上船是"停在台面上"，不是从台面中间穿过去。

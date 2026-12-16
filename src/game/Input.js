@@ -55,6 +55,7 @@ export class Input {
     this.onItem = null;      // (slot: 0|1|2) => void
     this.itemMode = false;   // 道具模式：Q/W/E 变为道具槽键
     this.bossItemMode = false; // 怪物模式：Q/E/1 为道具槽键，W 仍是油门
+    this.skillMode = false;    // 艇毁下车后：1-6 让位给角色技能槽，Q/E/1 道具槽暂停
     this.applyBindings();
     settings.addEventListener('change', (e) => {
       const k = e.detail?.key;
@@ -67,7 +68,7 @@ export class Input {
       if (this.frozen) return;
       const k = e.key.toLowerCase();
       this.codes.add(normCode(e.code || ''));
-      if (this.bossItemMode) {
+      if (this.bossItemMode && !this.skillMode) {
         const bossSlot = { q: 0, e: 1, '1': 2 }[k];
         if (bossSlot != null) {
           if (this.onItem) this.onItem(bossSlot);

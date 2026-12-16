@@ -93,7 +93,7 @@ export class DamageNumbers {
    * @param {number} y 屏幕像素 y
    * @param {number} scale 尺寸倍率（小怪传 0.75，比 BOSS 小一号）
    */
-  spawn({ value, crit = false, x, y, scale = 1 }) {
+  spawn({ value, crit = false, x, y, scale = 1, weak = false }) {
     if (typeof document === 'undefined' || !Number.isFinite(x) || !Number.isFinite(y)) return;
     // 四舍五入后是 0 的（0.4 这类零头）就不跳，否则满屏"0"
     if (!Number.isFinite(value) || Math.round(value) < 1) return;
@@ -171,6 +171,7 @@ export class DamageNumbers {
     const Y = y - maxH * 0.5;
     const rise = maxH * 1.6;      // 旧版净升约 1.2 个字高
     wrap.style.transform = `translate3d(${X}px,${Y}px,0)`;
+    if (weak) wrap.style.filter = 'sepia(1) saturate(5) hue-rotate(145deg) brightness(1.2)';
     layer.appendChild(wrap);
     const anim = wrap.animate([
       { transform: `translate3d(${X}px,${Y}px,0) scale(0.7)`, opacity: 1, offset: 0 },

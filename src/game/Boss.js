@@ -1,3 +1,4 @@
+import { astralMap, decal, bandGeometry, runeBand } from './AstralArt.js';
 import * as THREE from 'three';
 import { createGLTFLoader } from './gltfLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
@@ -13,6 +14,9 @@ const modelCache = new Map();
 // 客机回放 BOSS 位置时的固定延迟（秒）：等于主机的同步间隔，正好够插值补帧。
 // 数值太小会插不上（前一个快照还没到），太大则 BOSS 明显慢半拍。
 const NET_REPLAY_DELAY = 0.1;
+// F 协同击倒的混合起身：transform 负责击退/趴地，k=0.52 起交给骨骼 getUp clip；
+// 没配 clip 的 BOSS 用更缓的 smoothstep 程序化起身兜底，两条龙不走这段。
+const TEAM_ULT_GET_UP_AT = 0.52;
 
 /** 海克斯模式：把本关技能顺序整体洗一遍（Fisher–Yates），每局每关都不同 */
 function shuffledSkills(list) {
@@ -27,7 +31,13 @@ function shuffledSkills(list) {
 export function loadMonsterModel(url) {
   if (!modelCache.has(url)) {
     const loader = createGLTFLoader();
-    modelCache.set(url, new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject)));
+    const p = new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
+    // 2026-12-13：失败不要留在缓存里。一次瞬时失败（低配机同时解码多只小怪、
+    // 切关瞬间贴图解码抢内存）会被缓存成永久失败，之后所有召唤都变成红色占位球。
+    p.catch(() => {
+      if (modelCache.get(url) === p) modelCache.delete(url);
+    });
+    modelCache.set(url, p);
   }
   return modelCache.get(url);
 }
@@ -71,10 +81,13 @@ export function instantiateMonsterModel(gltf, { height, sink = 0.45, rotationY =
   return wrapper;
 }
 
-// 地面预警贴图：红色扇形/圆环/矩形，命中前 1.2 秒出现。
-function warningMaterial() {
+// 地面预警贴图：红 = 纯伤害，黄 = 带控制/击飞（2026-12-13 两色规范）。
+// 绿色只留给明确安全格，当前技能表里没有安全格预警，所以不实现绿色。
+const WARN_DAMAGE = 0xff3b30;
+const WARN_CONTROL = 0xffc23a;
+function warningMaterial(color = WARN_DAMAGE) {
   return new THREE.MeshBasicMaterial({
-    color: 0xff3b30, transparent: true, opacity: 0.32,
+    color, transparent: true, opacity: 0.32,
     side: THREE.DoubleSide, depthWrite: false,
   });
 }
@@ -168,6 +181,11 @@ export function stripBrokenRootMotion(clip, root) {
     }
   }
   return removed;
+}
+
+export function bossTelegraphSeconds(skill, scale = 1) {
+  if (skill.kind === 'screen') return Math.max(3, skill.telegraph || 0);
+  return Math.max(0.35, (skill.telegraph || 1.5) * (skill.fixedTelegraph ? 1 : scale));
 }
 
 /**
@@ -269,7 +287,8 @@ export class Boss {
     this.netClock = 0;
     this.bobT = Math.random() * 10;
     // 道具控制状态（由 BossMode 写入）
-    this.status = { slow: 0, root: 0, blind: 0, confuse: 0, dive: 0, silence: 0, reverse: 0, bubble: 0 };
+    this.status = { slow: 0, root: 0, blind: 0, confuse: 0, dive: 0, silence: 0,
+      reverse: 0, bubble: 0, heavyWound: 0, launch: 0 };
     // 当前沉水量（米，由 #applyPose 平滑过渡）：>0 表示被深水炸弹压在水下
     this.diveSink = 0;
     // 水泡浮空高度（米，同样由 #applyPose 平滑）：漩涡命中时把 BOSS 托离水面。
@@ -292,7 +311,18 @@ export class Boss {
     this.staggerPose = 0;
     this.staggerClip = null;
     this.modelBaseY = 0;
+    // 团队大招击退/倒地（2026-12-05）：位移与趴地是通用 transform；
+    // 2026-12-06 起非龙 BOSS 的“起身”优先交给短 getUp 骨骼 clip，
+    // 没 clip 的继续用改缓后的程序化曲线；两条龙仍只后仰、不趴下。
+    this.knockdown = null;
 
+    // 下车女近战的状态演出：重伤用独立 clip（塌翼低头），挑飞用 hopY 真离地。
+    // 和 root 一样由 BossMode 的 bossStatus 下发；这里只管本地表现计时。
+    this.heavyWoundT = 0;
+    this.woundUseClip = false;
+    this.launchT = 0;
+    this.launchDur = 0;
+    this.launchHeight = 0;
     // 寒冰牢笼：冻结剩余时间 + 冰晶外壳/碎冰。
     // root/silence 由 BossMode 的 bossStatus 负责，这里只做"动作定格 + 冰块表现"。
     this.frozenT = 0;
@@ -387,6 +417,44 @@ export class Boss {
     const k0 = 0.55 + 0.45 * Math.min(1, this.iceSpawn);
     this.iceGroup.scale.set(k0, k0 * this.iceFitY, k0);
     this.hitFlash = 0;
+  }
+
+  /**
+   * 重伤新形态（下车女近战 3 键）：不是复用破韧。
+   * 有 fd_heavy_wound 的 BOSS 播塌翼低头 clip；其它 BOSS 退回前倾下沉姿态。
+   * 承伤倍率与状态条由 BossMode 负责，这里只管演出。
+   */
+  heavyWound(duration = 3) {
+    if (this.dead || duration <= 0) return;
+    // 联机回显：房主确认的状态会比本机晚 0.1~0.2s 到达，
+    // 只要剩余时间接近就不把 clip 从头重置（否则动作会闪回第一帧）。
+    if (this.heavyWoundT >= duration - 0.25) return;
+    this.heavyWoundT = Math.max(this.heavyWoundT || 0, duration);
+    this.woundUseClip = !!this.actions?.[this.def.anims?.heavyWound];
+    if (this.woundUseClip) {
+      this.playOnce('heavyWound', duration + 0.1);
+    } else if (this.def.anims?.hurt) {
+      // 没有专属 clip 的 BOSS 至少要有一下受击动作，避免"状态条亮了但没演出"
+      this.playOnce('hurt', Math.min(duration, 0.8));
+    }
+    this.animHold = Math.max(this.animHold || 0, Math.min(duration, 1.2));
+  }
+
+  /**
+   * 挑飞（下车女近战 5 键）：hopY 真把 group 抬离水面，clip 只负责收腿/展翼。
+   * 刻意不设 airborne —— 挑飞期间玩家仍可继续攻击，只是 BOSS 起不了新技能。
+   */
+  launch(duration = 1.4, height = 5) {
+    if (this.dead || duration <= 0) return;
+    // 同 heavyWound：房主回包 / bossState 快照只作确认，不重播动作。
+    if (this.launchT >= duration - 0.25 && this.launchDur >= duration - 0.25) return;
+    this.interruptCast?.();
+    this.launchT = Math.max(this.launchT || 0, duration);
+    this.launchDur = Math.max(this.launchDur || 0, duration);
+    this.launchHeight = Math.max(this.launchHeight || 0, height);
+    this.animHold = Math.max(this.animHold || 0, duration + 0.1);
+    if (this.actions?.[this.def.anims?.launch]) this.playOnce('launch', duration + 0.1);
+    else if (this.def.anims?.hurt) this.playOnce('hurt', Math.min(duration, 0.8));
   }
 
   /** 把冰壳中心对齐到 BOSS 当前姿态的世界包围盒中心（换回 group 本地坐标） */
@@ -624,8 +692,8 @@ export class Boss {
         color: weakRing, transparent: true, opacity: 0.75,
         side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false,
       });
-      const outer = new THREE.Mesh(new THREE.RingGeometry(1.55, 1.95, 28), ringMat());
-      const inner = new THREE.Mesh(new THREE.RingGeometry(0.55, 0.78, 22), ringMat());
+      const outer = runeBand(bandGeometry(1.55, 1.95, 28), ringMat());
+      const inner = runeBand(bandGeometry(0.55, 0.78, 22), ringMat());
       const core = new THREE.Mesh(
         new THREE.SphereGeometry(0.52, 12, 10),
         new THREE.MeshBasicMaterial({
@@ -776,15 +844,47 @@ export class Boss {
     return true;
   }
 
+  /**
+   * 团队大招专属：大幅击退 +（非龙）前倾倒地→起身。
+   * 击退与趴地仍是通用 group/model 变换，所有 BOSS 都能演；
+   * 起身段（2026-12-06）优先播 def.anims.getUp 的短骨骼 clip，
+   * 没配 clip 的 BOSS 用 #applyPose 里的缓动程序化起身兜底。
+   * 击退方向 = 远离玩家（dirX/dirZ 单位向量），倒地总时长约 1.8s。
+   * @param {number} dirX 指向 BOSS 的来向反向（击退方向 x）
+   * @param {number} dirZ 击退方向 z
+   * @param {boolean} down 是否倒地（龙 BOSS 传 false，只后仰）
+   */
+  teamUltKnockdown(dirX, dirZ, down = true) {
+    if (this.dead) return;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    this.knockdown = {
+      x: dirX / len, z: dirZ / len,
+      t: 0,
+      dur: down ? 1.8 : 0.9,
+      down: !!down,
+      getUpFired: false,
+      usedClip: false,
+    };
+    // 击退期间打断当前施法，避免"边倒地边读条"
+    this.interruptCast?.();
+    // 多留 0.2s hold，骨骼 clip 收尾前不被 chase 的 idle/move 顶掉
+    this.animHold = Math.max(this.animHold || 0, down ? 2.0 : 0.9);
+    // 有 hurt 片段就播一下受击，和位移叠加更像被打飞
+    if (this.def.anims?.hurt && this.state !== 'telegraph') {
+      this.#play('hurt', true, true);
+    }
+  }
+
   /** 受击闪白 + 血条变化 */
   applyDamage(amount) {
     if (this.dead) return 0;
     // 腾空躲到高空时完全免疫：这一段玩家唯一的任务就是躲开落下的龙鳞，
     // 否则“飞得再高也能被平A打下来”就成了纯演出，没有玩法意义。
     if (this.airborne) return 0;
-    const dealt = Math.min(this.hp, Math.max(0, amount));
+    if (!Number.isFinite(amount) || amount <= 0 || this.hp <= 0) return 0;
+    const dealt = Math.min(this.hp, amount);
     this.hp -= dealt;
-    this.hitFlash = 0.22;
+    if (this.hitFlash <= 0) this.hitFlash = 0.22;
     // 受击回弹：只在待机/追击时插一段短促的挨打动作。
     // 出招（telegraph）和破韧跪地期间不打断，否则玩家看不清 BOSS 正在放什么招；
     // 冷却 1.4 秒，避免连射时动作被反复重置、看起来像抽搐。
@@ -966,6 +1066,32 @@ export class Boss {
       return;
     }
     this.#updateIce(dt);
+    // 下车技能的本地演出计时：状态条时长由 BossMode 统一同步，这里只推进姿态。
+    if (this.heavyWoundT > 0) {
+      this.heavyWoundT = Math.max(0, this.heavyWoundT - dt);
+      if (this.heavyWoundT <= 0) this.woundUseClip = false;
+    }
+    if (this.launchT > 0) {
+      this.launchT = Math.max(0, this.launchT - dt);
+      const u = this.launchDur > 0
+        ? Math.max(0, Math.min(1, 1 - this.launchT / this.launchDur)) : 1;
+      this.hopY = Math.sin(u * Math.PI) * this.launchHeight;
+      if (this.launchT <= 0) {
+        this.hopY = 0;
+        this.launchDur = 0;
+        this.launchHeight = 0;
+        if (this.model && this.heavyWoundT <= 0 && !this.staggerClip && !this.knockdown) {
+          this.model.rotation.x = 0;
+          this.model.position.y = (this.modelBaseY || 0) + (this.poseBobY || 0);
+        }
+      }
+    }
+    if (this.staggerClip === 'fd_heavy_wound' && this.current && this.staggerTimer > 0) {
+      const duration = this.current.getClip().duration;
+      this.current.time = this.staggerTimer > 0.75
+        ? Math.min(1.1, this.current.time + dt)
+        : duration - this.staggerTimer * (duration - 1.1) / 0.75;
+    }
     if (this.mixer) this.mixer.update(dt * (this.animScale || 1));
 
     if (this.dead) {
@@ -1021,9 +1147,10 @@ export class Boss {
       // 客机没有主机的跃起位移，按预警进度本地补一条同样形状的抛物线，
       // 否则多人模式里 BOSS 会“贴地滑”到落点而不是跳过去。
       // flightY 是 BossMode 为「升天圣裁」写入的飞行高度（客机也复现）。
-      this.hopY = this.flightY || 0;
+      // 挑飞离地优先于本地补帧的跳劈/飞行高度，否则客机会在落地瞬间闪回水面。
+      if (!(this.launchT > 0)) this.hopY = this.flightY || 0;
       const ws = this.telegraph?.skill;
-      if (ws?.kind === 'slam' && this.telegraph.total > 0) {
+      if (!(this.launchT > 0) && ws?.kind === 'slam' && this.telegraph.total > 0) {
         const p = 1 - Math.max(0, this.telegraph.timer) / this.telegraph.total;
         const u = Math.max(0, Math.min(1, (p - 0.42) / 0.58));
         this.hopY = Math.sin(u * Math.PI) * Math.min(20, (this.def.height || 7) * 2.45);
@@ -1169,9 +1296,15 @@ export class Boss {
 
     // 阶段转换：血量跌破阈值时定身蓄力放大招。
     // 放在普通技能之前，保证“过线必放”，同时把节奏从连招切成一次明确的躲避。
+    if (this.trialRest) {
+      this.state = 'idle';
+      if (this.animHold <= 0) this.#play('idle');
+      this.#applyPose(dt);
+      return;
+    }
     if (this.phaseIndex < BOSS_PHASE_THRESHOLDS.length
       && this.phaseLock <= 0
-      && this.hpRatio <= BOSS_PHASE_THRESHOLDS[this.phaseIndex]) {
+      && this.hpRatio <= (this.opts.phaseThreshold ?? BOSS_PHASE_THRESHOLDS[this.phaseIndex])) {
       this.phaseIndex += 1;
       this.#beginPhaseShift(BOSS_SKILLS.phaseBlast);
       this.#applyPose(dt);
@@ -1330,7 +1463,7 @@ export class Boss {
    */
   #rotateSkillDeck(skill) {
     if (!this.skillDeck) return;
-    const i = this.skillDeck.indexOf(skill);
+    const i = this.skillDeck.indexOf(this.opts.phaseThreshold ? skill.id : skill);
     if (i < 0) return;
     this.skillDeck.push(...this.skillDeck.splice(i, 1));
   }
@@ -1443,6 +1576,11 @@ export class Boss {
     return null;
   }
 
+  startLastCharge(pos, id) {
+    this.#beginTelegraph({ ...BOSS_SKILLS.charge, track:false }, { id, boat: { pos } });
+    this.telegraph.info.lastCharge = true;
+  }
+
   #beginTelegraph(skill, target) {
     const heading = Math.atan2(target.boat.pos.x - this.pos.x, target.boat.pos.z - this.pos.z)
       + (this.status.blind > 0 ? (Math.random() - 0.5) * 1.3 : 0);
@@ -1502,13 +1640,7 @@ export class Boss {
     // 第三关拉长 / 第四关压缩预警：红圈节奏由关卡的 telegraphScale 决定。
     // 全屏大招例外：它只能靠“跑到柱子 / 贴住队友”来躲，必须给足 3 秒，
     // 不能跟着第四关的 0.55 倍压成 1.6 秒（否则根本来不及横跨场地）。
-    const dur = skill.kind === 'screen'
-      ? Math.max(3.0, skill.telegraph || 0)
-      // 结印 / 腾空施法这类整段演出动作按真实时长读条（fixedTelegraph），
-      // 不跟关卡 telegraphScale 压缩 —— 否则 3 秒悬停会被压成 2.5 秒。
-      : skill.fixedTelegraph
-        ? Math.max(0.35, skill.telegraph || 1.5)
-        : Math.max(0.35, (skill.telegraph || 1.5) * this.telegraphScale);
+    const dur = bossTelegraphSeconds(skill, this.telegraphScale);
     // 必须先清掉上一轮预警：旧预警网格还在时 #clearWarning 会把
     // 刚写入的 this.telegraph 一起置空，下一帧读 warn.timer 就会炸
     this.#clearWarning();
@@ -1758,7 +1890,7 @@ export class Boss {
     // 否则伤害通道还留在起跑点，和画面里的冲锋位置对不上。
     // 跳劈同理：跃起后落点就在 info.x/info.z，用当前站位才能和落地重合。
     // 圣步·残影 / 升天圣裁同样按 BOSS 结算时的真实站位算（残影已经瞬移过去了）。
-    const origin = (skill.kind === 'path' || skill.kind === 'slam'
+    const origin = ((skill.kind === 'path' && !info.lastCharge) || skill.kind === 'slam'
       || skill.kind === 'ambush' || skill.kind === 'grab')
       ? { ...info, x: this.pos.x, z: this.pos.z }
       : info;
@@ -1856,6 +1988,20 @@ export class Boss {
     if (d > r && d > 0.001) {
       this.pos.x = (this.pos.x / d) * r;
       this.pos.z = (this.pos.z / d) * r;
+    }
+    // 浮岩 / 海克斯实体道具避障：BOSS 追击原本只钳场地边界，会直接穿过礁石。
+    // 和赛艇同口径的圆形推出，半径取 BOSS 自身体量；推出后不反弹（BOSS 是玩家
+    // 的攻击目标，弹开会让瞄准和技能判定抖），只贴着障碍绕行。
+    const obstacles = this.opts.getObstacles?.() || [];
+    const keep = (this.def?.radius || 5) * 0.62;
+    for (const o of obstacles) {
+      const dx = this.pos.x - o.x, dz = this.pos.z - o.z;
+      const dist = Math.hypot(dx, dz);
+      const minD = (o.r || 2) + keep;
+      if (dist < minD && dist > 1e-4) {
+        this.pos.x = o.x + (dx / dist) * minD;
+        this.pos.z = o.z + (dz / dist) * minD;
+      }
     }
   }
 
@@ -2207,6 +2353,14 @@ export class Boss {
       wave + bob - this.diveSink + (this.hopY || 0) + this.liftY,
       this.pos.z,
     );
+    // 挑飞是"倒退着飞出去"，不是原地垂直升空：沿朝向反方向给一段短距位移。
+    if (this.launchT > 0) {
+      const u = this.launchDur > 0
+        ? Math.max(0, Math.min(1, 1 - this.launchT / this.launchDur)) : 1;
+      const back = (this.def.launchBack ?? 1.8) * Math.sin(u * Math.PI);
+      this.group.position.x -= Math.sin(this.heading) * back;
+      this.group.position.z -= Math.cos(this.heading) * back;
+    }
     this.group.rotation.y = this.heading;
     // 无 clip BOSS：先算骨骼姿态（会写入 poseBobY 跑步/下劈的身体起伏），
     // 再把它叠到模型自身的 y 上，避免和破韧下沉互相覆盖。
@@ -2220,6 +2374,82 @@ export class Boss {
         - (this.def.height || 7) * 0.22 * sp + (this.poseBobY || 0);
     } else if (this.model && this.def.proceduralPose) {
       this.model.position.y = (this.modelBaseY || 0) + (this.poseBobY || 0);
+    }
+
+    // 无专属 clip 的 BOSS：重伤塌翼改用整体前倾 + 下沉，和破韧保持不同幅度。
+    // 有 fd_heavy_wound 的两条龙走骨骼动画，不叠这层变换，避免翼尖穿身。
+    if (this.model && this.heavyWoundT > 0 && !this.woundUseClip) {
+      const w = Math.min(1, this.heavyWoundT / 0.45);
+      this.model.rotation.x = -0.58 * w;
+      this.model.position.y = (this.modelBaseY || 0)
+        - (this.def.height || 7) * 0.18 * w + (this.poseBobY || 0);
+    }
+
+    // 挑飞：骨骼 clip 负责手/腹/腿细节，这里再给整机一个后仰倾角。
+    // 负 X 与该骨架"前倾为正"的口径一致；落地时随 launchT 归零。
+    if (this.model && this.launchT > 0) {
+      const u = this.launchDur > 0
+        ? Math.max(0, Math.min(1, 1 - this.launchT / this.launchDur)) : 1;
+      const w = Math.sin(u * Math.PI);
+      this.model.rotation.x = -(this.def.launchTilt ?? 0.62) * w;
+      this.model.position.y = (this.modelBaseY || 0)
+        + (this.def.height || 7) * 0.02 * w + (this.poseBobY || 0);
+    }
+
+    // ---- 团队大招击退 / 倒地起身：最后写，覆盖上面的破韧下沉，避免互相打架 ----
+    const kd = this.knockdown;
+    if (kd) {
+      kd.t += dt;
+      const k = Math.min(1, kd.t / kd.dur);
+      // 击退位移：0→最大→缓慢回位（被打飞后滑回来站住）
+      const push = (this.def.radius || 4) * 2.2;
+      const slide = k < 0.28 ? (k / 0.28) : Math.max(0, 1 - (k - 0.28) / 0.72);
+      const off = push * slide;
+      this.group.position.x += kd.x * off;
+      this.group.position.z += kd.z * off;
+      // 起身触发点：趴地姿势保持到 k=0.52，再交接给骨骼 clip / 程序化兜底。
+      // 只在触发的那一帧切动作，避免每帧 reset 把 clip 卡在第 0 帧。
+      if (kd.down && !kd.getUpFired && k >= TEAM_ULT_GET_UP_AT) {
+        kd.getUpFired = true;
+        const clipName = this.def.anims?.getUp;
+        kd.usedClip = !!(clipName && this.actions?.[clipName]);
+        if (kd.usedClip) this.#play('getUp', true, true);
+      }
+      if (this.model) {
+        if (kd.down) {
+          // 倒地曲线：0.18 起倒 → 0.18~0.52 趴地 → 起身。
+          // 有 clip 时 transform 在 0.52~0.72 快速退场，由骨骼把身体撑起来；
+          // 没 clip 时 0.52~0.92 用 smoothstep 更缓地起，绝不把 BOSS 卡在倒地姿势。
+          let downCurve;
+          if (k < 0.18) downCurve = k / 0.18;
+          else if (k < TEAM_ULT_GET_UP_AT) downCurve = 1;
+          else {
+            const end = kd.usedClip ? 0.72 : 0.92;
+            const u = Math.max(0, Math.min(1, (k - TEAM_ULT_GET_UP_AT) / (end - TEAM_ULT_GET_UP_AT)));
+            downCurve = 1 - (u * u * (3 - 2 * u));
+          }
+          this.model.rotation.x = -0.95 * downCurve;
+          this.model.position.y = (this.modelBaseY || 0)
+            - (this.def.height || 7) * 0.34 * downCurve + (this.poseBobY || 0);
+        } else {
+          // 龙 BOSS：只大幅后仰 + 轻微下沉，不倒地、不播 getUp
+          const rear = k < 0.3 ? k / 0.3 : k < 0.7 ? 1 - (k - 0.3) / 0.4 : 0;
+          this.model.rotation.x = -0.42 * rear;
+          this.model.position.y = (this.modelBaseY || 0)
+            - (this.def.height || 7) * 0.08 * rear + (this.poseBobY || 0);
+        }
+      }
+      if (k >= 1) {
+        // 归位：位移、倾角、下沉全部复位，交还给常规动画
+        this.group.position.x = this.pos.x;
+        this.group.position.z = this.pos.z;
+        if (this.model) {
+          this.model.rotation.x = 0;
+          this.model.position.y = this.modelBaseY || 0;
+        }
+        this.knockdown = null;
+        this.animHold = 0;
+      }
     }
     this.#pulseWeakPoint();
   }
@@ -2329,34 +2559,8 @@ export class Boss {
     });
   }
 
-  /** 眩晕星形贴图：四角星 + 中心光晕，加法混合后像“头顶转圈的星星” */
   #stunTexture() {
-    if (Boss._stunTex) return Boss._stunTex;
-    const c = document.createElement('canvas');
-    c.width = c.height = 128;
-    const g = c.getContext('2d');
-    g.translate(64, 64);
-    // 中心光晕
-    const grad = g.createRadialGradient(0, 0, 2, 0, 0, 62);
-    grad.addColorStop(0, 'rgba(255,250,210,1)');
-    grad.addColorStop(0.4, 'rgba(255,214,110,0.55)');
-    grad.addColorStop(1, 'rgba(255,180,60,0)');
-    g.fillStyle = grad;
-    g.beginPath();
-    g.arc(0, 0, 62, 0, Math.PI * 2);
-    g.fill();
-    // 四角星芒
-    g.strokeStyle = 'rgba(255,244,180,0.95)';
-    g.lineWidth = 9;
-    g.lineCap = 'round';
-    g.beginPath();
-    g.moveTo(-44, 0); g.lineTo(44, 0);
-    g.moveTo(0, -44); g.lineTo(0, 44);
-    g.moveTo(-24, -24); g.lineTo(24, 24);
-    g.moveTo(24, -24); g.lineTo(-24, 24);
-    g.stroke();
-    Boss._stunTex = new THREE.CanvasTexture(c);
-    return Boss._stunTex;
+    return Boss._stunTex ??= new THREE.TextureLoader().load('/effects/EffectMaterials/Textures/tx_star02_256.png');
   }
 
   /**
@@ -2498,7 +2702,7 @@ export class Boss {
    * 没有片段（火龙）→ 保留 idle，由 #applyPose 做“整体前倾 + 下沉”的程序化跪伏。
    */
   #beginStaggerPose() {
-    const clipName = this.def.anims?.stagger;
+    const clipName = this.def.anims?.stagger || (this.def.anims?.heavyWound === 'fd_heavy_wound' ? 'fd_heavy_wound' : null);
     const action = clipName ? this.actions?.[clipName] : null;
     this.staggerClip = null;
     if (action) {
@@ -2511,7 +2715,7 @@ export class Boss {
         action.getClip().duration,
         this.def.staggerHold ?? Math.min(action.getClip().duration * 0.55, 1.4),
       );
-      action.time = hold;
+      action.time = clipName === 'fd_heavy_wound' ? 0 : hold;
       action.paused = true;
       action.enabled = true;
       action.setEffectiveWeight(1);
@@ -2595,7 +2799,7 @@ export class Boss {
       geo.setIndex(idx);
     } else if (skill.kind === 'ring') {
       // 环带宽度与命中判定一致（±3.4），玩家能精确判断“站在环上会挨打”
-      geo = new THREE.RingGeometry(
+      geo = bandGeometry(
         Math.max(0.5, skill.radius - 3.4),
         skill.radius + 3.4,
         64,
@@ -2622,7 +2826,7 @@ export class Boss {
       geo.rotateX(-Math.PI / 2);
     } else if (skill.kind === 'pull') {
       // 吸取范围：只画外缘的一圈，中间不是伤害区
-      geo = new THREE.RingGeometry(
+      geo = bandGeometry(
         Math.max(1, (skill.radius || 60) - 4), skill.radius || 60, 96,
       );
       geo.rotateX(-Math.PI / 2);
@@ -2639,7 +2843,24 @@ export class Boss {
       geo = new THREE.CircleGeometry(skill.radius || 10, 40);
       geo.rotateX(-Math.PI / 2);
     }
-    const mesh = new THREE.Mesh(geo, warningMaterial());
+    // 控制类技能（吸取 / 缠抓 / 砸飞 / 眩晕 / 沉默 / 定身）用黄色预警，
+    // 其余伤害技保持红色；两色规范让玩家先分辨「这一下会不会被控」。
+    const control = skill.kind === 'pull'
+      || skill.hitKind === 'launched' || skill.hitKind === 'grab' || skill.hitKind === 'spin'
+      || (skill.silence || 0) > 0 || (skill.stun || 0) > 0 || (skill.root || 0) > 0;
+    const tint = control ? WARN_CONTROL : WARN_DAMAGE;
+    const mat = warningMaterial(tint);
+    const mesh = new THREE.Mesh(geo, mat);
+    if (geo.type === 'RingGeometry') mat.map = astralMap('script');
+    if (geo.type === 'PlaneGeometry') mat.map = astralMap('fracture');
+    if (geo.type === 'CircleGeometry') {
+      mat.map = astralMap('omen');
+      mat.toneMapped = false;
+      const charge = decal(geo.parameters.radius, 'fracture', tint, 0.35);
+      charge.scale.setScalar(0.05);
+      mesh.add(charge);
+      mesh.userData.charge = charge;
+    }
     // 全屏血幕覆盖的是整片竞技场，必须以场地中心为圆心；
     // 挂在 BOSS 身上时它离中心最远 80m，红色圆盘会大半个铺到场地外
     if (skill.kind === 'screen') mesh.position.set(0, 0.12, 0);
@@ -2703,13 +2924,18 @@ export class Boss {
         this.warning.position.z = warn.info.z;
       }
     }
-    // 越接近命中越亮，并且轻微呼吸放大，远距离也能一眼看清危险区
+    // 外沿固定在命中范围，裂纹向外扩散显示剩余时间。
     const blink = Math.max(0, Math.sin(k * Math.PI * 6)) * 0.1 * k;
     // 全屏大招的红幕只做淡淡的整体泛红，否则整块场地糊成一片
     this.warning.material.opacity = warn.skill?.kind === 'screen'
       ? 0.1 + k * 0.22
       : 0.26 + Math.min(0.52, k * 0.6) + blink;
-    this.warning.scale.setScalar(1 + Math.sin(k * Math.PI * 3) * 0.035);
+    const charge = this.warning.userData.charge;
+    if (charge) {
+      charge.scale.setScalar(0.05 + 0.95 * k);
+      charge.material.opacity = warn.skill.kind === 'screen' ? k * 0.32 : 0.35 + k * 0.5;
+      this.warning.material.opacity = 0.63 + 0.27 * k + blink;
+    }
     // 冲锋预警要跟着 BOSS 前冲的真实位移走，红框停在起跑点的话，
     // 后半程玩家明明站在框外也会被撞到。追踪冲锋时朝向也在变，旋转要同步。
     if (warn.skill?.kind === 'path') {
@@ -2726,6 +2952,9 @@ export class Boss {
     this.fx?.stopAttached?.('skillFollowFx');
     if (!this.warning) return;
     this.warning.parent?.remove(this.warning);
+    const charge = this.warning.userData.charge;
+    charge?.geometry.dispose();
+    charge?.material.dispose();
     this.warning.geometry?.dispose();
     this.warning.material?.dispose();
     this.warning = null;

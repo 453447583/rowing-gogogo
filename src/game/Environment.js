@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createGLTFLoader } from './gltfLoader.js';
+import { createGLTFLoader, flattenGlbGeometry } from './gltfLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { SceneDressing } from './SceneDressing.js';
 import { RealSky } from './RealSky.js';
@@ -76,6 +76,73 @@ function loadPropModel(url) {
   return propModelCache.get(url);
 }
 
+// GLB 布景统一按水平最大边适配宽度、纵向适配高度，并把底面贴到 bottomY。
+// 只改视觉尺寸，不写回模型资源，也不生成碰撞体。
+function fitStaticGlb(root, width, height, bottomY = 0) {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const sx = width / (Math.max(size.x, size.z) || 1);
+  const sy = height / (size.y || 1);
+  root.scale.set(sx, sy, sx);
+  root.updateMatrixWorld(true);
+  const fitted = new THREE.Box3().setFromObject(root);
+  root.position.x -= (fitted.min.x + fitted.max.x) * 0.5;
+  root.position.z -= (fitted.min.z + fitted.max.z) * 0.5;
+  root.position.y += bottomY - fitted.min.y;
+  return root;
+}
+
+// 深海龙宫替换件：实体几何统一走带贴图 GLB，效果面（光柱/气泡/焦散）仍走 Three.js
+const SEA_PILLAR_URL = '/models/props/sea_eroded_pillar.glb';
+const SEA_ROCK_URL = '/models/rock_boulder.glb';
+const SEA_SHELL_URL = '/models/decor/shell_sculpture.glb';
+const SEA_KELP_URL = '/models/props/sea_kelp.glb'; // 2026-12-12 换混元3D 深海海草（替代面片 hazard_kelp）
+const SEA_RIB_URL = '/models/props/sea_tunnel_rib.glb';
+const DRAGON_GATE_URL = '/models/dragon_gate.glb';
+
+/**
+ * 把单 mesh GLB 按 spots 合成一个 InstancedMesh；保留模型自带材质/贴图。
+ * mode='uniform'：只按 width 等比缩放，绝不单独拉高 Y —— 用于散石/贝壳/海草/石环，
+ *   之前用 height/size.y 单独拉 Y，把 0.14m 高的 rock_boulder 放大 50 倍变成灰板。
+ * mode='fit'：横向按 width、纵向按 height 分别缩放 —— 只用于本来就要控制高度的断柱。
+ */
+function instanceGlbSpots(gltf, spots, mode = 'fit') {
+  if (!spots.length) return null;
+  gltf.scene.updateMatrixWorld(true);
+  let src = null;
+  gltf.scene.traverse((o) => { if (!src && o.isMesh) src = o; });
+  if (!src) return null;
+  const geo = src.geometry.clone();
+  geo.applyMatrix4(src.matrixWorld);
+  const box = new THREE.Box3().setFromBufferAttribute(geo.attributes.position);
+  const size = box.getSize(new THREE.Vector3());
+  const lateral = Math.max(size.x, size.z) || 1;
+  const height = size.y || 1;
+  const inst = new THREE.InstancedMesh(geo, src.material, spots.length);
+  const dummy = new THREE.Object3D();
+  spots.forEach((s, i) => {
+    const sx = (s.width || lateral) / lateral;
+    const sy = mode === 'uniform' ? sx : (s.height || height) / height;
+    // 环肋以隧道中心线为圆心（原程序化 Torus 就是 lookAt 后原地摆放），
+    // 其余布景按模型底边贴地；否则单位石环会整体上浮一个半径。
+    const anchorY = s.center ? (box.min.y + box.max.y) * 0.5 : box.min.y;
+    dummy.position.set(s.x, s.y - anchorY * sy, s.z);
+    if (s.lookAt) {
+      dummy.lookAt(s.lookAt.x, s.lookAt.y, s.lookAt.z);
+    } else {
+      dummy.rotation.set(s.rx || 0, s.ry || 0, s.rz || 0);
+    }
+    dummy.scale.set(sx, sy, sx);
+    dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+  });
+  inst.instanceMatrix.needsUpdate = true;
+  inst.frustumCulled = false;
+  inst.name = 'palace-glb-instances';
+  return inst;
+}
+
 /**
  * GLB 地标合批：两个灯塔模型合计 320 个子网格（螺丝、护栏、灯具各占一次 draw call），
  * 材质只有 ~37 个。在模型自身根节点空间里把变换烘进顶点、按材质合并，
@@ -108,7 +175,7 @@ function mergeStaticByMaterial(root) {
     // 顶点色/切线缺了没法学插值补齐，这类件保持原样
     if ((useColor && !geo.attributes.color) || (useTangent && !geo.attributes.tangent)) return;
     wanted.set(mat, { uv: useUv, uv1: useUv1 });
-    const g = geo.clone();
+    const g = flattenGlbGeometry(geo.clone());
     for (const name of Object.keys(g.attributes)) {
       const keep = name === 'position' || name === 'normal'
         || (name === 'uv' && useUv) || (name === 'uv1' && useUv1)
@@ -928,23 +995,10 @@ let pinePromise = null;
  * 所以先展开成 Float32 非归一化（getX/getY 会自动反归一化），再烘焙变换。
  */
 function flattenQuantized(geo) {
-  for (const name of Object.keys(geo.attributes)) {
-    const a = geo.attributes[name];
-    if (a.array instanceof Float32Array && !a.normalized) continue;
-    const { itemSize, count } = a;
-    const flat = new Float32Array(count * itemSize);
-    for (let i = 0; i < count; i++) {
-      flat[i * itemSize] = a.getX(i);
-      if (itemSize > 1) flat[i * itemSize + 1] = a.getY(i);
-      if (itemSize > 2) flat[i * itemSize + 2] = a.getZ(i);
-      if (itemSize > 3) flat[i * itemSize + 3] = a.getW(i);
-    }
-    geo.setAttribute(name, new THREE.BufferAttribute(flat, itemSize));
-  }
-  return geo;
+  return flattenGlbGeometry(geo);
 }
 
-function loadPineVariants() {
+export function loadPineVariants() {
   if (pinePromise) return pinePromise;
   pinePromise = new Promise((resolve) => {
     createGLTFLoader().load(
@@ -1040,7 +1094,7 @@ function normalizeBoulderColor(mat, target = 0.62) {
   }
 }
 
-function loadBoulderVariant() {
+export function loadBoulderVariant() {
   if (boulderPromise) return boulderPromise;
   boulderPromise = new Promise((resolve) => {
     createGLTFLoader().load(
@@ -1050,7 +1104,7 @@ function loadBoulderVariant() {
         gltf.scene.updateMatrixWorld(true);
         gltf.scene.traverse((o) => {
           if (found || !o.isMesh || !o.geometry) return;
-          const geo = o.geometry.clone();
+          const geo = flattenGlbGeometry(o.geometry.clone());
           geo.applyMatrix4(o.matrixWorld);
           geo.computeBoundingBox();
           const bb = geo.boundingBox;
@@ -1910,7 +1964,7 @@ export class Environment {
     if (this.renderer) {
       // 烘焙赛道以前没开阴影（怕给几十个材质编译阴影分支）。代价是整张图所有东西
       // 都"浮"在地面上 —— 没有投影就没有体积感，这是画面显平的头号原因。
-      this.renderer.shadowMap.enabled = mapDef.id === 'canyon'
+      this.renderer.shadowMap.enabled = !!mapDef.voyage || mapDef.id === 'canyon'
         || mapDef.id === 'strait' || mapDef.style === 'lake' || mapDef.style === 'baked'
         || !!mapDef.lava;   // 熔岩夜景没有天光，赛艇全靠柱灯投影才不会"浮"在岩浆上
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -1945,7 +1999,7 @@ export class Environment {
     if (mapDef.cliffs) this.#buildCliffs(mapDef);
     // 岩岛/岩壁脚下的接触阴影：烘成一张俯视遮罩交给水面着色器压暗，
     // 不额外加透明贴片（低机位时贴片会被水面深度整片吃掉）
-    if (mapDef.id === 'canyon' || mapDef.id === 'lake' || mapDef.id === 'ocean') {
+    if (!mapDef.voyage && (mapDef.id === 'canyon' || mapDef.id === 'lake' || mapDef.id === 'ocean')) {
       this.#buildShoreShadowMask();
     }
     if (mapDef.icebergs) this.#buildIcebergs(mapDef);
@@ -1958,7 +2012,7 @@ export class Environment {
     }
     // 远景氛围（开阔水域才有）：跳跃鲸鱼 + 若即若离的帆船。
     // 熔岩海里出现鲸鱼和白帆会一秒破功，主题地图整组跳过。
-    if (mapDef.style !== 'canyon' && !mapDef.lava) {
+    if (!mapDef.voyage && mapDef.style !== 'canyon' && !mapDef.lava) {
       this.#buildWhales(mapDef);
       this.#buildShips(mapDef);
     }
@@ -1976,7 +2030,7 @@ export class Environment {
 
     // 熔岩主题：前面那批写实岸带/鲸船都跳过了，这里把远景补成火山群 + 光柱 + 火星。
     // 挂独立文件、只在 mapDef.lava 时创建，其余地图连这个 import 的构造路径都走不到。
-    if (mapDef.lava) this.lava = new LavaScenery(this.group, mapDef);
+    if (mapDef.lava && !mapDef.voyage) this.lava = new LavaScenery(this.group, mapDef);
 
     scene.add(this.group);
   }
@@ -2235,7 +2289,8 @@ export class Environment {
         : Math.atan2(ux, uz) + entry.turn;
       const url = `/models/${entry.file}`;
       // Large lighthouse assets are decoded progressively after the race has
-      // started. This avoids a simultaneous multi-GLB parse hitch.
+      // started. Keep a short base delay so the first frame/boat spawn is not
+      // competing with a multi-MB GLB parse; the rest are staggered.
       const timer = setTimeout(() => loadPropModel(url).then((gltf) => {
         const scene = gltf.scene.clone(true);
         const isLighthouse = entry.file.includes('lighthouse');
@@ -2283,7 +2338,7 @@ export class Environment {
           holder.userData.isLighthouse = isLighthouse;
           this.landmarks.push(holder);
         }
-      }).catch((err) => console.warn(`course prop load failed: ${url}`, err)), entries.indexOf(entry) * 700);
+      }).catch((err) => console.warn(`course prop load failed: ${url}`, err)), 800 + entries.indexOf(entry) * 700);
       this.landmarkTimers.push(timer);
     }
   }
@@ -3637,13 +3692,14 @@ export class Environment {
 
     // 烘焙赛道（Blender GLB）：所有环境装饰都由段模型自带，
     // 这里再撒浮标/岸/树只会和模型错位（用户反馈"浮桶没贴到模型上"）
-    if (mapDef.style === 'baked') return;
+    if (mapDef.style === 'baked' && !mapDef.voyage) return;
 
     // 纯水面赛道：程序化「红白浮标」（红色圆柱 + 白色锥顶的低模几何体）已按用户
     // 要求从全部地图移除。边缘标记交给 Track.#buildEdgeBuoys 的浮桶 / 导航灯船，
     // 这里不再重复摆一排。必须保留 return：后面是峡谷岩壁 / 河岸 / 树林逻辑，
     // 纯水面赛道一旦落下去会凭空长出岸和树。
-    if (mapDef.style === 'ocean') return;
+    if (mapDef.style === 'ocean' && !mapDef.voyage) return;
+    if(mapDef.voyage)return;
 
     if (isCanyon) {
       // 峡谷：两侧岩壁（硬边界）。材质统一走青灰岩 + 青绿草坡 + 浸水岩圈，
@@ -3905,13 +3961,43 @@ export class Environment {
       return true;
     };
     for (const isle of mapDef.islands) {
-      const base = new THREE.CylinderGeometry(isle.r, isle.r * 1.15, isle.h, 10);
-      base.translate(isle.x, isle.h / 2 - 1.2, isle.z);
-      isleMerge.add(base, rockMat);
       const topY = isle.h - 0.6 + isle.h * 0.25;
-      const top = new THREE.CylinderGeometry(isle.r * 0.85, isle.r, isle.h * 0.5, 10);
-      top.translate(isle.x, isle.h - 0.6, isle.z);
-      isleMerge.add(top, grassMat);
+      // 湖泊环线三座岛全部换成用户给的带房子/灯塔 GLB（2026-12-09 用户要求）；
+      // 按各自 isle.r / isle.h 适配尺寸，岸边布景和圆形碰撞体都保留。
+      const useGlb = mapDef.id === 'lake';
+      if (!useGlb) {
+        const base = new THREE.CylinderGeometry(isle.r, isle.r * 1.15, isle.h, 10);
+        base.translate(isle.x, isle.h / 2 - 1.2, isle.z);
+        isleMerge.add(base, rockMat);
+        const top = new THREE.CylinderGeometry(isle.r * 0.85, isle.r, isle.h * 0.5, 10);
+        top.translate(isle.x, isle.h - 0.6, isle.z);
+        isleMerge.add(top, grassMat);
+      } else {
+        const fallback = new THREE.Mesh(
+          new THREE.CylinderGeometry(isle.r, isle.r * 1.15, isle.h, 10), rockMat,
+        );
+        fallback.position.set(isle.x, isle.h / 2 - 1.2, isle.z);
+        fallback.castShadow = true;
+        fallback.receiveShadow = true;
+        this.group.add(fallback);
+        loadPropModel('/models/props/lake_island.glb').then((gltf) => {
+          if (!this.group?.parent) return;
+          const root = fitStaticGlb(gltf.scene.clone(true), isle.r * 2, Math.max(8, isle.h * 3), -1.2);
+          root.userData.propTag = 'lakeIsland';
+          root.position.x += isle.x;
+          root.position.z += isle.z;
+          root.traverse((o) => {
+            if (!o.isMesh) return;
+            o.castShadow = true;
+            o.receiveShadow = true;
+            for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+              if (m?.map) m.map.anisotropy = 4;
+            }
+          });
+          this.group.remove(fallback);
+          this.group.add(root);
+        }).catch(() => { /* 加载失败保留程序化岛兜底 */ });
+      }
       // 岛脚灌木 + 芦苇：水面交接处有贴地小件，岛体不会像一根柱子插在水里
       const shoreN = 4 + Math.floor(isle.r / 5);
       for (let b = 0; b < shoreN; b++) {
@@ -3941,7 +4027,9 @@ export class Environment {
             x: tx, z: tz, y: topY, h: 4.2 + this.rng() * 3.2,
             w: 1.4 + this.rng() * 0.7, rng: this.rng,
           };
-          this.#addTree({ ...tree, kind: this.rng() > 0.12 ? 'pine' : 'broad' });
+          const kind = this.rng() > 0.12 ? 'pine' : 'broad';
+          // GLB 岛自带树/灌木；这里仍把 rng 摇完，避免后续岛屿布景整体挪位。
+          if (!useGlb) this.#addTree({ ...tree, kind });
         }
       }
       // 岛缘礁石：主石半沉水面 + 苔藓顶 + 碎石
@@ -3964,14 +4052,15 @@ export class Environment {
       }
       // 岛顶靠边一块长苔藓的石头
       const ra = this.rng() * Math.PI * 2;
-      addShoreRock(decorMerge, mats, {
+      const topRock = {
         x: isle.x + Math.cos(ra) * isle.r * 0.55,
         z: isle.z + Math.sin(ra) * isle.r * 0.55,
         size: 1.2 + this.rng() * 0.8,
         seed: Math.round(isle.x * 3.3 + isle.z * 4.7) + 9,
         ry: this.rng() * Math.PI,
         baseY: topY - 0.1,
-      });
+      };
+      if (!useGlb) addShoreRock(decorMerge, mats, topRock);
       this.colliders.push({
         type: 'island',
         x: isle.x,
@@ -4383,7 +4472,7 @@ export class Environment {
       let mat = null;
       gltf.scene.traverse((obj) => {
         if (geo || !obj.isMesh) return;
-        geo = obj.geometry.clone();
+        geo = flattenGlbGeometry(obj.geometry.clone());
         geo.applyMatrix4(obj.matrixWorld);
         mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
       });
@@ -4494,7 +4583,7 @@ export class Environment {
         let mat = null;
         gltf.scene.traverse((obj) => {
           if (geo || !obj.isMesh) return;
-          geo = obj.geometry.clone();
+          geo = flattenGlbGeometry(obj.geometry.clone());
           geo.applyMatrix4(obj.matrixWorld);
           mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
         });
@@ -4740,7 +4829,7 @@ export class Environment {
       const byMat = new Map();
       gltf.scene.traverse((obj) => {
         if (!obj.isMesh) return;
-        const geo = obj.geometry.clone();
+        const geo = flattenGlbGeometry(obj.geometry.clone());
         geo.applyMatrix4(obj.matrixWorld);
         // 合并要求属性集合一致：这批模型没有贴图，uv 直接丢掉
         for (const key of Object.keys(geo.attributes)) {
@@ -4924,32 +5013,30 @@ export class Environment {
     const seabed = new THREE.Mesh(buildGroundGeo(600, 16, 48, 0), seabedMat);
     this.group.add(seabed);
 
-    // 全海底铺沙色基底，贝壳按规则网格铺开，避免只在少数随机斑块出现。
-    const shellGeo = new THREE.TorusGeometry(0.58, 0.14, 6, 10, Math.PI * 1.35);
-    const shells = new THREE.InstancedMesh(shellGeo, shellMat, 625);
-    const shellDummy = new THREE.Object3D();
-    let shellIndex = 0;
+    // 全海底铺沙色基底；贝壳改为 shell_sculpture GLB（异步实例化，见 #loadPalaceProps）。
+    this.palaceShellSpots = [];
     for (let gx = -288; gx <= 288; gx += 24) {
       for (let gz = -288; gz <= 288; gz += 24) {
         const d = Math.hypot(gx, gz);
         if (d > 300) continue;
         const jx = (rng() - 0.5) * 8;
         const jz = (rng() - 0.5) * 8;
-        shellDummy.position.set(gx + jx, seabedY(gx + jx, gz + jz) + 0.22, gz + jz);
-        shellDummy.rotation.set(-Math.PI / 2, 0, rng() * Math.PI);
-        shellDummy.scale.setScalar(0.65 + rng() * 0.65);
-        shellDummy.updateMatrix();
-        shells.setMatrixAt(shellIndex++, shellDummy.matrix);
+        const ry = rng() * Math.PI;
+        const s = 0.65 + rng() * 0.65;
+        const px = gx + jx, pz = gz + jz;
+        this.palaceShellSpots.push({
+          x: px, y: seabedY(px, pz) + 0.12, z: pz,
+          width: 1.6 * s, height: 0.62 * s, ry,
+        });
       }
     }
-    shells.count = shellIndex;
-    shells.instanceMatrix.needsUpdate = true;
-    this.group.add(shells);
 
     // 小鱼仅参与视觉动画，不加入 Environment.colliders。
     const fishGroup = new THREE.Group();
     const fishBodyGeo = new THREE.ConeGeometry(0.65, 2.4, 6);
     const fishTailGeo = new THREE.ConeGeometry(0.48, 0.9, 5);
+    // 用户给的蝴蝶鱼 GLB：72KB / 600 面，替换原来的双圆锥；加载失败保留圆锥兜底。
+    const fishModelPromise = loadPropModel('/models/props/small_fish.glb').catch(() => null);
     let fishIndex = 0;
     // 单条鱼：沿 x 游动 + 轻微滚转；span 限定巡游区间（鱼群取群心 ±15）
     const addFish = (x, y, z, scale, span = 160) => {
@@ -4966,6 +5053,25 @@ export class Environment {
       fish.position.set(x, y, z);
       fish.scale.setScalar(scale);
       fishGroup.add(fish);
+      fishModelPromise.then((gltf) => {
+        if (!gltf || !fishGroup.parent) return;
+        const model = fitStaticGlb(gltf.scene.clone(true), 2.6, 1.8, -0.9);
+        model.userData.propTag = 'smallFish';
+        // 模型头部朝 -X：dir>0（沿 +X 游）时转 180°，否则保持原朝向。
+        model.rotation.y = dir > 0 ? Math.PI : 0;
+        model.traverse((o) => {
+          if (!o.isMesh) return;
+          o.castShadow = false;
+          o.receiveShadow = false;
+          for (const m of (Array.isArray(o.material) ? o.material : [o.material])) {
+            if (m?.map) m.map.anisotropy = 4;
+          }
+        });
+        body.visible = false;
+        tail.visible = false;
+        fish.rotation.y = 0;
+        fish.add(model);
+      });
       this.palaceAnims.fish.push({
         mesh: fish, speed: (2.2 + rng() * 2.4) * dir, phase: rng() * 6,
         homeY: y, minX: x - span, maxX: x + span,
@@ -5032,9 +5138,8 @@ export class Environment {
     caustics.visible = false;
     this.caustics = caustics;
     this.group.add(caustics);
-    // 海床散石：大块礁石半埋沙中（顶部带苔藓）+ 周围碎石，全部合批
-    const seabedRockMerge = new StaticMerge();
-    const shoreSet = getShoreMats();
+    // 海床散石：全部换成 rock_boulder GLB（异步实例化，见 #loadPalaceProps）
+    this.palaceRockSpots = [];
     for (let i = 0; i < 9; i++) {
       const a = rng() * Math.PI * 2;
       const d = 70 + rng() * 190;
@@ -5042,17 +5147,11 @@ export class Environment {
       const z = Math.sin(a) * d;
       const size = 3.2 + rng() * 3.4;
       const gy = seabedY(x, z);
-      const cy = gy + size * 0.18;
-      const parts = buildCanyonBoulder({
-        radius: size, halfHeight: size * 0.8, centerY: cy,
-        seed: Math.round(x * 5.3 + z * 8.1) + 400,
-        waterY: gy, grass: true,
+      const ry = rng() * Math.PI;
+      this.palaceRockSpots.push({
+        x, y: gy - size * 0.18, z, ry,
+        width: size * 2.1, height: size * 1.5,
       });
-      for (const key of ['rockA', 'rockB', 'grass', 'wet']) {
-        if (parts[key]) {
-          seabedRockMerge.add(parts[key], shoreSet[key], trs(x, cy, z, 0, rng() * Math.PI, 0, 1, 1, 1));
-        }
-      }
     }
     for (let i = 0; i < 22; i++) {
       const a = rng() * Math.PI * 2;
@@ -5060,13 +5159,12 @@ export class Environment {
       const r = 1.2 + rng() * 3;
       const x = Math.cos(a) * d;
       const z = Math.sin(a) * d;
-      seabedRockMerge.add(
-        new THREE.DodecahedronGeometry(r, 0),
-        rng() > 0.5 ? ruinMat2 : rockMat,
-        trs(x, seabedY(x, z) + r * 0.3, z, 0, rng() * Math.PI, 0, 1, 0.8, 1),
-      );
+      const ry = rng() * Math.PI;
+      this.palaceRockSpots.push({
+        x, y: seabedY(x, z) - r * 0.25, z, ry,
+        width: r * 2.0, height: r * 1.35,
+      });
     }
-    seabedRockMerge.flush(this.group, 'palace-seabed-rocks');
 
     // 潜行区折线采样（含端部斜坡深度剖面，与 Track.diveHeightAt 一致）
     const sampleDive = (pts, depth, step = 7) => {
@@ -5095,13 +5193,12 @@ export class Environment {
       return out;
     };
 
-    // 2) 每段潜行区：玻璃隧道 + 金色环肋 + 柱廊 + 光柱 + 海床水晶 + 入口珊瑚门
-    // 入口/出口原来是"裸石柱 + 半圆环 + 八面体宝石"的程序化几何（用户点名的图2红框），
-    // 现在只在两侧记录位置，统一换成带贴图的珊瑚礁 GLB（#loadPalaceProps 加载）。
+    // 2) 每段潜行区：玻璃隧道 + 石环肋 + 柱廊 + 光柱 + 海床水晶 + 入口石柱门
+    // 入口/出口改为海蚀断柱 GLB；珊瑚按用户要求不再使用。
     this.palaceArchSpots = [];
     const diveArch = (p, dirTo, R) => {
       // dirTo 是"沿赛道的两采样点差"，长度约 14m；必须归一化，否则 lateral 偏移
-      // 会被乘成一百多米，珊瑚门柱直接飞到赛道外面（原石拱也是这个隐藏 bug）。
+      // 会被乘成一百多米，门柱直接飞到赛道外面（原石拱也是这个隐藏 bug）。
       const dl = Math.hypot(dirTo.x, dirTo.z) || 1;
       const ux = dirTo.x / dl;
       const uz = dirTo.z / dl;
@@ -5110,17 +5207,21 @@ export class Environment {
       for (const side of [-1, 1]) {
         const px = -uz * archR * side;
         const pz = ux * archR * side;
+        const ax = p.x + px, az = p.z + pz;
         this.palaceArchSpots.push({
-          x: p.x + px, z: p.z + pz, y: -2.6,
-          width: 6.4 + rng() * 1.6,
+          x: ax, z: az, y: seabedY(ax, az),
+          width: 4.2 + rng() * 1.4,
+          height: 10.5 + rng() * 2,
           ry: yaw + side * 0.5 + rng() * 0.4,
         });
       }
     };
 
-    // 低模珊瑚簇 / 成束海草：沿潜行区两侧摆，气泡从这里冒出来
-    const reefMerge = new StaticMerge();
-    // 柱廊 / 碎石这类硬质结构单独合批：数量翻倍后不再增加 draw call
+    // 海草 / 石柱 / 碎石位置先收集，统一由带贴图 GLB 实例化加载
+    this.palaceKelpSpots = this.palaceKelpSpots || [];
+    this.palacePillarSpots = [];
+    this.palaceRubbleSpots = [];
+    this.palaceTunnelRibSpots = [];
     const structMerge = new StaticMerge();
     // mergeGeometries 要求整桶的索引属性一致：圆柱/圆环带 index、多面体不带，
     // 统一转成非索引再进桶，否则整桶合并失败（柱廊直接不显示）
@@ -5129,33 +5230,19 @@ export class Environment {
       if (g !== geo) geo.dispose();
       structMerge.add(g, mat, matrix);
     };
-    const coralMats = [coralPinkMat, coralTealMat, coralPurpleMat];
-    const addCoralCluster = (x, z, y, s) => {
-      reefMerge.add(
-        new THREE.DodecahedronGeometry(0.85 * s, 0), rockMat,
-        trs(x, y + 0.18 * s, z, 0, rng() * 3, 0, 1, 0.7, 1),
-      );
-      const mat = coralMats[Math.floor(rng() * coralMats.length)];
-      const branches = 5 + Math.floor(rng() * 3);
-      for (let b = 0; b < branches; b++) {
-        const len = (0.9 + rng() * 1.3) * s;
-        const geo = new THREE.ConeGeometry((0.15 + rng() * 0.1) * s, len, 5);
-        geo.translate(0, len / 2, 0);
-        geo.rotateZ(0.22 + rng() * 0.55);
-        geo.rotateY(rng() * Math.PI * 2);
-        geo.translate(x + (rng() - 0.5) * 0.7 * s, y, z + (rng() - 0.5) * 0.7 * s);
-        reefMerge.add(geo, mat);
-      }
-    };
+    // 珊瑚已按用户要求全部删除；只保留海草，统一换成 hazard_kelp GLB。
     const addSeagrass = (x, z, y, s) => {
-      for (let b = 0; b < 6; b++) {
-        const len = (1.3 + rng() * 1.7) * s;
-        const geo = new THREE.ConeGeometry(0.09 * s, len, 4);
-        geo.translate(0, len / 2, 0);
-        geo.rotateZ(0.1 + rng() * 0.34);
-        geo.rotateY(rng() * Math.PI * 2);
-        geo.translate(x + (rng() - 0.5) * 1.3 * s, y, z + (rng() - 0.5) * 1.3 * s);
-        reefMerge.add(geo, rng() > 0.5 ? grassMatA : grassMatB);
+      // 一簇海草用 3 株错位摆放，保持原“成片”密度但不再生成绿色圆锥。
+      for (let b = 0; b < 3; b++) {
+        const kx = x + (rng() - 0.5) * 1.3 * s;
+        const kz = z + (rng() - 0.5) * 1.3 * s;
+        this.palaceKelpSpots.push({
+          x: kx, y, z: kz,
+          ry: rng() * Math.PI * 2,
+          rz: (rng() - 0.5) * 0.24,
+          width: (0.9 + rng() * 0.5) * s,
+          height: (1.6 + rng() * 1.4) * s,
+        });
       }
     };
     const ventSpots = [];
@@ -5173,22 +5260,18 @@ export class Environment {
       tube.renderOrder = 2;
       this.group.add(tube);
 
-      // 环肋：古旧石环（比金环更贴合遗迹基调），偶发苔藓斑块
+      // 环肋：换成带贴图的 tunnel_rib GLB；苔藓已烘进石柱贴图
       for (let i = 1; i < samples.length; i += 4) {
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(W * 0.76, 0.32, 8, 20), stoneMat);
-        ring.position.copy(samples[i]);
-        ring.lookAt(samples[Math.min(i + 1, samples.length - 1)]);
-        this.group.add(ring);
-        if (i % 8 === 1) {
-          const mossRing = new THREE.Mesh(new THREE.TorusGeometry(W * 0.76, 0.36, 8, 20, Math.PI * 0.7), mossMat);
-          mossRing.position.copy(ring.position);
-          mossRing.quaternion.copy(ring.quaternion);
-          this.group.add(mossRing);
-        }
+        const p = samples[i];
+        const nxt = samples[Math.min(i + 1, samples.length - 1)];
+        this.palaceTunnelRibSpots.push({
+          x: p.x, y: p.y, z: p.z,
+          lookAt: { x: nxt.x, y: nxt.y, z: nxt.z },
+          width: W * 1.52, height: W * 1.52, center: true,
+        });
       }
 
-      // 两侧柱廊：灰褐色古旧石柱，有的断口、有的倾斜，柱脚长苔藓
-      // 柱子间距从 3 个采样点缩到 2 个，柱身加粗，断柱脚下补碎石与倒塌柱段
+      // 两侧柱廊：全部换成 sea_eroded_pillar GLB（石纹 + 苔藓贴图），断柱/倒柱复用同模型
       for (let i = 2; i < samples.length - 2; i += 2) {
         const p = samples[i];
         const nxt = samples[i + 1];
@@ -5199,50 +5282,30 @@ export class Environment {
           const x = p.x + nx * (W + 6) * side;
           const z = p.z + nz * (W + 6) * side;
           const gy = seabedY(x, z);
-          // 柱顶必须留在水下：p.y 在潜行区两端抬到 0，原来 +4 会让柱子从水面
-          // 直接戳出来（图2里那根光秃秃的棕色圆柱）。压到水面下 1.2m。
           const topY = Math.min(p.y + 4, -1.2);
           const fullH = topY - gy;
           if (fullH < 2) continue;
           const broken = rng() > 0.62;
           const h = broken ? fullH * (0.36 + rng() * 0.34) : fullH;
           const tilt = broken ? (rng() - 0.5) * 0.16 : (rng() - 0.5) * 0.05;
-          addStruct(
-            new THREE.CylinderGeometry(broken ? 0.8 : 1.15, 1.55, h, 8),
-            stoneMat,
-            trs(x, gy + h / 2, z, 0, rng() * Math.PI, tilt),
-          );
-          // 柱脚苔藓圈
-          const mossH = Math.min(2.6, h * 0.28);
-          addStruct(
-            new THREE.CylinderGeometry(1.58, 1.66, mossH, 8),
-            mossMat,
-            trs(x, gy + mossH / 2 + 0.05, z, 0, rng() * Math.PI, tilt),
-          );
+          this.palacePillarSpots.push({
+            x, y: gy, z, ry: rng() * Math.PI, rz: tilt,
+            width: broken ? 2.5 : 3.0, height: h,
+          });
           if (broken) {
-            // 断柱脚边散落柱段碎块，断口才不像凭空截断
             const n = 1 + (rng() > 0.45 ? 1 : 0);
             for (let rb = 0; rb < n; rb++) {
               const rr = 0.55 + rng() * 0.75;
-              addStruct(
-                new THREE.DodecahedronGeometry(rr, 0),
-                rng() > 0.5 ? stoneDarkMat : stoneMat,
-                trs(
-                  x + (rng() - 0.5) * 3, gy + rr * 0.55, z + (rng() - 0.5) * 3,
-                  0, rng() * Math.PI, 0, 1, 0.72, 1,
-                ),
-              );
+              this.palaceRubbleSpots.push({
+                x: x + (rng() - 0.5) * 3, y: gy - rr * 0.15, z: z + (rng() - 0.5) * 3,
+                ry: rng() * Math.PI, width: rr * 2.2, height: rr * 1.5,
+              });
             }
-            // 倒下的柱段横躺
-            const fallenGeo = new THREE.CylinderGeometry(0.72, 0.8, 2.6 + rng() * 2.6, 8);
-            addStruct(
-              fallenGeo,
-              stoneMat,
-              trs(
-                x + (rng() - 0.5) * 4.4, gy + 0.7, z + (rng() - 0.5) * 4.4,
-                0, rng() * Math.PI, Math.PI / 2,
-              ),
-            );
+            const fallenLen = 2.6 + rng() * 2.6;
+            this.palacePillarSpots.push({
+              x: x + (rng() - 0.5) * 4.4, y: gy + 0.7, z: z + (rng() - 0.5) * 4.4,
+              ry: rng() * Math.PI, rz: Math.PI / 2, width: 1.6, height: fallenLen,
+            });
           } else {
             const cap = new THREE.TorusGeometry(0.98, 0.14, 6, 14, Math.PI * 1.35);
             addStruct(
@@ -5293,24 +5356,20 @@ export class Environment {
         this.palaceAnims.crystals.push(crystal);
       }
 
-      // 两侧珊瑚簇 + 海草，记录气泡涌出口（离赛道更近、尺度更大，坐艇上能看清）
-      // 沿潜行段均分采样点，保证每一段两侧都有珊瑚，不会全挤在一处
-      const coralN = 12;
-      for (let k = 0; k < coralN; k++) {
-        const ci = Math.min(samples.length - 2, 1 + Math.floor((k * (samples.length - 2)) / coralN));
+      // 两侧海草，记录气泡涌出口；珊瑚按用户要求已全部删除
+      const kelpN = 12;
+      for (let k = 0; k < kelpN; k++) {
+        const ci = Math.min(samples.length - 2, 1 + Math.floor((k * (samples.length - 2)) / kelpN));
         const p = samples[ci];
         const q = samples[Math.min(ci + 1, samples.length - 1)];
         const dx = q.x - p.x, dz = q.z - p.z;
         const l = Math.hypot(dx, dz) || 1;
         const ox = -dz / l, oz = dx / l;
         const side = k % 2 ? 1 : -1;
-        // 珊瑚带压在隧道边缘与柱廊之间（14.5~18.5m），贴着航道才看得见
         const off = W + 2.5 + rng() * 4;
         const x = p.x + ox * off * side;
         const z = p.z + oz * off * side;
         const y = seabedY(x, z);
-        const cs = 1.4 + rng() * 1.0;
-        addCoralCluster(x, z, y, cs);
         // 两簇里挑一簇当气泡喷口，避免满屏气泡
         if (k % 3 === 1) ventSpots.push([x, y + 0.5, z]);
         if (k % 2 === 0) {
@@ -5341,7 +5400,6 @@ export class Environment {
       diveArch(first, { x: second.x - first.x, z: second.z - first.z }, W + 1.5);
       diveArch(last, { x: last.x - prev.x, z: last.z - prev.z }, W + 1.5);
     }
-    reefMerge.flush(this.group, 'palace-reef');
     structMerge.flush(this.group, 'palace-colonnade');
 
     // 3) 右侧积木建筑 → 半塌石遗迹：残墙分段不等高、断柱、横躺柱段、散落石块
@@ -5455,26 +5513,22 @@ export class Environment {
     this.group.add(atrium);
     this.palaceAtrium = atrium;
     // Deterministic seabed ruins around (never inside) the racing corridor.
-    const ruins = new THREE.Group();
-    ruins.position.copy(atrium.position);
-    ruins.rotation.y = atrium.rotation.y;
+    // 换成同一批海蚀断柱 GLB，位置/碰撞完全不动。
     for (let i = 0; i < 10; i++) {
       const side = i % 2 ? 1 : -1;
       const along = -24 + (i * 11) % 54;
       const lateral = atriumSide + 5 + (i % 3) * 2.5;
       const h = 2.2 + (i % 4) * 1.4;
-      const piece = i % 3 === 0
-        ? new THREE.Mesh(new THREE.BoxGeometry(3.8 + (i % 2), h * 0.55, 1.4), ruinMat2)
-        : new THREE.Mesh(new THREE.CylinderGeometry(0.55 + (i % 2) * 0.2, 0.8, h, 7), ruinMat);
-      piece.position.set(side * lateral, h * 0.5, along);
-      piece.rotation.y = (i * 0.73) % (Math.PI * 2);
-      piece.rotation.z = (i % 3 === 0 ? -0.12 : 0.06) * side;
-      piece.castShadow = false;
-      piece.receiveShadow = false;
-      ruins.add(piece);
+      const local = new THREE.Vector3(side * lateral, 0, along)
+        .applyAxisAngle(new THREE.Vector3(0, 1, 0), atrium.rotation.y)
+        .add(atrium.position);
+      this.palacePillarSpots.push({
+        x: local.x, y: local.y, z: local.z,
+        ry: atrium.rotation.y + (i * 0.73) % (Math.PI * 2),
+        rz: (i % 3 === 0 ? -0.12 : 0.06) * side,
+        width: i % 3 === 0 ? 3.6 : 2.2, height: h,
+      });
     }
-    this.group.add(ruins);
-    this.palaceRuins = ruins;
     // Explicit side volumes keep boats in the central aisle and rebound them
     // gently instead of allowing them to tunnel through palace scenery.
     const sideX = -pfz / plen;
@@ -5530,91 +5584,54 @@ export class Environment {
       this.palaceAnims.pearls.push({ mesh: pearl, baseY, phase: rng() * 6 });
     }
 
-    // 4) 亚特兰蒂斯遗迹（环形石柱殿 + 中央水晶祭坛）
-    const temple = new THREE.Group();
-    const floor = new THREE.Mesh(new THREE.CylinderGeometry(22, 24, 2.5, 12), ruinMat2);
-    floor.position.y = 1.25;
-    temple.add(floor);
+    // 4) 亚特兰蒂斯遗迹：环形柱廊换成海蚀断柱 GLB，只保留会转的水晶祭坛核心
+    const TX = -90, TZ = -75;
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
       const broken = rng() > 0.65;
       const h = broken ? 4 + rng() * 6 : 13;
-      const col = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.4, h, 8), broken ? ruinMat2 : ruinMat);
-      col.position.set(Math.cos(a) * 16, 2.5 + h / 2, Math.sin(a) * 16);
-      temple.add(col);
-      if (!broken) {
-        const cap = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.1, 3.2), ruinMat);
-        cap.position.set(Math.cos(a) * 16, 2.5 + h + 0.55, Math.sin(a) * 16);
-        temple.add(cap);
-      }
+      this.palacePillarSpots.push({
+        x: TX + Math.cos(a) * 16, y: SEABED, z: TZ + Math.sin(a) * 16,
+        ry: -a, rz: broken ? 0.08 : 0, width: 2.6, height: h,
+      });
     }
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(16, 0.9, 8, 24), ruinMat);
-    ring.position.y = 17;
-    ring.rotation.x = Math.PI / 2;
-    temple.add(ring);
-    const altar = new THREE.Mesh(new THREE.CylinderGeometry(3.5, 4.5, 3, 8), ruinMat);
-    altar.position.y = 4;
-    temple.add(altar);
+    const temple = new THREE.Group();
     const heart = new THREE.Mesh(new THREE.OctahedronGeometry(3), crystalMat);
     heart.position.y = 9.5;
     temple.add(heart);
     this.palaceAnims.crystals.push(heart);
-    temple.position.set(-90, SEABED, -75);
+    temple.position.set(TX, SEABED, TZ);
     this.group.add(temple);
 
-    // 守卫巨像（方块基座 + 圆柱身体 + 球头 + 锥顶）就是图2里那个"棋子"造型。
-    // 整组换成带贴图的珊瑚巨礁 + 周边碎石堆（#loadPalaceProps 统一加载），
-    // 位置不动，仍然守着遗迹外圈。
-    this.palaceCoralSpots = this.palaceCoralSpots || [];
+    // 守卫巨像换成 rock_boulder 碎石堆；珊瑚按用户要求全部删除，位置不动。
     this.palaceBoulderSpots = this.palaceBoulderSpots || [];
     const giantReef = (x, z) => {
-      this.palaceCoralSpots.push({
-        x, z, y: SEABED, width: 20 + rng() * 4, ry: rng() * Math.PI * 2,
-      });
-      for (let i = 0; i < 3; i++) {
+      rng(); // 保留原巨礁宽度随机流
+      for (let i = 0; i < 4; i++) {
         const a = rng() * Math.PI * 2;
-        const d = 9 + rng() * 8;
+        const d = 6 + rng() * 11;
         const bx = x + Math.cos(a) * d;
         const bz = z + Math.sin(a) * d;
         this.palaceBoulderSpots.push({
-          x: bx, z: bz, y: seabedY(bx, bz) - 0.6,
-          width: 7 + rng() * 6, ry: rng() * Math.PI * 2,
+          x: bx, z: bz, y: seabedY(bx, bz) - 0.8,
+          width: 7 + rng() * 6, height: 5 + rng() * 4, ry: rng() * Math.PI * 2,
         });
       }
     };
     giantReef(-114, -69);
-    // 第二个巨像原来立在 (-161,-106)，正好挡在新加的白色欧式宫殿（-178,-110）正前方 ——
-    // 从 A→B 走廊看过去，宫殿被它挡掉一大半。挪到遗迹外侧，仍然守着那片遗迹。
+    // 第二个巨像原来立在 (-161,-106)，正好挡在白色欧式宫殿正前方；挪到遗迹外侧。
     giantReef(-203, -62);
 
-    // 5) 水面龙门（红柱 + 金顶中式牌楼）@ 水面段赛道门
+    // 5) 水面龙门换成 dragon_gate GLB，位置与朝向保持原样
+    this.palaceDragonArchSpots = [];
     const dragonArch = (i) => {
       const g = gates[i];
       const n = gates[(i + 1) % gates.length];
       const dx = n[0] - g[0], dz = n[1] - g[1];
-      const len = Math.hypot(dx, dz) || 1;
-      const nx = -dz / len, nz = dx / len;
-      const R = W + 3;
-      const arch = new THREE.Group();
-      for (const side of [-1, 1]) {
-        const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.1, 11, 8), woodMat);
-        pillar.position.set(nx * R * side, 5.5, nz * R * side);
-        arch.add(pillar);
-      }
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(R * 2 + 2, 1.3, 1.5), goldMat);
-      beam.position.y = 11;
-      arch.add(beam);
-      const roof = new THREE.Mesh(new THREE.ConeGeometry(R * 0.6, 4, 4), goldMat);
-      roof.position.y = 13.5;
-      roof.rotation.y = Math.PI / 4;
-      arch.add(roof);
-      const pearl = new THREE.Mesh(new THREE.TorusGeometry(0.72, 0.11, 6, 14, Math.PI * 1.35), edgeMarkerMat);
-      pearl.position.y = 16;
-      pearl.rotation.x = -Math.PI / 2;
-      arch.add(pearl);
-      arch.position.set(g[0], 0, g[1]);
-      arch.rotation.y = Math.atan2(dx, dz);
-      this.group.add(arch);
+      this.palaceDragonArchSpots.push({
+        x: g[0], z: g[1], groundY: 0,
+        width: (W + 3) * 2 + 2, ry: Math.atan2(dx, dz),
+      });
     };
     dragonArch(7);
     dragonArch(13);
@@ -5720,6 +5737,36 @@ export class Environment {
       if (holder && this.palaceAnims) {
         this.palaceAnims.gates.push({ holder, baseY: holder.position.y, period: mapDef.palaceGate?.period || 7, phase: mapDef.palaceGate?.phase || 0.2, travel: mapDef.palaceGate?.travel || 9 });
       }
+      // 水面龙门（gate 7/13/16）：不用 dragon_gate GLB。
+      // 这个 GLB 是**实心带顶的建筑**（Object_2 有完整屋顶/侧壁），
+      // #addProp 按 width=32m 缩放后变成 25.6×12×26.9m 的实心拱壳，
+      // 赛道从它底下穿过时玩家会钻进模型内部，看到"惊悚的内部构造"
+      // （用户实机截图：终点前那块横跨水面的巨大棕白拱体）。
+      // 恢复原来的程序化中空牌楼：两根红柱 + 金顶横梁，船从中间正常穿过。
+      for (const spot of this.palaceDragonArchSpots || []) {
+        const arch = new THREE.Group();
+        const R = W + 3;
+        const woodMat = new THREE.MeshStandardMaterial({ color: 0xa8593f, roughness: 0.8, flatShading: true });
+        const goldMat = new THREE.MeshStandardMaterial({
+          color: 0xffd257, emissive: 0x9a6a00, emissiveIntensity: 0.6,
+          roughness: 0.35, metalness: 0.5, flatShading: true,
+        });
+        for (const side of [-1, 1]) {
+          const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.1, 11, 8), woodMat);
+          pillar.position.set(R * side, 5.5, 0);
+          arch.add(pillar);
+        }
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(R * 2 + 2, 1.3, 1.5), goldMat);
+        beam.position.y = 11;
+        arch.add(beam);
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(R * 0.6, 4, 4), goldMat);
+        roof.position.y = 13.5;
+        roof.rotation.y = Math.PI / 4;
+        arch.add(roof);
+        arch.position.set(spot.x, 0, spot.z);
+        arch.rotation.y = spot.ry;
+        this.group.add(arch);
+      }
     }, undefined, (err) => console.warn('dragon_gate 加载失败', err));
 
     // 珊瑚宫殿（东海龙宫主殿）@ 第一段稳定深水区。
@@ -5784,67 +5831,39 @@ export class Environment {
       });
     }, undefined, (err) => console.warn('shipwreck 加载失败', err));
 
-    // 珊瑚礁群：两段潜行区海床散布（8 处，尺寸/朝向随机但确定性）
-    loader.load('/models/coral_reef.glb', (g) => {
-      const spots = [
-        [128, 122], [70, 162], [8, 114], [-56, 124],     // 第一段（龙宫隧道沿线）
-        [-176, -28], [-136, -98], [-82, -150], [-16, -104], // 第二段（亚特兰蒂斯沿线）
-      ];
-      const authoredSpots = [[138, 112], [116, 160], [54, 178], [0, 155], [-166, -36], [-126, -112], [50, -146], [112, -112]];
-      for (const [i, pair] of spots.entries()) {
-        const [x, z] = authoredSpots[i] || pair;
-        const clone = { scene: g.scene.clone() };
-        const holder = this.#addProp(clone, {
-          x, z, groundY: SEABED,
-          // Keep the authored coral as small seabed dressing. It is visual
-          // only (no collider), so boats cannot tunnel into it or get stuck.
-          width: 4.5 + rng() * 4.0,
-          ry: rng() * Math.PI * 2,
-        });
-        if (holder) {
-          holder.visible = true;
-          holder.traverse((obj) => {
-            if (obj.isMesh) {
-              obj.castShadow = false;
-              obj.receiveShadow = false;
-              obj.frustumCulled = true;
-            }
-          });
-        }
-      }
-    }, undefined, (err) => console.warn('coral_reef 加载失败', err));
-
     // ---------- 程序化几何 → 带贴图 GLB（用户点名的"丑几何体"） ----------
-    // 潜行区入口/出口的珊瑚门柱、遗迹外圈替换巨像的珊瑚巨礁，全部用 coral_reef
-    // 这张贴图模型；周围再撒一圈 rock_boulder 碎石，避免孤零零一块珊瑚。
-    const archSpots = this.palaceArchSpots || [];
-    const coralSpots = this.palaceCoralSpots || [];
-    const boulderSpots = this.palaceBoulderSpots || [];
-    this.palaceArchProps = [];
-    if (archSpots.length || coralSpots.length) {
-      loader.load('/models/coral_reef.glb', (g) => {
-        for (const spot of [...archSpots, ...coralSpots]) {
-          const clone = { scene: g.scene.clone() };
-          const holder = this.#addProp(clone, {
-            x: spot.x, z: spot.z, groundY: spot.y, width: spot.width, ry: spot.ry,
-          });
-          if (holder) {
-            holder.visible = true;
-            this.palaceArchProps.push(holder);
-          }
+    // 珊瑚（含 coral_reef.glb）按用户要求全部删除；只保留海草与石质布景。
+    const addInstances = (url, spots, label, mode = 'fit') => {
+      if (!spots || !spots.length) return;
+      loader.load(url, (g) => {
+        const inst = instanceGlbSpots(g, spots, mode);
+        if (inst) {
+          inst.name = `palace-${label}`;
+          this.group.add(inst);
         }
-      }, undefined, (err) => console.warn('coral_reef 替换件加载失败', err));
-    }
-    if (boulderSpots.length) {
-      loader.load('/models/rock_boulder.glb', (g) => {
-        for (const spot of boulderSpots) {
-          const clone = { scene: g.scene.clone() };
-          this.#addProp(clone, {
-            x: spot.x, z: spot.z, groundY: spot.y, width: spot.width, ry: spot.ry,
-          });
-        }
-      }, undefined, (err) => console.warn('rock_boulder 加载失败', err));
-    }
+      }, undefined, (err) => console.warn(`${label} 加载失败`, err));
+    };
+    addInstances(
+      SEA_PILLAR_URL,
+      [...(this.palacePillarSpots || []), ...(this.palaceArchSpots || [])],
+      'sea-pillars',
+    );
+    addInstances(
+      SEA_ROCK_URL,
+      [
+        ...(this.palaceRockSpots || []),
+        ...(this.palaceRubbleSpots || []),
+        ...(this.palaceBoulderSpots || []),
+      ],
+      'rocks',
+      'uniform',
+    );
+    addInstances(SEA_SHELL_URL, this.palaceShellSpots || [], 'shells', 'uniform');
+    // 新海草高宽比 ≈1.1（原面片 ≈3.7），改 fit 模式让 spots 里的 height 生效，否则会矮一半。
+    addInstances(SEA_KELP_URL, this.palaceKelpSpots || [], 'kelp', 'fit');
+    // 旧 tunnel_rib.glb 只有 4.99m 高却被拉到 18.24m，变成一排高瘦灰墙；
+    // 换成 Blender 生成的单位石环（2.07m 外径 / 0.31m 管径的最终视觉口径）。
+    addInstances(SEA_RIB_URL, this.palaceTunnelRibSpots || [], 'tunnel-ribs', 'uniform');
 
   }
 

@@ -132,7 +132,9 @@ try {
   host.send({ t: 'mode', modeId: 'boss' });
   await host.waitWhere('roster', (r) => r.mode === 'boss');
 
-  child = spawn(edge, ['--headless', '--no-sandbox', '--disable-gpu',
+  // 真 GPU 无头：项目硬规则（禁 --disable-gpu）。老式 --headless + SwiftShader
+  // 下 Effekseer/WASM 上下文丢失会让主菜单加载卡死，进而误报频率断言。
+  child = spawn(edge, ['--headless=new', '--no-sandbox', '--use-angle=d3d11',
     `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`,
     '--window-size=960,560', BASE], { stdio: 'ignore' });
 
@@ -180,16 +182,16 @@ try {
   ok(true, '浏览器以"客人"身份进入大厅');
 
   // 客人选艇 + 准备（走真实 UI，顺便验一遍大厅在联机下能不能用）
-  await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机'), 12000).catch(() => null);
+  await host.waitWhere('roster', (r) => r.players.some((p) => p.name.includes('客机')), 12000).catch(() => null);
   await ev(`document.querySelector('#btn-lobby-boat').click()`);
   await waitFor(`!!document.querySelector('#lobby-pick-body [data-boat="cow"]')`, '选艇抽屉');
   await ev(`document.querySelector('#lobby-pick-body [data-boat="cow"]').click()`);
   await ev(`(function(){const c=document.querySelector('#btn-lobby-pick-close');if(c)c.click();return 1})()`);
-  const pickedRoster = await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机' && p.boatId === 'cow'), 15000).catch(() => null);
+  const pickedRoster = await host.waitWhere('roster', (r) => r.players.some((p) => p.name.includes('客机') && p.boatId === 'cow'), 15000).catch(() => null);
   if (!pickedRoster) console.error('  debug roster:', JSON.stringify([...host.msgs].reverse().find((m) => m.t === 'roster')?.players));
   ok(!!pickedRoster, '客人在大厅里选艇，服务器收到了');
   await ev(`document.querySelector('#btn-lobby-ready').click()`);
-  const readyRoster = await host.waitWhere('roster', (r) => r.players.some((p) => p.name === '客机' && p.ready), 15000).catch(() => null);
+  const readyRoster = await host.waitWhere('roster', (r) => r.players.some((p) => p.name.includes('客机') && p.ready), 15000).catch(() => null);
   if (!readyRoster) console.error('  debug roster:', JSON.stringify([...host.msgs].reverse().find((m) => m.t === 'roster')?.players));
   ok(!!readyRoster, '客人的"准备"状态同步到房主');
   if (!pickedRoster || !readyRoster) throw new Error('客机没能完成选艇 / 准备，后面所有断言都会失真');
@@ -281,8 +283,14 @@ try {
   host.send({ t: 'bossState', stage: 3, phase: 'clear', hp: 0, x: 0, z: 0, h: 0, dead: true,
     status: { slow: 0, blind: 0, confuse: 0, silence: 0, reverse: 0, vulnerable: 0 } });
   await waitFor(`window.__game.bossMode.phase === 'clear'`, '第 3 关 clear', 120);
-  ok(await ev(`!document.querySelector('#boss-result')?.classList.contains('hidden')`),
-    'BOSS 死亡后客机自己弹出本地过关评分卡');
+  // 评分卡不是 phase=clear 时同步弹：死亡演出 DEATH_FX_TIME(5s) 走完才由
+  // #_stageResultTimer 弹出。必须等它出现再断言；老式 SwiftShader 下靠上一关
+  // 残留的卡蒙混过关，真 GPU 时序正常反而暴露了这个采样时机坑。
+  const resultUp = await waitFor(
+    `!document.querySelector('#boss-result')?.classList.contains('hidden')`,
+    '本地过关评分卡弹出', 60,
+  ).catch(() => null);
+  ok(!!resultUp, 'BOSS 死亡后客机自己弹出本地过关评分卡');
   await ev(`(function(){ window.__game.bossMode.clearT = 0.0001; return 1; })()`);
   await waitFor(`window.__game.bossMode.phase === 'portal'`, '客机本地计时到点进入 portal', 60);
   ok(await ev(`document.querySelector('#boss-result')?.classList.contains('hidden')`),
@@ -342,6 +350,52 @@ try {
   await ev(`(function(){ window.__game.net.send({ t: 'bossReady', id: window.__game.myId, ready: true }); return 1; })()`);
   const readyMsg = await host.waitWhere('bossReady', () => true, 6000).catch(() => null);
   ok(!!readyMsg && readyMsg.ready === true, '客机点进传送门后回传的 bossReady 能到达主机');
+
+  // ---- H. 核心机制必须真的到客机（2026-12-08 新增）----
+  // 这条专门防 bossMech 漏进服务端 RELAY_TYPES：
+  // 漏了的话客机根本不会跑机制，沉默 / 减速 / 边缘染色 / 机制伤害都只在房主端生效。
+  await ev(`(function(){
+    const b=window.__game.bossMode;
+    b.startStage(5); b.introT=99; b.countdown=0.02; b.phase='fight';
+    return 1;
+  })()`);
+  await waitFor(`window.__game.bossMode.bossDef?.mechanic?.id === 'fallenSilence'`, '客机第 5 关载入堕翼禁言', 120);
+  await waitFor(`!!window.__game.bossMode.boss && !window.__game.bossMode.boss.dead`, '客机第 5 关 BOSS 在场', 120);
+  await ev(`(function(){
+    const b=window.__game.bossMode, me=b.players.get(b.myId);
+    if (me) me.invuln = 0;
+    window.__pulseSeen = false;
+    const iv = setInterval(() => {
+      if ((window.__game.bossMode.mechPulse || 0) > 0) { window.__pulseSeen = true; clearInterval(iv); }
+    }, 50);
+    return 1;
+  })()`);
+  // 机制起手是即时消息，偶发丢一条不该让客机整段错过；连发 3 次兜底。
+  for (let i = 0; i < 3; i++) {
+    host.send({ t: 'bossMech', act: 'start', id: 'fallenSilence', zones: [], warn: 0.3, dur: 3 });
+    await sleep(220);
+  }
+  const mechUp = await waitFor(`window.__game.bossMode.mech?.id === 'fallenSilence'`, '客机起机制', 80).catch(() => null);
+  ok(!!mechUp, 'bossMech 能中继到客机并起机制（服务端已加 RELAY_TYPES）');
+  const silenced = await waitFor(
+    `(window.__game.bossMode.players.get(window.__game.myId)?.silenceT || 0) > 0.5`,
+    '客机英雄被禁言', 80,
+  ).catch(() => null);
+  ok(!!silenced, '机制生效后客机本地 silenceT > 0（技能栏会整体灰化）');
+  const mechUi = JSON.parse(await ev(`(function(){
+    const e=document.querySelector('#mech-edge'), t=document.querySelector('#mech-track');
+    return JSON.stringify({
+      edge: e?.className || '', trackHidden: !!t?.classList.contains('hidden'),
+      trackText: (t?.textContent || '').trim(),
+    });
+  })()`));
+  ok(mechUi.edge === 'silence' && !mechUi.trackHidden,
+    '客机看到禁言边缘染色 + 机制读条', mechUi);
+  const pulseSeen = await waitFor(`window.__pulseSeen === true`, '机制伤害脉冲', 80).catch(() => null);
+  ok(!!pulseSeen, '机制伤害在客机本地触发边缘脉冲（与普通受击区分）');
+  host.send({ t: 'bossMech', act: 'end' });
+  const mechGone = await waitFor(`!window.__game.bossMode.mech`, '机制清理', 60).catch(() => null);
+  ok(!!mechGone, 'bossMech end 能清掉客机机制');
 
   ok(pageErrors.length === 0, pageErrors.length ? '页面异常: ' + pageErrors.slice(0, 2).join(' | ') : '客机全程无页面异常');
 } catch (e) {

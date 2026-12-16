@@ -1,0 +1,47 @@
+{
+  "catalogContentVersion": "76900b89ff8ee8bd4db525d035ccdc0ce2de8de85aa853bca115705203ee6172",
+  "origin": "https://00gamedevs.com",
+  "license": "MIT",
+  "files": {
+    "healing-field": {
+      "sha256": "9e63dbcee743b22dcc7d5e5a200a1d55b6ea60c55e6c971cce3e6660c6db3696",
+      "bytes": 628079,
+      "download": "https://00gamedevs.com/downloads/effects/healing-field.js"
+    },
+    "verdant-restoration": {
+      "sha256": "245234e9815f2434071c978cb4ce9ecbd22b4fdde6add5753e9dd79f199fe388",
+      "bytes": 150283,
+      "download": "https://00gamedevs.com/downloads/effects/verdant-restoration.js"
+    },
+    "revival-bloom": {
+      "sha256": "8a628f46188bb85273552aa6debbe691dd1679e6fb45c2179d7a79939cbe71ab",
+      "bytes": 628391,
+      "download": "https://00gamedevs.com/downloads/effects/revival-bloom.js"
+    },
+    "thorn-crown": {
+      "sha256": "c235036f5c4768379876496fa1003548e2dcb46485c5270cd1bb9157f4711504",
+      "bytes": 628356,
+      "download": "https://00gamedevs.com/downloads/effects/thorn-crown.js"
+    },
+    "radiant-beam": {
+      "sha256": "6a1f8ee7ef5ae96d055d4c4faa16997392470ab9be8a911b871b86165151ed12",
+      "bytes": 628123,
+      "download": "https://00gamedevs.com/downloads/effects/radiant-beam.js"
+    },
+    "sacred-relic-descent": {
+      "sha256": "54fd3ffa39d16a4599cb16d4eb169d1d729d71c77779beb32a865d4d73fb2222",
+      "bytes": 631304,
+      "download": "https://00gamedevs.com/downloads/effects/sacred-relic-descent.js"
+    },
+    "aegis-weave": {
+      "sha256": "32a26f0677784c22b048c5267ebc345cf05eb4b4b55e179d2a48f419bb1e65db",
+      "bytes": 150251,
+      "download": "https://00gamedevs.com/downloads/effects/aegis-weave.js"
+    },
+    "fireworks-bloom": {
+      "sha256": "7892e2a06ce07e155bb21738e2cd7b6fff5da95b97e2bbbe72c9140eeb77d0d1",
+      "bytes": 146966,
+      "download": "https://00gamedevs.com/downloads/effects/fireworks-bloom.js"
+    }
+  }
+}

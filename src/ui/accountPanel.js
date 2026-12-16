@@ -1,8 +1,11 @@
 // 账号面板：登录 / 注册 / 备用码重置。用户选择"进游戏强制登录"，所以入口按钮先过这一关。
 // 密码只发给服务器存盐 + scrypt 哈希；前端保存的只有登录 token。
 
+import * as THREE from 'three';
 import * as UI from './ui.js';
 import { audio } from '../audio/AudioEngine.js';
+import { CharacterRig } from '../game/CharacterRig.js';
+import { CHARACTERS, DEFAULT_CHARACTER_ID } from '../data/characters.js';
 
 const TOKEN_KEY = 'rr-account-token';
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
@@ -27,6 +30,10 @@ export class AccountPanel {
     this.mode = 'login';
     this.pending = null;
     this.onSuccess = () => {};
+    this.selectedCharacter = DEFAULT_CHARACTER_ID;
+    this._charRig = null;
+    this._charRaf = 0;
+    this._charMounted = false;
   }
 
   init(opts = {}) {
@@ -37,7 +44,7 @@ export class AccountPanel {
       <div class="ac-card" role="dialog" aria-label="账号登录">
         <div class="ac-phead">
           <div>
-            <div class="ac-t1">激流勇进账号</div>
+            <div class="ac-t1">狂澜竞渡账号</div>
             <div class="ac-t2">积分与兑换物品跟着账号走，换电脑登录也不会丢</div>
           </div>
           <button class="ac-x" type="button" data-ac="close" title="返回主界面（不登录进不了游戏）">✕</button>
@@ -60,6 +67,14 @@ export class AccountPanel {
           p.type = p.type === 'password' ? 'text' : 'password';
           eye.classList.toggle('on', p.type === 'text');
         }
+        return;
+      }
+      const pick = e.target.closest?.('[data-char-pick]');
+      if (pick) {
+        if (pick.disabled) return;
+        this.selectedCharacter = pick.dataset.charPick;
+        audio.play('uiClick', { gap: 0 });
+        this.#render();
         return;
       }
       const submit = e.target.closest?.('[data-ac="submit"]');
@@ -91,6 +106,7 @@ export class AccountPanel {
   hide() {
     if (!this.root) return;
     this.root.classList.add('hidden');
+    this.#unmountCharPreview();
     audio.play('uiClose', { gap: 0 });
   }
 
@@ -125,7 +141,7 @@ export class AccountPanel {
     if (btnText) btnText.textContent = '处理中…';
     try {
       const body = action === 'reset' ? { user, code, pass }
-        : action === 'register' ? { user, pass, nick } : { user, pass };
+        : action === 'register' ? { user, pass, nick, characterId: this.selectedCharacter } : { user, pass };
       const r = await fetch(`/auth/${action}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -199,6 +215,17 @@ export class AccountPanel {
     const isReset = this.mode === 'reset';
     paneEl.innerHTML = `
       <div class="ac-form">
+        ${this.mode === 'register' ? `
+        <div class="ac-char-preview" data-ac="char">
+          <div class="ac-char-stage" data-ac="char-stage"></div>
+          <div class="ac-char-picks">
+            ${Object.values(CHARACTERS).map((c) => `
+              <button class="ac-char-pick${c.id === this.selectedCharacter ? ' act' : ''}" type="button"
+                data-char-pick="${c.id}" ${c.locked ? 'disabled' : ''} title="${esc(c.desc || '')}">
+                ${esc(c.name)}
+              </button>`).join('')}
+          </div>
+        </div>` : ''}
         <div class="ac-lab">用户名</div>
         <div class="ac-field"><input data-ac="user" type="text" maxlength="16" autocomplete="username" placeholder="3~16 位，中文/字母/数字"></div>
         ${this.mode === 'register' ? `
@@ -221,6 +248,66 @@ export class AccountPanel {
             ? '· 注册后会给你一枚一次性备用码，请自己保存好 —— 忘记密码时只能靠它重置。'
             : '· 同一个账号在任何设备都能接着玩，积分不会被清空。'}</p>
       </div>`;
+    if (this.mode === 'register') this.#mountCharPreview();
+    else this.#unmountCharPreview();
+  }
+
+  /** 注册页的骨骼选角预览：角色站立/庆祝动作在这里循环播放。 */
+  #mountCharPreview() {
+    const stage = this.root?.querySelector?.('[data-ac="char-stage"]');
+    if (!stage || (this._charStage === stage && this._charRig)) return;
+    this.#unmountCharPreview();
+    this._charStage = stage;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 190; canvas.height = 230;
+      stage.appendChild(canvas);
+      const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+      renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+      renderer.setSize(190, 230, false);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      const scene = new THREE.Scene();
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x6b7a8f, 2.4));
+      const dl = new THREE.DirectionalLight(0xffffff, 2.2);
+      dl.position.set(2, 3, 3);
+      scene.add(dl);
+      const camera = new THREE.PerspectiveCamera(34, 190 / 230, 0.01, 50);
+      camera.position.set(0, 0.9, 2.55);
+      camera.lookAt(0, 0.62, 0);
+      const rig = new CharacterRig({ scene, characterId: this.selectedCharacter, slot: 'register', autoAdd: true });
+      this._charRig = rig;
+      this._charRenderer = renderer;
+      this._charScene = scene;
+      this._charCamera = camera;
+      const loop = () => {
+        this._charRaf = requestAnimationFrame(loop);
+        if (!this.isOpen || this.mode !== 'register') return;
+        const now = performance.now();
+        const dt = Math.min(0.05, (now - (this._charLast || now)) / 1000);
+        this._charLast = now;
+        rig.update(dt);
+        renderer.render(scene, camera);
+      };
+      loop();
+    } catch (err) {
+      // 没 WebGL / 模型 404 时不能挡住注册流程
+      console.warn('[account] 选角预览不可用:', err?.message || err);
+      this.#unmountCharPreview();
+    }
+  }
+
+  #unmountCharPreview() {
+    if (this._charRaf) cancelAnimationFrame(this._charRaf);
+    this._charRaf = 0;
+    this._charRig?.dispose();
+    this._charRig = null;
+    this._charRenderer?.dispose();
+    this._charRenderer = null;
+    this._charScene = null;
+    this._charCamera = null;
+    this._charLast = 0;
+    if (this._charStage) this._charStage.innerHTML = '';
+    this._charStage = null;
   }
 }
 

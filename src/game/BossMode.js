@@ -1,12 +1,21 @@
+import { astralMap, crystal, decal, bandGeometry, runeBand } from './AstralArt.js';
 import * as THREE from 'three';
 import { BOSS_ITEM_DEFS, ItemBoxField } from './Items.js';
-import { Boss, loadMonsterModel, instantiateMonsterModel } from './Boss.js';
+import { Boss, bossTelegraphSeconds, loadMonsterModel, instantiateMonsterModel } from './Boss.js';
 import { SkillFx } from './SkillFx.js';
+import { InfernoTrial } from './InfernoTrial.js';
+import { StormTrial, RODS } from './StormTrial.js';
+import { StormHarbor } from './StormHarbor.js';
+import { realms, RealmTrial } from './RealmTrial.js';
+import { RealmScenery } from './RealmScenery.js';
+import { PartyCharge } from './PartyCharge.js';
+import { InfernoShrine } from './InfernoShrine.js';
 import { BoatWeapons } from './BoatWeapons.js';
 import { makeSlashArcTexture } from './Textures.js';
 import { waveHeight } from '../utils/waves.js';
 import { DamageNumbers } from '../ui/damageNumbers.js';
 import { audio, bossSkillSfx, itemSfxName } from '../audio/AudioEngine.js';
+import { skillHitSfx } from '../audio/hitSfxManifest.js';
 import {
   BOSSES, BOSS_LEVELS, BOSS_MINIONS, BOSS_ITEM_BEHAVIOR,
   ARENA_ITEM_SPOTS, BOSS_REVIVES, PLAYER_MAX_HP, PLAYER_RESCUE_WINDOW,
@@ -20,6 +29,134 @@ import {
 import { getBossTheme } from '../data/bossThemes.js';
 import { getBossAura } from '../data/bossAuras.js';
 import { getGlowTexture } from './BossAura.js';
+import { BOAT_DRIVER_SEATS, DEFAULT_CHARACTER_ID } from '../data/characters.js';
+import { HERO_SKILLS, HERO_BOW_SKILLS, HERO_STAFF_SKILLS, HERO_WARLOCK_SKILLS, HERO_TANK_SKILLS, heroUltFor } from './HeroSkills.js';
+import { ArrowFx } from './ArrowFx.js';
+import { HeroShield } from './HeroShield.js';
+import { createDitherFade, segPointDistSq } from './OcclusionFade.js';
+import { buildCastTimeline, actionTime } from './HeroCast.js';
+import { cloneProp } from './propLoader.js';
+
+// 船体耐久：只在本机演出 / 切换判据里用，不动服务端权威的 hp 协议。
+// 船体先掉完 → 角色下车用骨骼动作近战；再掉血才走原来的沉船/复活。
+const VEHICLE_HP = Math.round(PLAYER_MAX_HP * 0.55);
+const FOOT_ATTACK_DAMAGE = 18;
+const FOOT_ATTACK_CD = 1.0;
+const FOOT_SKILL_DAMAGE = 48;
+const FOOT_SKILL_CD = 6;
+// 2026-12-08 用户口径：弓手 / 药师 / 术士是远程职业，J/K 不该和女剑士一样贴脸。
+// 只改判定距离与演出 dist，伤害 / CD / 动作都不动。
+const FOOT_RANGE_BY_HERO = {
+  girl01:   { attack: 14, skill: 18 },
+  boy01:    { attack: 24, skill: 28 },
+  yaoshi01: { attack: 22, skill: 26 },
+  shushi01: { attack: 22, skill: 24 },
+  // 磐盾是剑盾近战：普攻/技能判定都收短，靠格挡与冲锋贴脸打。
+  tank01:   { attack: 4.5, skill: 12 },
+};
+function footRanges(heroId) {
+  return FOOT_RANGE_BY_HERO[heroId] || FOOT_RANGE_BY_HERO.girl01;
+}
+// 女剑士命中冲击（2026-12-11 夸张档）：强度传给 PostFx.pulseImpact，顿帧直接写 hitStop。
+// 集中在常量里，手感要再调只改这 6 个数，不用翻命中函数。
+const IMPACT_GIRL_SKILL = 0.85;     // 1~6 技能普通刀
+const IMPACT_GIRL_FINISHER = 1.0;   // 1~6 技能末刀
+const IMPACT_GIRL_ULT = 1.25;       // 大招终结一击（pulseImpact 上限）
+const STOP_GIRL_SKILL = 0.14;       // 普通刀顿帧（原默认 0.04）
+const STOP_GIRL_FINISHER = 0.22;    // 末刀顿帧
+const STOP_GIRL_ULT = 0.35;         // 大招顿帧（原 0.18）
+// 2026-12-11 扩展：其他职业只给「单次爆发」招式，连射/短 CD/治疗一律不加。
+// 强度 0.9=中档、1.2=强档；女剑士走上面的专用常量（末刀另算）。
+const IMPACT_BY_SKILL = {
+  // 男弓：贯穿蓄力、跃起星陨、影袭爆发；连珠箭/元素箭不加
+  pierceShot: 0.9, starfall: 1.2, shadowArrow: 0.9,
+  // 药师：炽焰球爆裂、翠光环大范围、圣光裁决终结；治疗/灵光弹不加
+  fireball: 0.9, holyNova: 0.9, judgmentBeam: 1.2,
+  // 术士：杖刃横扫、业火挥击、暗影新星（格挡反击）、厄运诅咒；飞行体小招不加
+  curseField: 0.9, staffCleave: 0.9, emberSweep: 0.9, shadowNova: 1.2,
+  // 磐盾：震地盾砸、破阵冲锋、裂甲横扫三个重伤招式；盾击(短CD)/铁壁/守护号令不加
+  tankQuake: 0.95, tankCharge: 0.9, tankCleave: 0.85,
+};
+const IMPACT_STOP_MID = 0.13;
+const IMPACT_STOP_STRONG = 0.28;
+// 五角色 0 键大招：命中帧全部有冲击，女剑士最重
+const ULT_IMPACT = {
+  girl: { strength: IMPACT_GIRL_ULT, stop: STOP_GIRL_ULT },
+  boy: { strength: 1.2, stop: 0.3 },
+  healer: { strength: 1.2, stop: 0.3 },
+  warlock: { strength: 1.2, stop: 0.3 },
+  tank: { strength: 1.2, stop: 0.3 },
+};
+// 下车角色与 BOSS 模型的贴身间隙（角色水平轮廓 ~0.9m）。
+// 阻挡圈 = BOSS radius + 这个间隙；只管「人不能进」，不影响剑的命中距离。
+const FOOT_BOSS_GAP = 0.9;
+// 下车角色的水平轮廓半径（人物模型最宽处约 0.9m）：
+// 外圈栅栏的碰撞必须再往里让出这一段，否则人物半个身子会插进栅栏里。
+const FOOT_BODY_RADIUS = 0.9;
+
+export function bossHitRadius(player, padding = 0) {
+  if (player.onFoot) return FOOT_BODY_RADIUS;
+  return Math.max(2.5, player.boat.def?.hull?.length || 4.5) * 0.46 + padding;
+}
+const FOOT_SCALE = 2.1;
+// 下车基础循环姿态：10Hz party 快照里的 fp 落到这些值时循环播放；
+// 其余（slash_*/attack*/hit/jump…）是一次性动作，只在 fp 切换那一下播一遍。
+const FOOT_BASE_POSES = new Set(['walk', 'run', 'idle', 'sit', 'standStill', 'strafeLeft', 'strafeRight', 'fly']);
+// 角色移动 / 跳跃手感（2026-12-05 用户反馈：静止踏步不对 + 移动想再快一点点）
+// 动画循环仍是 walk/run 原骨骼，不改片段；只把位移 6.0→6.8（+13%），
+// 步频上限仍 2.0，避免回到「快进」观感。静止用 Blender 重建的 standStill。
+// FOOT_JUMP_VY 保持 7.9（跳跃高度 1.73m，用户认可）。
+const FOOT_SPEED = 6.8;
+const FOOT_TURN = 3.1;
+const FOOT_JUMP_VY = 7.9;
+const FOOT_GRAVITY = 18;
+const FOOT_GROUND_Y = 0.28;
+// 临时验收开关（2026-12-08）：取消四角色究极大招的解锁条件，方便直接按 0 试横幅动画。
+// 用户说「开启」时把 true 改回 false 即可恢复正式条件（每关一次的限制保持不变）。
+const HERO_ULT_FREE_TEST = true;
+// F 协同大招全程无敌（2026-12-11 用户口径：演出结束前谁都不能动）：
+// 1.0s 预备窗口 + 0.15s 统一延迟 + 3.0s 过场 + 1.0s 起手 + 1.6s 光束 + 爆点收尾，
+// 再叠加命中慢镜（0.35x）会把实际墙钟时间拉到 7s+，所以无敌给到 7.6s。
+const TEAM_ULT_INVULN = 7.6;
+
+/**
+ * 交付包 1/2 已落库的大招音效（2026-12-14），按**大招技能 id** 登记。
+ * 不按角色 id 登记：竞技场樱桃大招是 `ultWanJian`（另一条素材，还没到），
+ * 按角色查会把 PVE 的「雷狱一闪」错配过去，听感会串味 —— 查不到就静默。
+ */
+const HERO_ULT_SFX_BY_ID = {
+  ultThunderPrison: 'hero_ult_girl01',
+  ultMeteorArrow: 'hero_ult_boy01',
+  ultThousandBloom: 'hero_ult_yaoshi01',
+  ultBloodMoon: 'hero_ult_shushi01',
+  ultAegisBastion: 'hero_ult_tank01',
+};
+// F 协同演出统一延迟：房主广播后各端都等这一小段再开场，
+// 让所有客户端（含房主）的过场/起手/收势落在同一时间点附近。
+const TEAM_ULT_START_LEAD = 0.15;
+// 2026-12-14 交付包 2/2：25 条角色语音（A 大招 / B 协同 / C 受击三档），台词表见
+// docs/新角色技能图标-音效-语音缺口清单-2026-12-14.md §4。只有这 5 位有录音，
+// 别的 id（含 AI 陪练的临时 id）一律静默，不猜 key。
+const VOICE_CHARS = new Set(['girl01', 'boy01', 'yaoshi01', 'shushi01', 'tank01']);
+// B 协同全端齐播的错峰步长：5 句同时说话会糊成一团，按 80ms 依次进入
+// （台词素材本身 0.9~1.8s，80ms 步长既听得出「几个人一起喊」又不会拖成长龙）。
+const TEAM_ULT_VOICE_STEP = 0.08;
+// 演出锁定总时长（从开场算起）：3.0 过场 + 1.0 抬手 + 1.6 光束 + 余量；
+// 实际收势时由 #endTeamUltCast 再补 0.55s 让最后一层爆点淡出。
+const TEAM_ULT_SHOW_LOCK = 5.95;
+// Shift 闪避：0.4s 无敌 + 原地前滚骨骼动作；位移 4.2m 由代码按方向驱动。
+// CD 1.1s 防止连续 Shift 变成另一种脸滚键盘；无方向输入时默认远离 BOSS 后撤。
+const FOOT_DODGE_TIME = 0.4;
+const FOOT_DODGE_CD = 1.1;
+const FOOT_DODGE_DIST = 4.2;
+// 完美闪避（2026-12-13 用户口径，只加在怪物 / 海克斯两个 PVE 模式）：
+// BOSS 技能命中前 0.2s 内按下闪避且人还在危险范围里 → 判定成功，
+// 0.6 秒内暴击率 +25%（命中伤害 ×1.5）、移速 +15%，并给残影 / 专属音效 / HUD 提示。
+const PERFECT_DODGE_WINDOW = 0.2;
+const PERFECT_DODGE_TIME = 0.6;
+const PERFECT_DODGE_CRIT = 0.25;
+const PERFECT_DODGE_CRIT_MUL = 1.5;
+const PERFECT_DODGE_SPEED = 0.15;
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { DeathBurst } from './DeathBurst.js';
 import { awardHexPoints } from './HexPoints.js';
@@ -30,7 +167,9 @@ import {
   HEX_CARD_MAX_STACKS, HEX_VARIANTS, HEX_ARENAS, HEX_RELICS,
   HEX_SYNERGIES, matchHexSynergies, HEX_HARD_MECH_MIN_STAGE,
   getHexWeatherEffect, getHexVariant, HEX_AIM_SPREAD_DIFF, HEX_ENDLESS_SCALE_FROM,
+  HEX_ENDLESS_EXP_STEPS, HEX_ENDLESS_HP_LINEAR, HEX_ENDLESS_DMG_LINEAR,
   HEX_BOSS_PORTRAIT, HEX_FORMATIONS,
+  HEX_MUTATIONS, HEX_MUTATION_MAX_STACKS, HEX_MUTATION_CATEGORIES, hexMutationTier, getHexMutation,
 } from '../data/hexRun.js';
 
 // BOSS 开场运镜整体放慢 1.45 倍：原版 5.6s 里有一段 70m 的俯冲，
@@ -51,7 +190,12 @@ const AIR_DODGE_KINDS = new Set(['slam', 'ground', 'geyser', 'wave', 'grid', 'ri
 const minionModelCache = new Map();
 function loadMinionModel(url) {
   if (!minionModelCache.has(url)) {
-    minionModelCache.set(url, loadMonsterModel(url));
+    const p = loadMonsterModel(url);
+    // 与 loadMonsterModel 同理：失败不缓存，下一次召唤还能重新加载
+    p.catch(() => {
+      if (minionModelCache.get(url) === p) minionModelCache.delete(url);
+    });
+    minionModelCache.set(url, p);
   }
   return minionModelCache.get(url);
 }
@@ -71,6 +215,7 @@ const MINION_BAR_H = 48;
 const MINION_BAR_V = new THREE.Vector3();
 // 伤害飘字投影用的临时向量（每帧都不新建对象）
 const _dmgV = new THREE.Vector3();
+const _warnV = new THREE.Vector3();
 
 /** 圆角矩形路径：用 arcTo 手搓，不用较新的 ctx.roundRect，老浏览器也能画出来 */
 function roundedRectPath(ctx, x, y, w, h, radius) {
@@ -222,65 +367,6 @@ function runeTexture() {
   return runeTexShared;
 }
 
-// 传送门门面贴图：紫色旋涡（径向渐变 + 四条旋臂 + 亮环）。
-// P2_CosmicMist 单独拿出来在这个机位太淡，读不出“门”，所以门面用程序化贴图，
-// 特效只负责门周围的雾气和粒子。
-function makePortalSwirlTexture(warm = false) {
-  const size = 512;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const g = canvas.getContext('2d');
-  const c = size / 2;
-  const grad = g.createRadialGradient(c, c, 0, c, c, c);
-  if (warm) {
-    // 火门配色：中心亮橙 → 深红 → 透明（第二关召唤门）
-    grad.addColorStop(0, 'rgba(255,214,140,1)');
-    grad.addColorStop(0.3, 'rgba(255,138,52,0.85)');
-    grad.addColorStop(0.68, 'rgba(180,58,18,0.48)');
-    grad.addColorStop(0.92, 'rgba(110,26,6,0.2)');
-    grad.addColorStop(1, 'rgba(80,14,4,0)');
-  } else {
-    grad.addColorStop(0, 'rgba(150,90,255,1)');
-    grad.addColorStop(0.3, 'rgba(112,60,225,0.82)');
-    grad.addColorStop(0.68, 'rgba(74,32,160,0.45)');
-    grad.addColorStop(0.92, 'rgba(48,16,105,0.18)');
-    grad.addColorStop(1, 'rgba(40,10,80,0)');
-  }
-  g.fillStyle = grad;
-  g.fillRect(0, 0, size, size);
-  // 旋臂：一条螺旋线画四份，绕中心错开 90°
-  g.strokeStyle = warm ? 'rgba(255,222,168,0.42)' : 'rgba(205,170,255,0.4)';
-  g.lineWidth = 16;
-  g.lineCap = 'round';
-  for (let arm = 0; arm < 4; arm++) {
-    g.beginPath();
-    for (let t = 0; t <= 1.001; t += 0.02) {
-      const ang = (arm * Math.PI) / 2 + t * Math.PI * 2;
-      const r = 10 + t * c * 0.9;
-      const px = c + Math.cos(ang) * r;
-      const py = c + Math.sin(ang) * r;
-      if (t === 0) g.moveTo(px, py);
-      else g.lineTo(px, py);
-    }
-    g.stroke();
-  }
-  g.beginPath();
-  g.arc(c, c, c * 0.93, 0, Math.PI * 2);
-  g.strokeStyle = warm ? 'rgba(255,232,190,0.78)' : 'rgba(222,190,255,0.75)';
-  g.lineWidth = 12;
-  g.stroke();
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-// 召唤门共用一份暖色旋涡贴图，避免每道门都重新画一张 512×512 画布
-let gateTexShared = null;
-function gateTexture() {
-  if (!gateTexShared) gateTexShared = makePortalSwirlTexture(true);
-  return gateTexShared;
-}
-
 /**
  * 打 BOSS 的方向映射：把键盘输入换算成“屏幕方向”。
  * 屏幕上 = 冲向怪物，下 = 后退，左/右 = 绕怪物横移。
@@ -315,6 +401,8 @@ export class BossMode {
   constructor(opts) {
     this.scene = opts.scene;
     this.fx = opts.fx;
+    // 00GameDevs 的 Three.js 特效宿主（只做视觉层，不参与任何判定）
+    this.webVfx = opts.webVfx || null;
     this.net = opts.net;
     this.myId = opts.myId;
     this.isHost = opts.isHost || opts.solo;
@@ -369,6 +457,12 @@ export class BossMode {
     this.hexCardRev = 0;       // 组队：卡组版本（重掷 +1），客机据此覆盖只读面板
     this.hexPendingPick = null; // 组队客机：结果比卡组先到时的暂存，收到卡组后立即落子
     this.hexCardsPicked = [];
+    // P2 技能变异卡：本局累计层数（全队共享，只剩 id→层数）
+    this.hexMutations = new Map();
+    // 双发计数：每位玩家独立，每第 3 次施放触发一次
+    this.mutCastCount = new Map();
+    // 变异卡的延迟伤害 / 特效（回响、裂变、追踪、灼烧）由这里逐帧推进
+    this.hexMutTimers = [];
     this.hexBuffs = new Map();
     this.hexEvents = [];
     this.hexEventT = 0;
@@ -388,11 +482,26 @@ export class BossMode {
     this.players = new Map();
     this.myItems = [null, null, null];
     this.minions = [];
+    // 小怪联机：房主给小怪发网络 id；客机的伤害先攒 0.1s 再批量上报房主结算
+    this.minionNetId = 0;
+    this.pendingMinionHits = new Map();
+    this.minionHitTimer = 0;
     this.itemBoxes = [];
     this.boxField = null;
     this.damageByPlayer = new Map();
-    this.stageResults = [];
+    // 结算统计（2026-12-13）：治疗量 / 救援次数与伤害分开记账，供结算 MVP 使用
+    this.healByPlayer = new Map();
+    this.rescueByPlayer = new Map();
+    // 风险奖励：选了「强敌变体」的层号（0 = 本层没有变体）
+    this.riskNextStage = false;
+    this.hexRiskStage = 0;
+    // 强敌变体的金卡保底：一次性标记，发完卡就清
+    this.hexRiskCardPending = false;
+    // 协同破盾：每枚核心最近一次伤害来源（2 秒内换人打同一枚 → 伤害 ×1.5）
+    this.coopCores = new Map();
     this.totalDamage = 0;
+    // 每关结算累计（终局面板要用）：被我上一次改统计时误删过一次，别动这行
+    this.stageResults = [];
     this.phase = 'intro';
     this.stage = 1;
     this.introT = 0;
@@ -408,6 +517,10 @@ export class BossMode {
       silence: 0, reverse: 0, vulnerable: 0, confuseCast: 0, dive: 0,
       // 漩涡水泡：BOSS 专属浮空（只挡技能不挡伤害，见 Boss.js 的 liftY）
       bubble: 0,
+      // 下车技能控制：冰封（Boss.freeze 的冰壳另算表现）/ 中毒（DoT 另算结算）
+      frozen: 0, poison: 0,
+      // 下车女近战：重伤（塌翼新形态）/ 挑飞（真离地）
+      heavyWound: 0, launch: 0,
     };
     this.projectiles = [];
     this.bursts = [];
@@ -419,13 +532,25 @@ export class BossMode {
     // 本机受击时叠在屏幕边缘的短促红闪（低血常驻由 HUD 自己算）
     this.hurtFlash = 0;
     this.shake = 0;
+    // 机制伤害的专属弱反馈：屏幕边缘脉冲 + 轻抖 + 低频闷响（和普通受击区分）
+    this.mechPulse = 0;
     // 震屏强度倍率（设置里的「镜头震动」由 Game 写进来）
     this.shakeScale = 1;
     this.hitStop = 0;
+    // 近战命中的纯视觉击退：只偏移 boss.group，不改 boss.pos / 碰撞 / 联机权威。
+    this.bossRecoil = null;
+    this.lastImpact = null;
     this.camera = null;
     // 伤害飘字：逐字 PNG 拼字（霓虹电竞 C 方案），第一次命中时才建 DOM 层
     this.dmgFx = null;
     this.skillFx = new SkillFx(opts.scene);
+    // 男角色箭矢飞行体：弓弦→BOSS 的物理弹道，命中回调里结算伤害。
+    this.arrowFx = new ArrowFx(opts.scene, opts.fx);
+    // 过量治疗护盾：纯 Three.js 绿色护罩（取代道具赛那颗 Barrior03 球）。
+    // key = 玩家 id，value = HeroShield；盾值归零时由 #updatePlayers 统一销毁。
+    this.heroShields = new Map();
+    // DoT 毒池：uid -> { dps, left, tick }，毒箭命中后持续跳伤。
+    this.dots = [];
     this.lane = null;
     this.freeMove = true;
     this.phase2Done = false;
@@ -509,6 +634,12 @@ export class BossMode {
     this.hexHazardKinds = [];
     // 「熔岩地形」事件期间强制只落熔岩柱，避免和落石/毒雾混着出
     this.hexForceLava = 0;
+    // 2026-12-08 BOSS 核心机制（前三关各一个）：状态由房主起手并广播，
+    // 各端只在自己身上结算伤害/状态，和熔岩柱落区同一套口径。
+    this.mech = null;
+    this.mechTimer = 0;
+    // 机制触发的全屏白光（第六关圣阳灼世致盲），HUD 的 flash 直接读它
+    this.mechFlash = 0;
     this.ramCooldown = new Map();
     // 冲角护符（ramcrest）的限时撞船增益；null = 没生效
     this.ramBuff = null;
@@ -520,6 +651,39 @@ export class BossMode {
     this.goldMeteors = [];
     // 主炮 / 仇恨 / 双人协同 / 救援
     this.weapons = this.#makeWeapons(this.myId);
+    // 驾驶人角色：船体耐久耗尽后下车近战，复活时回驾驶座。
+    // Game 已经按玩家建好 CharacterRig，这里只借用，不重复加载。
+    this.charRigs = opts.characterRigs || new Map();
+    this.footCd = 0;
+    this.footFx = [];
+    // 下车角色六招：1-6 键，每招独立冷却。女角色近战剑六招 / 男角色远程箭六招，
+    // 按本机账号角色选表；lastHeroFx 只给探针核对特效物理位置。
+    const myRig = this.charRigs.get(this.myId);
+    const heroId = myRig?.def?.id;
+    this.heroId = heroId;
+    this.footRange = footRanges(heroId);
+    const skillTable = heroId === 'boy01' ? HERO_BOW_SKILLS
+      : heroId === 'yaoshi01' ? HERO_STAFF_SKILLS
+        : heroId === 'shushi01' ? HERO_WARLOCK_SKILLS
+          : heroId === 'tank01' ? HERO_TANK_SKILLS : HERO_SKILLS;
+    this.heroSkills = skillTable.map((s) => ({ ...s, cdLeft: 0 }));
+    // 第七格究极大招：每关一次，unlock 条件由 #heroUltState 逐帧算。
+    const ultDef = heroUltFor(heroId);
+    this.heroUlt = ultDef ? { ...ultDef, used: false } : null;
+    this.lastHeroFx = null;
+    // 只有玲珑（法杖）才用 00GameDevs 的外部特效层；其他角色走原 Effekseer 不变。
+    this.webStaff = (id) => !!this.webVfx
+      && (this.charRigs?.get(id)?.def?.id === 'yaoshi01' || !!this.charRigs?.get(id)?.staff);
+    // 下车后追尾相机改跟这个「人物替身」，否则镜头会留在已经消失的船上。
+    // cam：贴脸近战时由 #updateOnFoot 写入的机位档位（收近 / 抬高 / 侧偏），
+    // CameraRig.followLookAt 读到就用它，没有就走赛艇默认值。
+    this.footCameraTarget = {
+      pos: new THREE.Vector3(), heading: 0, speed: 0,
+      def: { camera: { dist: -4.5, height: -2.0 } },
+      cam: { dist: 6.0, height: 2.6, side: 0 },
+    };
+    // A 方案：BOSS 遮挡抖动消隐控制器（第一次进角色战且模型就绪时创建）
+    this.bossFade = null;
     // AI 陪练各自的主炮（只在本机权威模拟时更新）
     this.aiWeapons = new Map();
     this.aggro = new Map();
@@ -537,7 +701,22 @@ export class BossMode {
     this.comboPinT = 0;
     this.comboAiArmT = 0;      // 单人陪练：AI 假装“跟着按”的延迟
     this.comboAiMate = null;
+    // 全员团队大招（角色挑战 BOSS · F）：协同满后 1 秒窗口内收集所有按 F 的参赛者（含 AI），
+    // 房主结算一次伤害并广播，其他端只照着播演出。与上面的双人合击共用 comboCharge 槽位。
+    this.teamUltArmed = false;    // 自己已进入发动窗口
+    this.teamUltArmT = 0;         // 发动窗口剩余（1 秒）
+    this.teamUltPeers = new Set();// 窗口内已按 F 的 id（含自己）
+    this.teamUltFired = false;    // 本次窗口是否已结算（防止重复）
+    this.teamUltFiredAt = 0;      // 真正 fire 的浏览器时间戳（演出计时/探针用，不影响玩法）
+    this.teamUltCd = 0;           // 大招冷却秒数
+    this.teamUltCutsceneT = 0;    // 过场动画剩余（演出锁输入，但jobs照跑）
+    this.teamUltCast = null;      // F 协同统一时间轴（动作/特效/回收同源）
+    this.teamUltPending = null;   // 统一延迟开场排程（对齐各客户端演出起点）
+    // 客机→房主下车状态上报节流（10Hz）。房主原本只下发 party 快照，看不到客机角色。
+    this.footSyncT = 0;
     this.rescues = [];
+    // 玲珑治疗法阵实例序号：每个被治疗者一套跟随脚底/身上的绿色 Effekseer
+    this.healFxSeq = 0;
     this.whirlAcc = 0;
     // 阵型：漩涡对 BOSS 的掉血累加、场地减速倍率（1 = 不减速）
     this.whirlBossAcc = 0;
@@ -546,6 +725,8 @@ export class BossMode {
     this.#buildItemBoxes();
     this.#buildHealPacks();
     this.#bindInput();
+    // 角色特效按参战职业预载：船战阶段就开始加载，等艇毁下车时通常已就绪。
+    this.#preloadCharacterFx();
     // 单人练习可以直接选关进场；联机模式 startMsg 没有 stage，仍从第一关开始
     if (this.variant === 'hex' && this.isHost) {
       // 房主掷 seed：整局只掷这一次，之后所有端按 seed 复现同一套计划
@@ -612,8 +793,11 @@ export class BossMode {
     const endlessStep = this.variant === 'hex'
       ? Math.max(0, this.stage - (HEX_ENDLESS_SCALE_FROM - 1))
       : 0;
-    this.endlessHpMul = Math.pow(1.35, endlessStep);
-    this.endlessDmgMul = Math.pow(1.18, endlessStep);
+    // 2026-12-13 高层收敛：前 HEX_ENDLESS_EXP_STEPS 层指数，之后线性。
+    const endlessExp = Math.min(endlessStep, HEX_ENDLESS_EXP_STEPS);
+    const endlessLinear = Math.max(0, endlessStep - endlessExp);
+    this.endlessHpMul = Math.pow(1.35, endlessExp) * (1 + HEX_ENDLESS_HP_LINEAR * endlessLinear);
+    this.endlessDmgMul = Math.pow(1.18, endlessExp) * (1 + HEX_ENDLESS_DMG_LINEAR * endlessLinear);
     this.opts.onHexEndless?.(null);
     // 海克斯：BOSS 由本局计划决定，关卡槽位只负责推进顺序与场景天气
     this.hexEntry = (this.variant === 'hex' && this.hexPlan)
@@ -643,6 +827,17 @@ export class BossMode {
     this.#prepareHexStage();
     // 换层后清掉上层的"等选卡再升门"标记，避免下一层通关时莫名冒出一扇门
     this.endlessPendingPortal = false;
+    // 究极大招每关一次：换关重置；治疗累计/无受击计时也按关清零。
+    if (this.heroUlt) this.heroUlt.used = false;
+    for (const p of this.players.values()) {
+      p.ultHealTotal = 0;
+      p.ultHealWindow = 0;
+      p.ultNoHitT = 0;
+      p._ultKeyHeld = false;
+      p.footDodgeT = 0;
+      p.footDodgeCd = 0;
+      p._dodgeKeyHeld = false;
+    }
     // 天气偏航写进主炮（逆浪/白茫/月光；classic 为 0，竞速不受影响）
     this.weapons?.setAimJitter?.((this.hexWeatherFx?.aimSpreadDeg || 0) * Math.PI / 180);
     // 海克斯：场景主题与天气各自随机（天气独立于主题，允许违和组合）；
@@ -683,6 +878,9 @@ export class BossMode {
       .map((h) => h.kind);
     this.lavaTimer = (this.lavaHazard || this.hexHazardKinds.length) ? 3.5 : 0;
     this.#clearLavaZones();
+    // 核心机制：换关照常清场，计时按数据表 first 重开
+    this.#clearMechanic();
+    this.mechTimer = this.bossDef?.mechanic?.first ?? 10;
     this.#clearBoss();
     this.#clearMinions();
     this.#resetPlayers();
@@ -697,6 +895,8 @@ export class BossMode {
     this.stageElapsed = 0;
     this.stageClearGrade = null;
     this.damageByPlayer = new Map();
+    this.healByPlayer = new Map();
+    this.rescueByPlayer = new Map();
     this.totalDamage = 0;
     this.#clearProjectiles();
     this.#clearBursts();
@@ -742,8 +942,13 @@ export class BossMode {
     this.hexBounty = this.variant === 'hex'
       ? ['speed', 'noHit', 'stagger'][Math.floor(Math.random() * 3)] : null;
     this.skillFx.clear();
+    this.arrowFx?.clear();
+    this.dots = [];
     this.weapons.clear();
     this.aggro.clear();
+    this.partyCharge = new PartyCharge();
+    this.nextImpact = 0;
+    this.nextShake = 0;
     this.comboCharge = 0;
     this.comboReady = false;
     this.comboCd = 0;
@@ -756,6 +961,16 @@ export class BossMode {
     this.comboAiArmT = 0;
     this.comboAiMate = null;
     this.comboPinT = 0;
+    this.teamUltArmed = false;
+    this.teamUltArmT = 0;
+    this.teamUltPeers.clear();
+    this.teamUltFired = false;
+    this.teamUltFiredAt = 0;
+    this.teamUltCd = 0;
+    this.teamUltCutsceneT = 0;
+    this.teamUltCast = null;
+    this.teamUltPending = null;
+    for (const p of this.players.values()) p.teamUltLockT = 0;
     this.rescues.length = 0;
     this.lane = null;
     // 开打即全屏自由走位：不再把玩家锁在离 BOSS 14~52m 的环里，
@@ -764,11 +979,50 @@ export class BossMode {
     this.phase2Done = false;
     this.shake = 0;
     this.hitStop = 0;
+    this.bossRecoil = null;
+    this.lastImpact = null;
     // 连招播报：每组连招每关只提示一次，避免同一套重复刷屏
     const comboSeen = new Set();
+    // 风险奖励（2026-12-13）：上一层的「强敌变体」选择在这里消耗，只作用于本层。
+    this.hexRiskStage = this.riskNextStage && this.variant === 'hex' ? this.stage : 0;
+    this.riskNextStage = false;
+    this.hexRiskCardPending = false;
+    this.coopCores.clear();
+    this.rescueHold = null;
+    if (this.bossDef.id === 'dragon_inferno') {
+      this.trial = new InfernoTrial(this.hexThemeStage);
+      this.shrine = new InfernoShrine(this.scene, this.trial);
+      this.bossDef = {
+        ...this.bossDef, title: this.hexVariant?.title || '珊瑚神殿 · 焚海日轮',
+        intro: '踏入金环解除四核封印，热浪来临时退入蓝色冷却柱。',
+        mechanic: { ...this.bossDef.mechanic, first: 6, warn: 4, duration: 5 },
+        summon: this.bossDef.summon.slice(1, 3).map((wave, index) => ({ ...wave, at: index ? 0.32 : 0.5 })),
+      };
+      this.mechTimer = 6;
+      this.coreWaveT = 0;
+    }
+    if (this.bossDef.id === 'knight_thunder') {
+      this.storm = new StormTrial();
+      this.harbor = new StormHarbor(this.scene);
+      this.harbor.sky.visible = !this.hexEntry || this.hexWeather.id === 'storm';
+      this.bossDef = {
+        ...this.bossDef, title: this.hexVariant?.title || '雷暴港湾 · 钢铁王座',
+        intro: '被点名时把落雷引到蓝圈，点亮两座不同的塔。终局冲锋可格挡反击。',
+        mechanic: { ...this.bossDef.mechanic, warn: 3, duration: 5 },
+      };
+    }
+    const realm = realms[this.bossDef.id];
+    if (realm) {
+      this.realm = new RealmTrial(this.bossDef.id);
+      this.scenery = new RealmScenery(this.scene, realm.kind, this.variant === 'hex');
+      this.bossDef = { ...this.bossDef, title: this.hexVariant?.title || realm.title, intro: realm.intro,
+        staggerMax: this.bossDef.staggerMax || 450 };
+    }
     this.boss = new Boss(this.scene, this.bossDef, {
+      phaseThreshold: this.trial || this.storm || this.realm ? 0.3 : undefined,
       hp: this.bossDef.hp * this.difficulty.hpScale * this.hexMods.bossHpMul * this.endlessHpMul
-        * (this.variant === 'hex' ? hexEarlyScale(this.stage) : 1),
+        * (this.variant === 'hex' ? hexEarlyScale(this.stage) : 1)
+        * (this.hexRiskStage ? 1.3 : 1),
       variant: this.variant,
       // 海克斯：本关技能子集（计划里抽好的 5 个，房主客机一致）
       skills: this.hexEntry?.skills,
@@ -786,7 +1040,11 @@ export class BossMode {
       net: this.net,
       isHost: this.isHost,
       arenaRadius: this.arena.radius,
-      getPlayers: () => [...this.players.values()].map((p) => ({
+      // BOSS 追击避障：和赛艇/角色共用同一份 arena 障碍列表（浮岩 + 海克斯道具）。
+      getObstacles: () => this.arena?.obstacles || this.arena?.rocks || [],
+      // 藏进海草的玩家不给 BOSS 当可选目标：BOSS 会丢锁定，
+      // 优先盯草外的人；全员躲草时才退回全体（见 #stealthTargets）。
+      getPlayers: () => this.#stealthTargets().map((p) => ({
         id: p.id, boat: p.boat, alive: p.alive, hp: p.hp,
       })),
       onReady: () => {},
@@ -908,6 +1166,8 @@ export class BossMode {
         stage: this.stage,
         // 海克斯：把当前计划层数一起下发，客机续层时按同一长度复现
         ...(this.variant === 'hex' ? { hexSeed: this.hexPlan?.seed, hexStages: this.runStageCount } : {}),
+        // 强敌变体：客机也要吃到 +30% 血量与金卡保底
+        ...(this.hexRiskStage ? { risk: true } : {}),
       });
     }
   }
@@ -962,12 +1222,12 @@ export class BossMode {
     if (!this.boss || this.boss.dead) return;
     // 半血节点：只做演出升级（金色圣光柱 + 法阵 + 震屏），数值不变，
     // 让每一关都有一次“BOSS 变招了”的重音，而不是只有最后 1/3 才突然变脸
-    if (!this.halfDone && this.boss.hpRatio <= 0.5) {
+    if (!this.halfDone && !this.trial?.sealed && !this.storm?.sealed && this.boss.hpRatio <= 0.5) {
       this.halfDone = true;
       this.#playPhaseShowcase();
     }
     if (this.phase2Done) return;
-    if (this.boss.hpRatio > BOSS_PHASE2_RATIO) return;
+    if (this.boss.hpRatio > (this.trial || this.storm || this.realm ? 0.3 : BOSS_PHASE2_RATIO)) return;
     this.phase2Done = true;
     this.boss.anchor = false;
     // 配了 phaseShift 的 BOSS：变身动作 / 分步特效 / 移速 / 冷却 / 伤害
@@ -982,6 +1242,8 @@ export class BossMode {
       }
       this.#shakeCamera(0.6);
       this.hitStop = Math.max(this.hitStop, 0.05);
+      // 阶段转换慢镜：变身动作与全屏光效一起放慢
+      this.opts.onSlowMo?.(0.35, 0.8);
       return;
     }
     // 第四关按用户指定的终盘强度：移动速度 ×2、攻击伤害 ×1.5；
@@ -1104,7 +1366,7 @@ export class BossMode {
       steer: 0,
       worldX: nx,
       worldZ: nz,
-      worldMag: mag * BOSS_SPEED_SCALE * (this.hexMods.playerSpeedMul || 1),
+      worldMag: mag * BOSS_SPEED_SCALE * (this.hexMods.playerSpeedMul || 1) * this.#realmMobility(),
       drift: false,
     };
   }
@@ -1142,7 +1404,20 @@ export class BossMode {
   }
 
   #resetPlayers() {
+    this.#clearFootFx();
+    // 换关 / 复活：上一关艇毁下车的角色必须先回驾驶座，再清空 players 重建。
+    // #resetPlayers 只把新玩家对象设成 onFoot:false，但不会动角色 rig —— 之前
+    // rig 一直留在下车时的世界坐标，表现为「下一关角色静止在初始位置、只有
+    // 赛艇在打」。复用 #exitFootMode 完成 rig 挂回 + skillMode 退出（幂等）。
+    for (const p of this.players.values()) {
+      if (p.onFoot) this.#exitFootMode(p);
+    }
+    for (const boat of this.boats.values()) boat.setVisible?.(true);
     this.players.clear();
+    // 换关：上一关残留的护盾罩/跟随光效统一销毁，不能留在旧地图坐标上
+    for (const sh of this.heroShields.values()) sh.dispose();
+    this.heroShields.clear();
+    this.footCd = 0;
     this.rams = 0;
     this.#clearAiWeapons();
     for (const entry of this.order) {
@@ -1151,6 +1426,10 @@ export class BossMode {
       this.players.set(entry.id, {
         id: entry.id, boat, hp: PLAYER_MAX_HP, revives: BOSS_REVIVES,
         alive: true, invuln: 1.5, respawn: 0, ai: !!entry.ai, rescueT: null,
+        vehicleHp: VEHICLE_HP, onFoot: false,
+        // 2026-12-10 药师过量治疗护盾 / 术士格挡窗口
+        shield: 0, shieldT: 0, shieldAura: false, guardT: 0, guardSuccess: false,
+        ultHealTotal: 0, ultHealWindow: 0, ultNoHitT: 0, _ultKeyHeld: false,
         freeReviveUsed: false, // 前 4 层每人一次免费复活
         // 漩涡向心拖拽（受击时由 #damagePlayer 写入，逐帧衰减）
         pullT: 0, pullFrom: null,
@@ -1160,6 +1439,12 @@ export class BossMode {
         taken: 0, takenBy: new Map(), lastHit: null, deathHit: null,
         // 焚风灼膛：> 0 时按 J 打不出炮弹（护盾/无敌不会挂锁）
         weaponLock: 0,
+        // 2026-12-08 雷狱磁场「感电」/ 熔岩潮汐「灼热」：玩家状态计时与英雄移速倍率
+        shockT: 0, mechBurnT: 0, footSpeedMul: 1,
+        // 第五关「堕翼禁言」：> 0 时英雄 1-6 招 / K / 0 大招全部无法施放
+        silenceT: 0,
+        // 完美闪避奖励窗口（> 0 时暴击率 +25%、移速 +15%）
+        perfectDodgeT: 0,
       });
       // 怪物模式先试"船上漂浮感"的手感改造（竞速/道具维持原样）
       boat.floatMode = 1;
@@ -1233,8 +1518,18 @@ export class BossMode {
   }
 
   #clearBoss() {
+    this.scenery?.dispose();
+    this.scenery = null;
+    this.realm = null;
+    this.harbor?.dispose();
+    this.harbor = null;
+    this.storm = null;
+    this.shrine?.dispose();
+    this.shrine = null;
+    this.trial = null;
     // 第六关的机制实体挂在世界坐标里，换关 / 重开前必须一起清
     this.#clearSeraphSkills();
+    this.#clearMechanic();
     this.boss?.dispose();
     this.boss = null;
   }
@@ -1263,47 +1558,82 @@ export class BossMode {
       }
     }
     if (!this.boss) return;
+    // 非战斗阶段（结算/过场）不再保留机制光环
+    if (this.phase !== 'fight' && this.mech) this.#clearMechanic(false);
+    this.#updateRemoteFoot(dt);
+    if (this.trial) this.shrine.update(dt, this.trial, this.mech, this.boss, this.weakT, this.phase);
+    if (this.realm) this.scenery.update(dt, this.realm, this.players, this.boss, this.phase === 'fight' && !this.boss.dead);
+    if (this.storm) {
+      if (this.storm.flash > 0 && this.harbor.lastRound !== this.storm.round) {
+        this.harbor.lastRound = this.storm.round;
+        audio.play('storm_thunder', {gap: 450});
+        const strike = this.storm.strike;
+        this.fx?.play('fxLightningStrike', strike.x, .3, strike.z, 1.9);
+      }
+      this.harbor.update(dt, this.storm, this.players, this.phase === 'fight' && !this.boss.dead, this.myId);
+    }
     // 受击红闪衰减（过场/结算阶段也衰减，否则进关时残留一层红屏）
     if (this.hurtFlash > 0) this.hurtFlash = Math.max(0, this.hurtFlash - dt * 1.9);
+    if (this.mechPulse > 0) this.mechPulse = Math.max(0, this.mechPulse - dt * 1.6);
     // 死亡全屏光圈：结算/过场阶段也要继续播完
     this.deathBurst?.update(dt);
     this.#updateArcs(dt);
     // 海克斯：核心/卡牌倒计时与事件（过场、战斗、结算阶段都要跑）
     this.#updateHex(dt);
     if (this.phase === 'intro') {
-      this.introT += dt;
       this.boss.updateIdle(dt);
-      if (this.introT >= this.introLen) {
-        this.phase = 'countdown';
-        this.countdown = 3.999;
-        this.opts.onCutsceneEnd?.();
+      // 海克斯：核心/卡牌没选完时冻结过场，别让卡还在选就已经进倒计时。
+      if (!this.#hexPicking()) {
+        this.introT += dt;
+        if (this.introT >= this.introLen) {
+          this.phase = 'countdown';
+          this.countdown = 3.999;
+          // BOSS 入场慢镜：过场结束、倒计时接管的这一拍
+          this.opts.onSlowMo?.(0.35, 0.8);
+          this.opts.onCutsceneEnd?.();
+        }
       }
+      // 过场也定期发 bossState：房主一选完核心，客机立即拿到 hexCore 并同步解冻。
+      if (this.isHost) this.#sendSync(dt);
       return;
     }
     if (this.phase === 'countdown') {
       this.boss.updateIdle(dt);
-      this.countdown -= dt;
-      if (this.countdown <= 0) {
-        this.phase = 'fight';
-        this.stageElapsed = 0;
-        this.#beginFight();
+      if (!this.#hexPicking()) {
+        this.countdown -= dt;
+        if (this.countdown <= 0) {
+          this.phase = 'fight';
+          this.stageElapsed = 0;
+          this.#beginFight();
+        }
       }
+      if (this.isHost) this.#sendSync(dt);
       return;
     }
     if (this.phase === 'fight') {
       this.stageElapsed += dt;
+      if (this.trial && !this.boss.dead) this.#updateInferno(dt);
+      if (this.storm && !this.boss.dead) this.#updateStorm(dt);
+      if (this.realm && !this.boss.dead) this.#updateRealm(dt);
       this.#checkPhase();
       // 状态计时必须先减：以前放在 boss.update 之后，一旦 Boss 内部某帧抛异常
       // （2026-11-22 泡泡网格 m.uniforms 就是这么炸的），这一行永远跑不到，
       // 控制状态的剩余时间冻住 → 异常每帧重抛 → 整局“完全动弹不得”，只能重开。
       // 状态计时属于 BossMode 自己的数据，先推进才能保证单帧异常不会变成死锁。
       this.#updateStatusTimers(dt);
+      this.#updateHeroHits(dt);
       this.boss.update(dt, t);
+      this.#updateBossRecoil(dt);
       this.#updatePlayers(dt);
       this.#updateWeapons(dt);
       this.#updateAiWeapons(dt);
       this.#decayAggro(dt);
       this.#updateCombo(dt, this.players.get(this.myId));
+      // 全员团队大招：AI 自动加 F + 蓄力/光束/爆点时间轴 + 过场倒计时
+      this.#updateTeamUltDelayed(dt);
+      this.#updateTeamUltPending(dt);
+      this.#updateTeamUltTimeline(dt);
+      if (this.teamUltCutsceneT > 0) this.teamUltCutsceneT = Math.max(0, this.teamUltCutsceneT - dt);
       this.#updateRescues(dt);
       this.#updateWhirlpools(dt);
       this.#updateFormationZones(dt);
@@ -1318,6 +1648,7 @@ export class BossMode {
       this.#updateThunder(dt);
       this.#updateVortexChase(dt);
       this.#updateHealPacks(dt);
+      this.#updateFootFx(dt);
       this.skillFx.update(dt, this.camera);
       // 第四关：吸取要跟着船的运动逐帧推，水柱浪的半径由 SkillFx 推进，
       // 这里只负责“波前扫到船”的判定；安全柱纯表现
@@ -1328,6 +1659,7 @@ export class BossMode {
       this.#updateShadowZone(dt);
       this.#updateSafePillar(dt);
       this.#updateLavaZones(dt);
+      this.#updateMechanic(dt);
       this.#updateMinions(dt);
       this.#updateItemBoxes(dt);
       this.#updateFireCores(dt);
@@ -1341,21 +1673,41 @@ export class BossMode {
       this.#updateLaserSweep(dt);
       this.#updateGateQueue(dt);
       this.#updatePressure();
-      this.#updateCloseCounter(dt);
+      if (!this.realm?.active) this.#updateCloseCounter(dt);
       this.#checkStageEvents();
       if (this.isHost) this.#sendSync(dt);
       return;
     }
     if (this.phase === 'clear') {
+      this.#updateHeroHits(dt);
       this.boss.update(dt, t);
       this.#updateProjectiles(dt);
       this.#updateBursts(dt);
       this.skillFx.update(dt, this.camera);
       this.#updateItemBoxes(dt);
+      // 客机/房主放的 1~6 与究极大招也可能正好击杀 BOSS：远端施法时间轴
+      // 原来只在 fight 阶段（#updateFootFx）推进，BOSS 一死就冻住，
+      // p.remoteCast 永远清不掉 → 之后 10Hz 的 fp 全被挡住，远端角色卡在施法姿态。
+      // 结算阶段继续推进，让动作自然播完并清掉 remoteCast。
+      this.#updateRemoteCasts(dt);
+      // 协同大招可能在击杀 BOSS 的那一刻还没演完：结算阶段继续推进时间轴，
+      // 到 recoverAt 自然 releaseCast 并把骨骼放回基础姿态。
+      // 旧逻辑只在 fight 阶段推进，BOSS 一死时间轴冻住 → 全员定格施法动作，
+      // 联机时房主还会按 10Hz 的 fp 快照反复重播客机的 F 大招（用户反馈的“一直重复”）。
+      this.#updateTeamUltDelayed(dt);
+      this.#updateTeamUltTimeline(dt);
       // 选卡面板开着时冻结清关倒计时：玩家挑完卡后才继续走向传送门/下一关。
       // 以前 clearT 在选卡时照走，玩家读完三张卡说明时门已经开好了。
-      const picking = !!this.hexCardOffer || (this.variant === 'hex' && !this.hexCorePicked);
-      if (!picking) this.clearT -= dt;
+      const picking = this.#hexPicking();
+      if (!picking) {
+        this.clearT -= dt;
+        // BOSS 倒下后角色仍需能走动：#updateWeapons 只在 fight 阶段跑，
+        // 这里补一次下车移动，口径与传送门阶段的赛艇一致。
+        const meClear = this.players.get(this.myId);
+        if (meClear?.onFoot) this.#updateOnFoot(dt, meClear);
+      }
+      // 清关阶段：护盾罩继续跟随角色走向传送门，不要留在 BOSS 倒下的位置
+      this.#updateHeroShieldFollow(dt);
       // clear / portal 阶段也要继续发 bossState：这两个阶段最长能停十几秒，
       // 期间如果客机切到后台再切回来，没有状态流就永远追不上（也拿不到门的坐标）
       if (this.isHost) this.#sendSync(dt);
@@ -1371,16 +1723,25 @@ export class BossMode {
       return;
     }
     if (this.phase === 'portal') {
+      this.#updateHeroHits(dt);
       this.boss?.update(dt, t);
       this.#updateProjectiles(dt);
       this.#updateBursts(dt);
       this.skillFx.update(dt, this.camera);
       this.#updateItemBoxes(dt);
+      // 传送门阶段也要推进远端施法时间轴：大招收尾跨过阶段时不能卡住。
+      this.#updateRemoteCasts(dt);
+      // 传送门阶段赛艇还能开，艇毁下车的角色也必须同口径可移动。
+      const mePortal = this.players.get(this.myId);
+      if (mePortal?.onFoot) this.#updateOnFoot(dt, mePortal);
+      // 传送门阶段同样让护盾罩跟随，直到真正换关才清
+      this.#updateHeroShieldFollow(dt);
       if (this.isHost) this.#sendSync(dt);
       this.#updatePortal(dt);
       return;
     }
     if (this.phase === 'endless') {
+      this.#updateHeroHits(dt);
       // 无尽选择阶段：BOSS 已倒下，但玩家还能开船（面板只是问一句，不接管操控）。
       // 以前这里只推进残骸与特效，玩家一进这个阶段就“油门没反应”，
       // 加上面板回调没接上，看起来就是“啥也没有、动不了”。
@@ -1390,6 +1751,11 @@ export class BossMode {
       this.#updateBursts(dt);
       this.skillFx.update(dt, this.camera);
       this.#updateItemBoxes(dt);
+      // 无尽选择阶段同样推进远端施法时间轴，避免卡在施法姿态。
+      this.#updateRemoteCasts(dt);
+      // 无尽选择阶段同理：面板不接管角色脚下移动。
+      const meEndless = this.players.get(this.myId);
+      if (meEndless?.onFoot) this.#updateOnFoot(dt, meEndless);
       if (this.isHost) this.#sendSync(dt);
       return;
     }
@@ -1398,6 +1764,41 @@ export class BossMode {
       this.#updateMinions(dt);
       return;
     }
+  }
+
+  /**
+   * 屏幕外方向预警：BOSS 正在起手、但不在画面内时，返回屏幕边缘的箭头位置。
+   * 屏幕内攻击不返回（玩家自己看得到红圈，不再叠一层 HUD）。
+   */
+  #bossOffscreenWarn() {
+    if (!this.boss || this.boss.dead || this.phase !== 'fight') return null;
+    if (this.boss.state !== 'telegraph' && !(this.boss.telegraph?.timer > 0)) return null;
+    const cam = this.camera;
+    const me = this.players.get(this.myId);
+    if (!cam || !me) return null;
+    const p = me.onFoot ? me.footPos : me.boat?.pos;
+    if (!p) return null;
+    const b = this.boss.pos;
+    const dist = Math.hypot(b.x - p.x, b.z - p.z);
+    const h = Math.max(2.5, (this.boss.def?.height || 7) * 0.5);
+    const v = _warnV.set(b.x, h, b.z).project(cam);
+    let nx = v.x;
+    let ny = v.y;
+    // 点在相机背后时 project 的 x/y 会翻转，这里纠正方向
+    if (v.z > 1) { nx = -nx; ny = -ny; }
+    // 已经在画面内（留 4% 边距）就不显示
+    if (v.z <= 1 && Math.abs(nx) <= 0.96 && Math.abs(ny) <= 0.96) return null;
+    const len = Math.hypot(nx, ny) || 1;
+    nx /= len; ny /= len;
+    const tx = Math.abs(nx) > 1e-4 ? 0.46 / Math.abs(nx) : Infinity;
+    const ty = Math.abs(ny) > 1e-4 ? 0.44 / Math.abs(ny) : Infinity;
+    const k = Math.min(tx, ty);
+    return {
+      x: 0.5 + nx * k,
+      y: 0.5 - ny * k,
+      angle: THREE.MathUtils.radToDeg(Math.atan2(-ny, nx)),
+      dist: Math.round(dist),
+    };
   }
 
   hudData() {
@@ -1412,6 +1813,11 @@ export class BossMode {
         name: this.bossDef.name,
         icon: this.bossDef.icon,
         title: this.bossDef.title,
+        trial: this.phase !== 'fight' ? null : this.realm
+          ? this.realm.hud(me, this.players, this.boss, this.mech)
+          : this.storm
+          ? this.storm.hud(me, this.boss, this.mech, this.players, this.variant === 'hex')
+          : this.trial?.hud(this.weakT, this.mech, me, this.variant === 'hex'),
         hp: this.boss.hpRatio,
         stage: this.stage,
         stages: this.runStageCount,
@@ -1425,9 +1831,49 @@ export class BossMode {
         staggerLeft: this.boss.staggerLeft,
         // BOSS 身上的控制/虚弱状态：状态条只显示当前生效的，图标 + 简短中文 + 倒计时
         debuffs: this.#bossDebuffChips(),
+        // BOSS 自身的增益（二阶段变身 / 本关核心机制）：显示在血条下方第二排
+        buffs: this.#bossBuffChips(),
       } : null,
+      // 玩家身上的负面状态（感电/灼热）：与竞速模式共用 #hud-debuffs 那排胶囊
+      debuffs: this.#playerDebuffChips(me),
       playerHp: me ? Math.max(0, me.hp) : 0,
       playerMaxHp: PLAYER_MAX_HP,
+      // 船体耐久 / 下车近战状态（HUD 以后可直接画第二条耐久条）
+      vehicleHp: me ? Math.max(0, me.vehicleHp ?? VEHICLE_HP) : VEHICLE_HP,
+      vehicleMaxHp: VEHICLE_HP,
+      onFoot: !!me?.onFoot,
+      // 技能图标走真图：/icons/skills/pve/<char>_<skillId>.png（清单 src/ui/skillIconManifest.js）。
+      // 没有素材的招仍回落到 HeroSkills#skillIconDataUrl 的程序化 canvas。
+      // char 兜底再查一次 charRigs：构造 BossMode 时角色模型可能还没加载完（heroId 为空）。
+      char: this.heroId || this.charRigs.get(this.myId)?.def?.id || '',
+      skillArt: 'pve',
+      footSkillCd: Math.max(0, me?.footSkillCd || 0),
+      // J/K 距离按角色分档，UI tooltip 与探针都读这里。
+      footRange: { attack: this.footRange.attack, skill: this.footRange.skill },
+      // Shift 闪避：0.4s 无敌窗口 + 冷却；HUD 单独画一格，探针也读这里。
+      footDodge: me?.onFoot ? {
+        cd: Math.max(0, me.footDodgeCd || 0),
+        max: FOOT_DODGE_CD,
+        active: (me.footDodgeT || 0) > 0,
+      } : null,
+      // 下车六招技能栏：1-6 键 + 独立冷却，图标由 ui.js 程序化生成。
+      heroSkills: me?.onFoot ? this.heroSkills.map((s) => ({
+        id: s.id, key: s.key, name: s.name, cd: s.cdLeft, maxCd: s.cd,
+        color: s.color, glyph: s.glyph, tip: s.tip,
+      })) : [],
+      // 「堕翼禁言」：封印期间整条技能栏变灰，并把剩余秒数顶在栏上方
+      heroSilenced: !!(me?.onFoot && (me.silenceT || 0) > 0),
+      heroSilencedLeft: me?.onFoot ? Math.max(0, me.silenceT || 0) : 0,
+      // 第七格究极大招：条件、缺项和每关一次状态都在 HUD 上可见。
+      heroUlt: me?.onFoot && this.heroUlt ? (() => {
+        const u = this.heroUlt;
+        const s = this.#heroUltState(me);
+        return {
+          id: u.id, key: u.key, name: u.name, glyph: u.glyph, color: u.color,
+          tip: u.tip, cond: u.cond, ready: s.ready, used: s.used,
+          progress: s.progress, missing: s.missing,
+        };
+      })() : null,
       playerAlive: me?.alive ?? false,
       revives: me?.revives ?? 0,
       respawnLeft: me && !me.alive && me.respawn > 0 ? me.respawn : 0,
@@ -1439,6 +1885,12 @@ export class BossMode {
           avatar: p.avatar || '',
           hp: Math.max(0, p.hp),
           maxHp: PLAYER_MAX_HP,
+          // 左下双血条：赛艇耐久单独一路（归零＝下车），角色血量仍走 hp/maxHp。
+          // 联机时 vh 由房主快照下发，客机照抄，不能本地重算。
+          vehicleHp: Math.max(0, p.vehicleHp ?? VEHICLE_HP),
+          vehicleMaxHp: VEHICLE_HP,
+          shield: Math.max(0, p.shield || 0),
+          shieldMax: PLAYER_MAX_HP * 0.3,
           alive: p.alive,
           revives: p.revives,
           ai: !!p.ai,
@@ -1476,6 +1928,7 @@ export class BossMode {
       // 过关传送门位置：小地图画紫色光环 + 引导虚线（门在场地圈内随机，没标记很难找）
       portal: this.portal ? { x: this.portal.x, z: this.portal.z } : null,
       comboCharge: this.comboCharge / 100,
+      comboBonus: this.partyCharge?.until > this.stageElapsed ? this.partyCharge.hint : '',
       comboReady: this.comboReady,
       // 真·双人合击：自己是否已预备 / 最近队友是谁、攒到多少（HUD 提示用）
       comboArmed: this.comboArmed,
@@ -1487,6 +1940,19 @@ export class BossMode {
       bossInvuln: me ? Math.max(0, me.invuln) : 0,
       // ---- 受击反馈 / 承伤统计（HUD 边缘红闪 + 阵亡面板） ----
       hurtFlash: this.hurtFlash,
+      // 第六关「圣阳灼世」的刺目白光：走 UI 已有的 #flash-overlay
+      flash: this.mechFlash || 0,
+      // 当前核心机制的进度（左下细读条 + 屏幕边缘染色）
+      mech: this.mech ? {
+        id: this.mech.id, name: this.mech.name, icon: this.mech.icon,
+        active: !!this.mech.active,
+        t: this.mech.t, warn: this.mech.warn, dur: this.mech.dur,
+        left: Math.max(0, this.mech.warn + this.mech.dur - this.mech.t),
+      } : null,
+      // 机制伤害脉冲：被机制咬到时给一次额外的边缘闪光
+      mechPulse: this.mechPulse || 0,
+      // BOSS 在屏幕外起手：屏幕边缘箭头 + 距离（屏幕内攻击为 null）
+      bossWarn: this.#bossOffscreenWarn(),
       lastHit: me?.lastHit || null,
       deathHit: me?.deathHit || null,
       takenMine: me?.taken || 0,
@@ -1516,10 +1982,84 @@ export class BossMode {
       ['dive', '🌊', '沉水'],
       // 漩涡水泡：浮空期间不能起技能，玩家要靠这个状态条判断输出窗口
       ['bubble', '🫧', '浮空'],
+      // 下车技能挂的控制：冰封/中毒走独立计时，但 chip 统一从 bossStatus 读，
+      // 这样房主与客机共用同一条状态快照，不需要各端自己算 DoT。
+      ['frozen', '❄', '冰封'],
+      ['poison', '☠', '中毒'],
+      ['heavyWound', '🩸', '重伤'],
+      ['launch', '⬆', '挑飞'],
     ];
     return defs
       .filter(([key]) => (s[key] || 0) > 0.05)
       .map(([key, icon, label]) => ({ key, icon, label, left: Number(s[key].toFixed(1)) }));
+  }
+
+  /**
+   * BOSS 增益条：显示在血条下方第二排。
+   * 内容 = 二阶段变身的属性加成（变身完成后常驻）+ 本关核心机制的当前阶段。
+   * left 为 null 表示常驻（不画倒计时），只有机制是限时的。
+   */
+  #bossBuffChips() {
+    const out = [];
+    const cfg = this.bossDef?.phaseShift;
+    if (cfg?.buff && (this.boss?.phaseIndex || 0) > 0) {
+      const parts = [];
+      const pct = (v) => Math.round(Math.abs(v - 1) * 100);
+      if (cfg.buff.speed && cfg.buff.speed !== 1) {
+        parts.push(`移速${cfg.buff.speed > 1 ? '+' : '-'}${pct(cfg.buff.speed)}%`);
+      }
+      if (cfg.buff.cooldown && cfg.buff.cooldown !== 1) {
+        parts.push(`出招${cfg.buff.cooldown < 1 ? '-' : '+'}${pct(cfg.buff.cooldown)}%`);
+      }
+      if (cfg.buff.damage && cfg.buff.damage !== 1) {
+        parts.push(`伤害${cfg.buff.damage > 1 ? '+' : '-'}${pct(cfg.buff.damage)}%`);
+      }
+      out.push({
+        key: 'enrage', buff: true,
+        icon: cfg.theme === 'thunder' ? '⚡' : '🔥',
+        label: `${cfg.name || '狂热'}${parts.length ? ' · ' + parts.join(' ') : ''}`,
+        left: null,
+      });
+    }
+    const m = this.mech;
+    if (m && !this.trial && !this.storm && !this.realm) {
+      const warning = m.t < m.warn;
+      out.push({
+        key: m.id, buff: true,
+        icon: m.icon,
+        label: `${m.name}${warning ? ' · 预警' : ''}`,
+        left: Math.max(0, m.warn + m.dur - m.t),
+      });
+    }
+    return out;
+  }
+
+  /** 玩家自身负面状态（感电/灼热）：竞速模式那排胶囊直接复用 */
+  #playerDebuffChips(me) {
+    if (!me?.alive) return [];
+    const out = [];
+    if ((me.shockT || 0) > 0.05) {
+      out.push({ key: 'shock', icon: '⚡', label: '感电 · 雷伤+30% / 技能CD+30%', t: me.shockT });
+    }
+    if ((me.mechBurnT || 0) > 0.05) {
+      out.push({ key: 'burn', icon: '🔥', label: '灼热 · 持续灼烧', t: me.mechBurnT });
+    }
+    if ((me.silenceT || 0) > 0.05) {
+      out.push({ key: 'silence', icon: '🔇', label: '堕翼禁言 · 无法使用技能', t: me.silenceT });
+    }
+    if (this.mech?.active && this.mech.id === 'solarScorch') {
+      out.push({ key: 'blind', icon: '☀', label: '圣光刺目 · 视野模糊', t: Math.max(0, this.mech.warn + this.mech.dur - this.mech.t) });
+    }
+    // 机制压制：英雄阶段只看 footSpeedMul（血月低语 / 焚海热浪 / 圣阳灼世都会写它）
+    if (me.onFoot && (me.footSpeedMul || 1) < 0.95) {
+      const left = this.mech ? Math.max(0, this.mech.warn + this.mech.dur - this.mech.t) : 0.5;
+      out.push({
+        key: 'slow', icon: '🐢',
+        label: `机制压制 · 移速 ${Math.round(((me.footSpeedMul || 1) - 1) * 100)}%`,
+        t: left,
+      });
+    }
+    return out;
   }
 
   /** 承伤排名（按本关累计承伤，含 AI 陪练）：1 = 挨打最多 */
@@ -1530,10 +2070,3033 @@ export class BossMode {
   }
 
   // ---------- 玩家状态 ----------
+  /** 下车时相机改跟角色替身；上车返回 null。 */
+  getFollowTarget() {
+    const me = this.players.get(this.myId);
+    return me?.onFoot ? this.footCameraTarget : null;
+  }
+
+  /**
+   * 下车角色战的锁头点：始终看向 BOSS，而不是角色前方。
+   * BOSS 倒下 / 传送门阶段返回 null，让 Game 走回普通追尾，
+   * 这样玩家能看清门和移动方向，也不会对着尸体开车。
+   */
+  getFootLockTarget() {
+    const me = this.players.get(this.myId);
+    const boss = this.boss;
+    if (!me?.onFoot || !boss || boss.dead || this.phase === 'portal') return null;
+    return {
+      x: boss.pos.x,
+      y: Math.max(2.6, (boss.def?.height || 7) * 0.38),
+      z: boss.pos.z,
+    };
+  }
+
+  /** 下车站位：船的右前方，避免被追尾机位的船体 / HUD 挡住。 */
+  #footAnchor(boat) {
+    const h = boat.heading || 0;
+    const fx = Math.sin(h), fz = Math.cos(h);
+    const rx = Math.cos(h), rz = -Math.sin(h);
+    return { x: boat.pos.x + rx * 3.4 + fx * 1.2, z: boat.pos.z + rz * 3.4 + fz * 1.2 };
+  }
+
+  /**
+   * 远端下车锚点（2026-12-05 双开位置不同步修复）。
+   *
+   * 旧口径：所有端进 #enterFootMode 都用「本地看到的 boat.pos」算锚点。
+   * 但每台客机看到的对方船位来自各自的 boatState 快照，本身就不同步；
+   * 结果同一个人在 A 屏幕从 (x1,z1) 起步、在 B 屏幕从 (x2,z2) 起步，
+   * 之后 WASD 位移方向一致、起点却错开，两边永远对不上。
+   *
+   * 新口径：远端玩家下车时，锚点必须由「下车那台机上报的权威位置」给出
+   * （房主走 bossFootState，客机走 party 快照的 fx/fz）。只有本机 / AI
+   * 才用本地船位算——它们本来就是这份状态的拥有者。
+   */
+  #footAnchorFromNet(p, net) {
+    if (!net || !Number.isFinite(net.x) || !Number.isFinite(net.z)) return this.#footAnchor(p.boat);
+    const h = Number.isFinite(net.h) ? net.h : (p.boat.heading || 0);
+    return { x: net.x, z: net.z, h };
+  }
+
+  /** 艇毁光效：一颗爆闪核心 + 两圈扩散光环，0.9 秒后自清。 */
+  #spawnBoatDestroyFx(p) {
+    const x = p.boat.pos.x, z = p.boat.pos.z;
+    this.fx.play('fxSonicBoom', x, 1.4, z, 2.2);
+    this.fx.play('fxMagic2Holy', x, 2.2, z, 1.6);
+    audio.play('boss_damage_ranged', { gap: 0 });
+    const group = new THREE.Group();
+    group.position.set(x, 1.2, z);
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(1.05, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffe1a0, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
+    );
+    group.add(core);
+    const rings = [0, 1].map((i) => {
+      const ring = runeBand(
+        bandGeometry(1.22 + i * 0.55, 1.6 + i * 0.55, 64),
+        new THREE.MeshBasicMaterial({ color: i ? 0x8fe8d0 : 0xffc46b, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }),
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = i * 0.35;
+      group.add(ring);
+      return ring;
+    });
+    this.scene.add(group);
+    this.footFx.push({ group, core, rings, t: 0, dur: 0.9 });
+  }
+
+  #clearFootFx() {
+    for (const fx of this.footFx) {
+      fx.group.removeFromParent();
+      fx.core.geometry.dispose(); fx.core.material.dispose();
+      for (const r of fx.rings) { r.geometry.dispose(); r.material.dispose(); }
+    }
+    this.footFx.length = 0;
+  }
+
+  /**
+   * 清关 / 传送门阶段：战斗循环里不再跑 #updatePlayers，护盾罩的 follow 回调
+   * 因此不会被推进，绿罩会停在 BOSS 倒下的坐标上。这里单独推一次跟随，
+   * 让全员的护盾/光效一路贴到传送门，等换关时再统一清掉。
+   */
+  #updateHeroShieldFollow(dt) {
+    if (!this.heroShields.size) return;
+    for (const sh of this.heroShields.values()) sh.update(dt);
+  }
+
+  /**
+   * 远端玩家下车态：把房主 10Hz party 快照里的脚位插值到角色 rig 上。
+   * 本机不走这条（本地 WASD 连续移动，照抄 10Hz 快照会卡成跳帧）。
+   */
+  /**
+   * 房主收客机的下车状态（2026-12-05 双开互见修复）。
+   * 房主原本只在本地 #enterFootMode（自己/AI）时才让角色独立，客机下车后
+   * 房主既不知道 onFoot，也拿不到角色位置 → 客机在房主屏幕上凭空消失。
+   * 这里按上报把远端角色挂到世界并更新位置/朝向/基础动作，boat 由 enterFootMode 自行隐藏。
+   */
+  #handleFootState(msg) {
+    if (!this.isHost || msg.by === this.myId) return;
+    const p = this.players.get(msg.by);
+    if (!p) return;
+    if (msg.off) {
+      // 客机回到赛艇：房主端也把角色收回去、船恢复可见
+      if (p.onFoot) this.#exitFootMode(p);
+      return;
+    }
+    if (!Number.isFinite(msg.x) || !Number.isFinite(msg.z)) return;
+    if (!p.onFoot) {
+      // 下车锚点用上报的即时位置：船位在各端快照里本就不同，用本地船位会让
+      // 同一个人在房主/客机屏幕上从不同点起步（见 #footAnchorFromNet 注释）。
+      this.#enterFootMode(p, { x: msg.x, z: msg.z, h: msg.h });
+      p.footPos.set(msg.x, FOOT_GROUND_Y, msg.z);
+    }
+    if (!p.footNetTarget) p.footNetTarget = { x: msg.x, z: msg.z, y: msg.y || FOOT_GROUND_Y, h: msg.h || 0 };
+    else {
+      p.footNetTarget.x = msg.x;
+      p.footNetTarget.z = msg.z;
+      p.footNetTarget.y = Number.isFinite(msg.y) ? msg.y : p.footNetTarget.y;
+      p.footNetTarget.h = Number.isFinite(msg.h) ? msg.h : p.footNetTarget.h;
+    }
+    if (Number.isFinite(msg.vh)) p.vehicleHp = Math.max(0, msg.vh);
+    // 基础站姿/跑步姿态与一次性动作都照抄：房主端也要看到客机的受击/挥砍，
+    // 不能只同步 walk/run。只在语义变化时播，避免 10Hz 反复 reset 起手帧。
+    // 施法期间别让 10Hz 快照的 fp 把角色拽回站姿：
+    // 这是客机看不到究极大招演出的根因 —— 横幅 0.9s 里施法者 fp 还是 standStill，
+    // 快照一到就把远端 pending 的 cast 顶掉，#updateRemoteCasts 再判「动作被打断」丢弃全部特效。
+    // F 协同演出期间（含收势前的 hold）由 teamUlt 时间轴独占远端骨骼动作：
+    // 否则 10Hz 的 fp 快照会把已经播完、停在末帧的施法动作反复重播。
+    const teamUltOwnsRig = !!this.teamUltCast?.participants?.some((e) => e && e.id === p.id);
+    if (msg.fp && !p.remoteCast && !p.pendingHeroCast && !teamUltOwnsRig) {
+      const rig = this.charRigs.get(p.id);
+      if (rig?.loaded && rig.currentKey !== msg.fp) {
+        const once = !FOOT_BASE_POSES.has(msg.fp);
+        rig.play(msg.fp, { fade: once ? 0.08 : 0.16, once });
+      }
+    }
+  }
+
+  #updateRemoteFoot(dt) {
+    // rig 异步加载兜底：下车瞬间模型可能还没就绪，#enterFootMode 那次会跳过；
+    // 这里每帧对全体下车玩家（含本机与单人）补做一次，幂等标记保证只执行一次。
+    for (const p of this.players.values()) {
+      if (!p.onFoot) continue;
+      const rig = this.charRigs.get(p.id);
+      this.#ensureFootRig(p, rig);
+      // 下车状态 / rig 晚到的施法事件：就绪后补播，只补 3s 内的，避免放过期老特效。
+      if (p.pendingHeroCast) {
+        if (rig?.loaded && performance.now() - (p.pendingHeroCastAt || 0) < 3000) {
+          const msg = p.pendingHeroCast;
+          p.pendingHeroCast = null;
+          this.#handleHeroCast(msg, true);
+        } else if (performance.now() - (p.pendingHeroCastAt || 0) >= 3000) {
+          p.pendingHeroCast = null;
+        }
+      }
+    }
+    // F 协同：客机收到 fire 时若某位参与者 rig 还没加载完，蓄力姿态当时被跳过；
+    // 模型就绪后在这里补播一次，保证所有端都看到同一套起手骨骼。
+    const tc = this.teamUltCast;
+    if (tc?.rigPlayedIds && tc.t >= (tc.windupAt || 0)) {
+      const late = (tc.participants || []).filter(
+        (e) => !tc.rigPlayedIds.has(e.id) && this.charRigs.get(e.id)?.loaded,
+      );
+      if (late.length) this.#playTeamUltCast(late, tc);
+    }
+    if (this.solo) return;
+    const a = 1 - Math.exp(-12 * dt);
+    for (const p of this.players.values()) {
+      if (p.id === this.myId || !p.onFoot || !p.footNetTarget) continue;
+      const t = p.footNetTarget;
+      p.footPos.x += (t.x - p.footPos.x) * a;
+      p.footPos.z += (t.z - p.footPos.z) * a;
+      p.footY += (t.y - p.footY) * a;
+      let dh = t.h - p.footHeading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      p.footHeading += dh * a;
+      // boat.pos 保持逻辑位同步：远端 BOSS 瞄准/小怪追击都读它
+      p.boat.pos.x = p.footPos.x;
+      p.boat.pos.z = p.footPos.z;
+      p.boat.heading = p.footHeading;
+      this.charRigs.get(p.id)?.follow(p.footPos.x, p.footY, p.footPos.z, p.footHeading);
+    }
+  }
+
+  #updateFootFx(dt) {
+    // 远端玩家的施法事件帧：房主也要看客机，所以这里不判断 isHost。
+    this.#updateRemoteCasts(dt);
+    for (let i = this.footFx.length - 1; i >= 0; i--) {
+      const fx = this.footFx[i];
+      fx.t += dt;
+      const k = Math.min(1, fx.t / fx.dur);
+      fx.core.scale.setScalar(1 + k * 3.4);
+      fx.core.material.opacity = 0.9 * (1 - k);
+      fx.rings.forEach((r, j) => {
+        r.scale.setScalar(1 + k * (2.4 + j * 0.5));
+        r.material.opacity = 0.85 * (1 - k);
+      });
+      if (k >= 1) {
+        fx.group.removeFromParent();
+        fx.core.geometry.dispose(); fx.core.material.dispose();
+        for (const r of fx.rings) { r.geometry.dispose(); r.material.dispose(); }
+        this.footFx.splice(i, 1);
+      }
+    }
+    // 箭矢飞行 / 光束 / 毒池：命中回调在这里触发伤害结算，视觉判定同源。
+    this.arrowFx?.update(dt);
+    // 毒箭 DoT：每 0.5s 跳一次伤，走既有权威伤害链路。
+    for (let i = this.dots.length - 1; i >= 0; i--) {
+      const d = this.dots[i];
+      d.left -= dt;
+      d.tick -= dt;
+      if (d.tick <= 0 && this.boss && !this.boss.dead) {
+        d.tick = 0.5;
+        this.#dealBossDamage(d.dps * 0.5, {
+          pos: { x: d.x, z: d.z }, owner: this.myId,
+          // 必须是对象：这里原来传字符串 'poison'，房主 Object.keys 会拆成
+          // '0'/'1'/... 逐字符写进 bossStatus，污染整张状态表（2026-12-06 顺手修）。
+          status: { poison: 0.6 },
+        });
+      }
+      if (d.left <= 0) this.dots.splice(i, 1);
+    }
+  }
+
+  /**
+   * 下车角色 rig 的幂等初始化：卸到世界 + 挂武器。
+   *
+   * 以前整段写在 #enterFootMode 的 `if (rig?.loaded)` 里，远端收到下车快照时
+   * rig 往往还在异步加载 → 这次调用直接跳过，之后再也没有补做时机：
+   * 表现就是「远端角色留在船上 / 女近战看不到男弓箭的弓」。
+   * 现在拆出来，#updateRemoteFoot 每帧对已下车玩家补调用，加载完立刻补齐。
+   */
+  #ensureFootRig(p, rig) {
+    if (!p?.onFoot || !rig?.loaded || p.__footRigReady) return;
+    p.__footRigReady = true;
+    // 下车后角色放大到原型的 1.55 倍，追尾镜头里才看得清动作。
+    rig.detachToWorld(p.footPos.x, p.footY, p.footPos.z, p.footHeading, FOOT_SCALE);
+    rig.basePose = 'standStill';
+    rig.setSpeed(1);
+    rig.play('standStill', { fade: 0.1 });
+    rig.play('hit', { once: true });
+    // 构造时 charRigs 可能还没建全；下车这一刻再补一次按职业预载（幂等）。
+    this.#preloadCharacterFx();
+    this.#attachHeroWeapon(p, rig);
+  }
+
+  /** 按角色语义挂武器并接上 aura；attach* 自身幂等，可安全重复调用。 */
+  #attachHeroWeapon(p, rig) {
+    if (!rig?.loaded || !p) return;
+    // aura 回调按角色绑定：切人/复活后旧回调不能继续给新武器染色。
+    if (rig.__weaponFor === p.id) return;
+    rig.__weaponFor = p.id;
+    if (rig.def?.id === 'boy01') {
+      // 图4 常驻弓身火焰：弓异步加载完成后由 callback 挂 aura。
+      rig.onBowReady = (bow) => {
+        if (rig.__weaponFor === p.id) this.arrowFx?.attachBowAura(bow);
+      };
+      Promise.resolve(rig.attachBow?.()).then((bow) => {
+        // attachBow 的返回值是布尔（已挂/成功），弓本体要看 rig.bow
+        if (bow && rig.__weaponFor === p.id) this.arrowFx?.attachBowAura(rig.bow || bow);
+      });
+    } else if (rig.def?.id === 'yaoshi01') {
+      // 法杖异步加载完成后挂翠绿雾光：P2_CosmicMist 染薄荷绿 + three.js 轻粒子。
+      Promise.resolve(rig.attachStaff?.()).then(() => {
+        if (rig.staff && rig.__weaponFor === p.id) this.arrowFx?.attachStaffAura(rig.staff);
+      });
+    } else if (rig.def?.id === 'tank01') {
+      // 磐盾：左手盾牌（盾面朝前、长轴竖直，盾背中心压在掌心），右手先用默认程序化剑占位。
+      // 剑模型用户稍后发，届时在这里换成专属 URL 与挂姿即可。
+      // 2026-12-14 修：旧版只传 span 1.1，盾牌继承了手骨 rest 旋转 → 整块躺平漂在胸前。
+      Promise.resolve(rig.attachShield?.('/models/tank_shield.glb', {
+        span: 0.75, side: 0.24, forward: 0.1, lift: 0.03,
+      })).then(() => {
+        if (rig.shield && rig.__weaponFor === p.id) {
+          rig.shield.traverse(node => {
+            if (!node.isMesh) return;
+            const gild = material => {
+              const copy = material.clone();
+              copy.emissive?.setHex(0x4f2905);
+              return copy;
+            };
+            node.material = Array.isArray(node.material) ? node.material.map(gild) : gild(node.material);
+          });
+        }
+      });
+      Promise.resolve(rig.attachSword?.()).then(() => {
+        // 2026-12-15：磐盾换用户上传的新剑，外焰改成专属的金色圣焰（只包刃口 + 剑尖），
+        // 不再复用樱桃那套橙红火舌。
+        if (rig.sword && rig.__weaponFor === p.id) {
+          this.arrowFx?.attachSwordAura(rig.sword, { style: 'holyGold' });
+        }
+      });
+    } else if (rig.def?.id === 'shushi01') {
+      // 术士：用户给的 fazhang.glb 减面版（1.8MB）+ Effects.js 预留的
+      // 血红五芒星 / 紫暗光球双层 aura，特效池不另找素材。
+      // 挂姿按 standStill 姿态在独立预览页量出来（tools/anim-viewer/warlock-page）：
+      // 手骨局部四元数让杖身竖直、略前倾；offsetLocal 只做纯平移，把杖身握点
+      // 放回掌心（手骨子骨节 R_*1 指向 -Z，掌心约在 z=-0.022），不再偏到手外侧。
+      Promise.resolve(rig.attachStaff?.('/models/hero_warlock_staff.glb', {
+        span: 0.98,
+        gripRatio: 0.3,
+        quaternion: [0.531, 0.09, -0.09, 0.838],
+        offsetLocal: [0.002, 0.004, -0.024],
+      })).then(() => {
+        if (rig.staff && rig.__weaponFor === p.id) this.arrowFx?.attachWarlockAura(rig.staff);
+      });
+    } else {
+      Promise.resolve(rig.attachSword?.()).then(() => {
+        // 剑异步加载完成后挂橙金火焰外圈（怪物模式 / 海克斯模式共用）。
+        if (rig.sword && rig.__weaponFor === p.id) this.arrowFx?.attachSwordAura(rig.sword);
+      });
+    }
+  }
+
+  /**
+   * 角色战斗特效按职业预载。Effects 已改成 char* 懒加载：
+   * 不在这里点名，船战/大厅就不会为角色特效付内存和加载时间。
+   */
+  #preloadCharacterFx() {
+    const common = [
+      'charUndine5', 'charBlow15', 'charSylph15', 'charLight4', 'charPhantasmMeteorSingle',
+    ];
+    const byHero = {
+      girl01: [
+        'charBlow6', 'charSlash7', 'charSlash12',
+        'charUltBlow1', 'charUltBlow5', 'charUltBlow7', 'charUltBlow9',
+        'charUltBlow11', 'charUltBlow13', 'charUltThunder2', 'charGohlem5',
+        'charHalo', 'charHalo2', 'charRadial', 'charHozyo', 'charS1MagmaAura',
+      ],
+      boy01: [
+        'charArrow1', 'charSpear2', 'charLance3', 'charFlame',
+        'charUltBlow3B', 'charUltBlow7', 'charUltBlow13', 'charSylph15',
+      ],
+      yaoshi01: [
+        'charMagicLight', 'charCure3', 'charCure5', 'charFlame',
+        'charFire1', 'charMagicFire', 'charUltThunder1', 'charUltBlow5B',
+        'charUltBlow3', 'charHozyo3', 'charCureAura4', 'charHozyo5',
+        'charCure7',
+      ],
+      // 术士：只用 Effects.js 2026-12-06 预留的 5 个攻击魔法 + 2 个武器光效。
+      shushi01: [
+        'charFire1', 'charFire5', 'charDark1', 'charMagicFire', 'charMagic2Fire',
+        'charMagicOrbit2', 'charDarkAura',
+      ],
+      // 磐盾：护盾半球 / 金色守护符文阵 / 白色彗尾 / 剑轨，全部与 BOSS 素材零重合。
+      tank01: [
+        'charShieldDome', 'charGuardRune', 'charMagicHeal', 'slashRibbon',
+      ],
+    };
+    const names = new Set(common);
+    for (const rig of this.charRigs.values()) {
+      const list = byHero[rig?.def?.id];
+      if (list) for (const n of list) names.add(n);
+    }
+    this.fx?.preload?.([...names]);
+  }
+
+  /**
+   * 船体耐久掉完：绚光后赛艇消失，角色独立留在战场。
+   * netAnchor：远端上报的权威下车位置 {x,z,h}；本机/AI 不传，用本地船位算。
+   */
+  #enterFootMode(p, netAnchor = null) {
+    if (p.onFoot) return;
+    p.onFoot = true;
+    // footCd / heroSkills 是本机的输入冷却：远端下车（联机快照驱动）不能重置，
+    // 否则别人一艇毁，本机 1-6 技能就全体无冷却。
+    if (p.id === this.myId) {
+      this.footCd = 0;
+      for (const s of this.heroSkills) s.cdLeft = 0;
+    }
+    // 下车后 1-6 让位给角色技能槽：Q/E/1 道具槽暂停，上车自动恢复。
+    if (p.id === this.myId && this.input) this.input.skillMode = true;
+    // 艇毁换人的瞬间给 3 秒无敌，避免刚落地就被 BOSS 的 AoE 直接带走。
+    p.invuln = Math.max(p.invuln || 0, 3);
+    const anchor = this.#footAnchorFromNet(p, netAnchor);
+    p.footPos = new THREE.Vector3(anchor.x, FOOT_GROUND_Y, anchor.z);
+    p.footHeading = anchor.h ?? (p.boat.heading || 0);
+    p.footY = FOOT_GROUND_Y;
+    p.footVy = 0;
+    p.footJumpCd = 0;
+    p.footSkillCd = 0;
+    p.footDodgeT = 0;
+    p.footDodgeCd = 0;
+    p._dodgeKeyHeld = false;
+    p.attackHitT = 0;
+    p.pendingAttack = null;
+    p.boatHideT = 0.35;
+    // rig 可能还没加载完（远端刚收到下车快照时尤其常见）。
+    // #ensureFootRig 带幂等标记，加载完成后由 #updateRemoteFoot 每帧补做，
+    // 不再出现「远端角色留在船上 / 看不到弓和剑」（2026-12-06 反馈）。
+    this.#ensureFootRig(p, this.charRigs.get(p.id));
+    // 客机下车瞬间立刻上报一次，房主才能马上把角色挂到世界（不等 10Hz 首个 tick）。
+    if (p.id === this.myId && !this.isHost && !this.solo) {
+      this.net?.send({
+        t: 'bossFootState', stage:this.stage, by: this.myId,
+        x: +p.footPos.x.toFixed(2), z: +p.footPos.z.toFixed(2),
+        y: +p.footY.toFixed(2), h: +p.footHeading.toFixed(3),
+        fp: 'standStill', vh: Math.round(Math.max(0, p.vehicleHp || 0)),
+      });
+    }
+    this.#spawnBoatDestroyFx(p);
+    if (p.id === this.myId) {
+      this.weapons?.cancelCharge?.();
+      this.opts.onToast?.('✨ 赛艇被击毁！3 秒无敌 · WASD 移动 / Shift 闪避(0.4s 无敌) / 空格跳跃 / J 攻击 / K 技能');
+    }
+  }
+
+  /** 复活 / 下一关：赛艇复原，角色回驾驶座。 */
+  #exitFootMode(p) {
+    if (!p.onFoot) return;
+    p.onFoot = false;
+    // 下一关重新下车要重新 detach + 挂武器，不能沿用上一具 already-ready 的 rig。
+    p.__footRigReady = false;
+    // 离场后不再补播上一局晚到的施法事件
+    p.pendingHeroCast = null;
+    p.remoteCast = null;
+    const prevRig = this.charRigs.get(p.id);
+    if (prevRig) prevRig.__weaponFor = null;
+    if (p.id === this.myId && this.input) this.input.skillMode = false;
+    p.vehicleHp = VEHICLE_HP;
+    p.boatHideT = 0;
+    p.pendingAttack = null;
+    p.boat.setVisible?.(true);
+    const rig = this.charRigs.get(p.id);
+    if (rig?.loaded) {
+      const seat = BOAT_DRIVER_SEATS[p.boat.def?.id];
+      p.boat.onModelReady?.((root) => rig.attachTo(root, seat));
+      rig.basePose = 'sit';
+      rig.setSpeed(1);
+      rig.play('sit', { fade: 0.25 });
+    }
+    // 回驾驶座：BOSS 立刻恢复不透明，镜头档位也回到默认（下一关不会带着贴脸机位）
+    // 客机回驾驶座也要立刻告诉房主，否则房主端还站着一台"幽灵角色"。
+    if (p.id === this.myId && !this.isHost && !this.solo) {
+      this.net?.send({ t: 'bossFootState', stage:this.stage, by: this.myId, off: 1 });
+    }
+    this.bossFade?.set(1);
+    if (p.id === this.myId && this.footCameraTarget?.cam) {
+      this.footCameraTarget.cam.dist = 6.0;
+      this.footCameraTarget.cam.height = 2.6;
+      this.footCameraTarget.cam.side = 0;
+    }
+  }
+
+  /**
+   * A 方案：BOSS 遮挡抖动消隐。
+   *
+   * 判定只看「包围球 + 线段」，不做逐帧 raycast：BOSS 是几万面的骨骼模型，
+   * 每帧打射线成本太高，而球体判定对「镜头钻进 BOSS」和「BOSS 横在镜头与角色之间」
+   * 这两种情况都够准（球半径取战斗半径与身高的一半，取大值）。
+   *
+   * 覆盖率先降到 42%（再低像直接隐身），0.12s 指数过渡，避免镜头一晃就闪。
+   */
+  #updateBossFade(dt, me) {
+    const boss = this.boss;
+    const cam = this.camera;
+    const fade = this.bossFade;
+    // 只有「本机角色下车近战」这一段需要：赛艇阶段镜头高、不贴脸，开了反而影响读招。
+    if (!boss || boss.dead || !me?.onFoot || !boss.model || !cam) {
+      if (fade && fade.value < 0.999) fade.set(1);
+      return;
+    }
+    if (!fade || fade.root !== boss.model) {
+      fade?.dispose?.();
+      this.bossFade = createDitherFade(boss.model);
+    }
+    const h = boss.def?.height || 6;
+    const R = Math.max((boss.def?.radius || 5) * 0.95, h * 0.5);
+    const cx = boss.pos.x;
+    const cy = h * 0.42;
+    const cz = boss.pos.z;
+    const p = cam.position;
+    // ① 机位本身已经进到 BOSS 体内 / 贴脸
+    const dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+    let blocked = dx * dx + dy * dy + dz * dz < R * R;
+    // ② BOSS 挡在相机与角色胸口之间
+    if (!blocked) {
+      const chestY = me.footY + 1.3;
+      blocked = segPointDistSq(
+        p.x, p.y, p.z,
+        me.footPos.x, chestY, me.footPos.z,
+        cx, cy, cz,
+      ) < R * R * 0.85;
+    }
+    const target = blocked ? 0.42 : 1;
+    const k = 1 - Math.exp(-dt / 0.12);
+    const next = this.bossFade.value + (target - this.bossFade.value) * k;
+    this.bossFade.set(next > 0.985 ? 1 : next);
+  }
+
+  /** 下车后的独立战斗：移动 / 跳跃 / 普攻 / 技能 / 受击 / 相机目标。 */
+  #updateOnFoot(dt, me) {
+    const keys = this.input?.keys;
+    const rig = this.charRigs.get(this.myId);
+    const down = (k) => !!(keys?.has(k) || keys?.has(k.toLowerCase()));
+    const footSpeed = FOOT_SPEED * this.#hexHeroMul(this.myId).speed * this.#realmMobility();
+    // 3A 口径：技能起手 → 主动作结束这段站定施法。方向键在这段时间内完全不生效，
+    // 也不会把身体从「面向 BOSS」拨回移动方向（那是角色漂移的根因）。
+    // 只锁主动作窗口，不锁动画尾部的慢收尾，否则操作会发黏。
+    // F 协同：从按下 F 起，整段演出（预备窗口→过场→起手→光束→爆点收尾）锁死操作。
+    // 除了计时器，还直接看演出状态：只要本局协同排程/时间轴还在，地上的玩家一律锁死，
+    // 不依赖 teamUltLockT 是否被网络/重置提前清零，也不依赖参与者 id 是否对得上
+    // （LAN 实测曾出现「动作后还能位移」，根因就是只锁了名单里的人 + 计时被提前清）。
+    const teamUltShowActive = !!this.teamUltPending || !!this.teamUltCast;
+    let teamUltHeld = (me.teamUltLockT || 0) > 0 || (teamUltShowActive && me.onFoot);
+    if (teamUltHeld) me.teamUltLockT = Math.max(0, (me.teamUltLockT || 0) - dt);
+    const casting = (me.castLockT || 0) > 0 || teamUltHeld;
+    me.castLockT = Math.max(0, (me.castLockT || 0) - dt);
+    // 闪避冷却独立走：不复用 footSkillCd，让 K/1-6 和闪避可以各自判断。
+    me.footDodgeCd = Math.max(0, (me.footDodgeCd || 0) - dt);
+    // 动画事件帧先推进：本帧到点的刀光/命中要取「当前骨骼姿态」的剑尖，
+    // 顺序反了就会拿到上一帧的位置，看起来像特效先于挥手。
+    this.#updateHeroCast(dt, me);
+    // 和赛艇完全同一套：用 Input.throttle / steer（跟随可改键），
+    // 再把「屏幕上/左/右」经当前相机朝向换成世界方向，而不是人物自己的朝向。
+    // 闪避读的是**原始方向输入**：即使正在施法，Shift 也能按当前按键方向躲开。
+    const rawThrottle = this.input?.throttle || 0;
+    const rawSteer = this.input?.steer || 0;
+    const throttle = casting ? 0 : rawThrottle;
+    const steer = casting ? 0 : rawSteer;
+    let fx = 0, fz = 1;
+    if (this.camera) {
+      this.camera.getWorldDirection(CAM_FWD);
+      CAM_FWD.y = 0;
+      const l = Math.hypot(CAM_FWD.x, CAM_FWD.z);
+      if (l > 1e-4) { fx = CAM_FWD.x / l; fz = CAM_FWD.z / l; }
+    }
+    const mx = fx * throttle + fz * steer;
+    const mz = fz * throttle - fx * steer;
+    const mag = Math.min(1, Math.hypot(mx, mz));
+
+    // Shift 闪避（边沿触发）：任意方向；没按方向键就默认远离 BOSS 后撤。
+    // 翻滚 clip 是原地动作，位移完全由这里按帧推进，和 CharacterRig 剥 root motion 的口径一致。
+    const rawX = fx * rawThrottle + fz * rawSteer;
+    const rawZ = fz * rawThrottle - fx * rawSteer;
+    const rawMag = Math.hypot(rawX, rawZ);
+    const dodgeDown = down('shift');
+    const dodgePressed = dodgeDown && !me._dodgeKeyHeld;
+    me._dodgeKeyHeld = dodgeDown;
+    if (dodgePressed && me.alive && me.footDodgeCd <= 0 && !rig?.onceHold && !teamUltHeld) {
+      let dx, dz;
+      if (rawMag > 0.01) {
+        dx = rawX / rawMag; dz = rawZ / rawMag;
+      } else if (this.boss && !this.boss.dead) {
+        dx = me.footPos.x - this.boss.pos.x;
+        dz = me.footPos.z - this.boss.pos.z;
+        const l = Math.hypot(dx, dz) || 1;
+        dx /= l; dz /= l;
+      } else {
+        dx = -Math.sin(me.footHeading); dz = -Math.cos(me.footHeading);
+      }
+      me.footDodgeDir = { x: dx, z: dz };
+      // 铁壁：闪避窗口同样 +0.2s/层
+      const dodgeTime = FOOT_DODGE_TIME + this.#mutTier('mutBulwark');
+      me.footDodgeT = dodgeTime;
+      me.footDodgeCd = FOOT_DODGE_CD;
+      // 0.4s 无敌走现有 invuln：下车本来不掉血，这里挡的是受击动作/击退/施法打断。
+      me.invuln = Math.max(me.invuln || 0, dodgeTime);
+      // 翻滚期间锁住 WASD 与技能起手，避免"滚一半又挥刀"的发黏感。
+      me.castLockT = Math.max(me.castLockT || 0, dodgeTime);
+      me.footHeading = Math.atan2(dx, dz);
+      rig?.play('dodge', { once: true, fade: 0.05 });
+      // 闪避音：布料 + 空气"嗖"，0.29s；和其它脚步音同族但更急促。
+      audio.play('hero_common_dodge', { gap: 60, vol: 0.5 });
+      // 完美闪避：按下的这一帧 BOSS 预警只剩 ≤0.2s 且人还在危险范围 → 给奖励 + 三段反馈
+      if (this.#tryPerfectDodge(me)) {
+        me.perfectDodgeT = PERFECT_DODGE_TIME;
+        // 残影用 SkillFx 现成的雾团（不 clone 骨骼模型，低配也不掉帧）
+        this.skillFx?.residue('ice', {
+          x: me.footPos.x, z: me.footPos.z, height: 2.2, count: 22,
+        });
+        audio.play('perfect_start', { vol: 0.7, gap: 120 });
+        // 操作收益：完美闪避返还 K（下车技能）0.3 秒冷却
+        me.footSkillCd = Math.max(0, (me.footSkillCd || 0) - 0.3);
+        this.opts.onToast?.('✨ 完美闪避！0.6 秒内 暴击 +25% · 移速 +15% · K 冷却 -0.3s');
+      }
+      this.skillFx?.sparks?.({
+        x: me.footPos.x, y: me.footY + 0.2, z: me.footPos.z,
+        color: 0x9fe8ff, count: 14, up: 2.6, spread: 1.6,
+      });
+    }
+
+    // 翻滚位移按帧推进，场地/障碍/BOSS 阻挡仍在下面统一钳制。
+    let dodgeMoving = false;
+    if ((me.footDodgeT || 0) > 0) {
+      dodgeMoving = true;
+      const dir = me.footDodgeDir || { x: -Math.sin(me.footHeading), z: -Math.cos(me.footHeading) };
+      const dist = FOOT_DODGE_DIST * this.#hexHeroMul(this.myId).speed;
+      const step = (dist / FOOT_DODGE_TIME) * dt;
+      me.footPos.x += dir.x * step;
+      me.footPos.z += dir.z * step;
+      me.footDodgeT = Math.max(0, me.footDodgeT - dt);
+    }
+    if (!dodgeMoving && mag > 0.001) {
+      const nx = mx / Math.hypot(mx, mz), nz = mz / Math.hypot(mx, mz);
+      me.footPos.x += nx * footSpeed * mag * dt;
+      me.footPos.z += nz * footSpeed * mag * dt;
+      // 船头同款：快速对齐移动方向（纯视觉），横移时不会出现「人斜着漂」。
+      const want = Math.atan2(nx, nz);
+      let dh = want - me.footHeading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      me.footHeading += THREE.MathUtils.clamp(dh, -14 * dt, 14 * dt);
+    }
+    // 场地边界 = 栅栏内缘 − 角色轮廓半径（栅栏外缘 radius 92 → 柱心 87 → 柱内缘 86.56）。
+    // 旧口径 radius − 4 = 88m 比栅栏柱心还大 1m，人物能站到栅栏外面去；
+    // 现在严格停在栅栏内侧，四个角色模型都不会穿出栅栏。
+    const r = (this.arena?.fenceInnerRadius ?? ((this.arena?.radius || 90) - 5.44)) - FOOT_BODY_RADIUS;
+    const d = Math.hypot(me.footPos.x, me.footPos.z);
+    if (d > r) { me.footPos.x *= r / d; me.footPos.z *= r / d; }
+
+    // 下车角色避障：和赛艇/BOSS 同一份 arena 障碍列表（浮岩 + 海克斯实体道具）。
+    // 之前下车只钳场地外圈，直接穿过礁石；这里做圆形推出，半径取角色水平轮廓 ~0.9m。
+    // 推出后不反弹：角色是 WASD 连续位移，反弹会让贴边走位抖动，只贴着障碍滑行。
+    const footObstacles = this.arena?.obstacles || this.arena?.rocks || [];
+    for (const o of footObstacles) {
+      const ox = me.footPos.x - o.x, oz = me.footPos.z - o.z;
+      const od = Math.hypot(ox, oz);
+      const minD = (o.r || 2) + 0.9;
+      if (od < minD && od > 1e-4) {
+        me.footPos.x = o.x + (ox / od) * minD;
+        me.footPos.z = o.z + (oz / od) * minD;
+      }
+    }
+
+    // 下车角色贴身阻挡：人不能走进 BOSS 模型里（2026-12-05 定稿）。
+    // 这是「阻挡圈」不是「命中圈」：只把身体压到模型外沿，不改剑/技能的距离判定，
+    // 所以人在 radius+0.9 处时 14m 普攻 / 18m 技能照样砍得到。
+    // 只推不弹：反弹会让贴身走位抖，还会和 hitStop 的「一顿」打架。
+    // BOSS 冲过来时同样压回圈外，顺着接触点向外滑，不写速度、不改朝向。
+    // 浮空 / 泡体（airborne / status.bubble）时模型不在地面，跳过，避免人在地上被空气推开。
+    const footBoss = this.boss;
+    if (footBoss && !footBoss.dead && !footBoss.airborne && !(footBoss.status?.bubble > 0)) {
+      const bx = footBoss.pos.x - me.footPos.x;
+      const bz = footBoss.pos.z - me.footPos.z;
+      const bd = Math.hypot(bx, bz);
+      const minD = (footBoss.def?.radius || 5) + FOOT_BOSS_GAP;
+      if (bd < minD) {
+        if (bd > 1e-4) {
+          me.footPos.x = footBoss.pos.x - (bx / bd) * minD;
+          me.footPos.z = footBoss.pos.z - (bz / bd) * minD;
+        } else {
+          // 恰好重合：沿角色当前朝向的反方向让开，避免除零把人锁在圆心
+          me.footPos.x = footBoss.pos.x - Math.sin(me.footHeading) * minD;
+          me.footPos.z = footBoss.pos.z - Math.cos(me.footHeading) * minD;
+        }
+      }
+    }
+
+    // 船已经隐藏，boat.pos 只当「玩家逻辑位置」用：BOSS 瞄准、技能命中、
+    // 小怪追击、光球追踪全都读 target.boat.pos，同步后自然改打角色，
+    // 不必把几十处判定逐个改写（也避免漏掉某一招仍在打消失的船）。
+    me.boat.pos.x = me.footPos.x;
+    me.boat.pos.z = me.footPos.z;
+    me.boat.heading = me.footHeading;
+
+    // 步频匹配：root motion 被剥掉后动画只负责姿态，倍率按「实际速度 / 动画步幅」算。
+    // 2026-12-05 修正：原来 stride 0.79/2.4 + 上限 4.5 会让倍率常年顶格，
+    // 步频密到像快进；现在上限 2.0、步幅按网游口径放宽，正常速度约 2~3 步/秒。
+    // 静止（无 WASD）切 standStill：Blender 生成的 100 骨零位移动作，完全站定不踏步。
+    if (rig?.loaded) {
+      const actual = mag * footSpeed;
+      const moving = mag > 0.001;
+      const want = !moving ? 'standStill' : (actual > 3.4 ? 'run' : 'walk');
+      // 位移提高但骨骼动作倍率保持不变：步幅按同比例放宽（6.8/6.0）
+      const stride = want === 'run' ? 3.63 : 1.70;
+      const pace = moving ? THREE.MathUtils.clamp(actual / stride, 0.45, 2.0) : 1;
+      // 受击/攻击这类一次性动作不打断：先更新 basePose 与步频，
+      // 等它播完 CharacterRig 会自动回到新姿态（否则挨打时永远切不到跑步）。
+      rig.basePose = want;
+      rig.setSpeed(pace);
+      // onceHold 的团队大招动作虽然播完，但要 Hold 到过场结束；此时不能回基础姿态。
+      if (!rig.onceAction && !rig.onceHold && rig.currentKey !== want) rig.play(want, { fade: 0.12 });
+    }
+
+    me.footJumpCd = Math.max(0, (me.footJumpCd || 0) - dt);
+    me.footSkillCd = Math.max(0, (me.footSkillCd || 0) - dt);
+    me.ultHealWindow = Math.max(0, (me.ultHealWindow || 0) - dt);
+    me.ultNoHitT = (me.ultNoHitT || 0) + dt;
+    this.footCd = Math.max(0, this.footCd - dt);
+    for (const s of this.heroSkills) s.cdLeft = Math.max(0, s.cdLeft - dt);
+    if (!casting && down(' ') && me.footY <= FOOT_GROUND_Y + 0.02 && me.footJumpCd <= 0) {
+      me.footVy = FOOT_JUMP_VY * this.#hexHeroMul(this.myId).jump;
+      me.footJumpCd = 0.7;
+      rig?.play('jump', { once: true });
+      audio.play('foot_jump', { gap: 80, vol: 0.4 });
+    }
+    // V = 纯展示用的"起飞"姿势：不进技能栏、无冷却、不影响伤害/判定。
+    // 边沿触发（松开可再按），只真人自己触发；AI 不会飞。
+    const flyNow = down('v') && !me._flyKeyHeld;
+    me._flyKeyHeld = down('v');
+    if (flyNow && !casting && this.net) {
+      me.footFlyT = Math.max(me.footFlyT || 0, 1.0);
+      me.footVy = Math.max(me.footVy, FOOT_JUMP_VY * 1.25);
+      rig?.play('fly', { once: true });
+      audio.play('foot_jump', { gap: 80, vol: 0.4 });
+      this.net.send({
+        t: 'heroFly', by: this.myId,
+        hx: +me.footPos.x.toFixed(2), hy: +me.footY.toFixed(2), hz: +me.footPos.z.toFixed(2),
+        hh: +me.footHeading.toFixed(3),
+      });
+    }
+    // 飞行姿态期间重力减半：看起来是"飘一下"而不是普通跳跃的抛物线
+    if (me.footFlyT > 0) {
+      me.footFlyT = Math.max(0, me.footFlyT - dt);
+      if (me.footVy < 0) me.footVy += FOOT_GRAVITY * dt * 0.5;
+    }
+    // 究极大招飞行段：用户要求「必须跳到空中」。普通跳跃 vy=7.9/g=18
+    // 只滞空 0.88s、最高 1.7m，撑不住乱挥 1.2s。这里由大招时间轴直接
+    // 锁定 footY 高度曲线（重力之后覆盖），落地后再交还物理。
+    if (me.ultFlightY != null) {
+      me.footY = Math.max(FOOT_GROUND_Y, me.ultFlightY);
+      me.footVy = 0;
+      me.ultFlightY = null; // 由 #updateHeroCast 每帧重新写入；本赛季结束即自动落地
+    } else {
+      me.footVy -= FOOT_GRAVITY * dt;
+      me.footY = Math.max(FOOT_GROUND_Y, me.footY + me.footVy * dt);
+      if (me.footY <= FOOT_GROUND_Y + 0.01) me.footVy = 0;
+    }
+    // 落地边沿（2026-12-14）：只认本机角色。按「这一跳的最高点」分轻/重两档 ——
+    // 普通空格跳 1.7m 用轻落，跃斩/大招腾空 3m+ 用重落带碎石。
+    // 之前六招全静音，动作看着"飘"，就是缺这一声。
+    {
+      const airborneNow = me.footY > FOOT_GROUND_Y + 0.06;
+      if (airborneNow) me._airPeak = Math.max(me._airPeak || 0, me.footY);
+      else if (me._airPrev === true) {
+        const drop = (me._airPeak || 0) - FOOT_GROUND_Y;
+        audio.play(drop > 2.2 ? 'foot_land_heavy' : 'foot_land_light', { gap: 90, vol: 0.42 });
+        me._airPeak = 0;
+      }
+      me._airPrev = airborneNow;
+    }
+    rig?.follow(me.footPos.x, me.footY, me.footPos.z, me.footHeading);
+    // 客机→房主反向上报下车状态：房主原本收不到，车毁后就再也看不到这台角色。
+    // 10Hz 足够（和 party 快照同频），带位置/朝向/当前动作，房主照此重建远端角色。
+    if (!this.isHost && !this.solo && this.net) {
+      this.footSyncT -= dt;
+      if (this.footSyncT <= 0) {
+        this.footSyncT = 0.1;
+        this.net.send({
+          t: 'bossFootState', stage:this.stage, by: this.myId,
+          x: +me.footPos.x.toFixed(2), z: +me.footPos.z.toFixed(2),
+          y: +me.footY.toFixed(2), h: +me.footHeading.toFixed(3),
+          fp: rig?.currentKey || 'standStill',
+          vh: Math.round(Math.max(0, me.vehicleHp || 0)),
+        });
+      }
+    }
+    this.footCameraTarget.pos.set(me.footPos.x, me.footY, me.footPos.z);
+    this.footCameraTarget.heading = me.footHeading;
+    this.footCameraTarget.speed = mag * FOOT_SPEED;
+    // B 方案：贴脸近战的镜头档位。离 BOSS 越近，机位越往「斜后近身」收 ——
+    // 6m/2.6m → 3.2m/1.9m，并绕角色向右偏 30°，巨物才不会糊满整屏。
+    // 只改机位不改注视点：镜头依旧锁 BOSS（Game.followLookAt），
+    // 所以 W 键「朝屏幕上方＝朝 BOSS」的映射不变，侧偏只是把角色挪到画面偏左。
+    {
+      const camT = this.footCameraTarget.cam;
+      const bd = this.boss && !this.boss.dead
+        ? Math.hypot(me.footPos.x - this.boss.pos.x, me.footPos.z - this.boss.pos.z) : 99;
+      // 8m 外 0、3m 内 1：走位时镜头是连续变化的，不会在某个距离突然切档
+      const near = THREE.MathUtils.clamp((8 - bd) / 5, 0, 1);
+      const ck = 1 - Math.exp(-4 * dt);
+      // 大招机位：按下 0 后镜头后拉 + 抬高一点，让角色和脚下的守护领域同时进画面，
+      // 不再被底部 HUD 切掉脚（用户口径 2026-12-14）。进出都走同一条指数曲线，不会跳帧。
+      const liftTarget = (me.ultCamT || 0) > 0 ? 1 : 0;
+      if ((me.ultCamT || 0) > 0) me.ultCamT = Math.max(0, me.ultCamT - dt);
+      me.ultCamK = (me.ultCamK || 0) + (liftTarget - (me.ultCamK || 0)) * (1 - Math.exp(-6 * dt));
+      const lift = me.ultCamK;
+      camT.dist += (6.0 - 2.8 * near + 2.4 * lift - camT.dist) * ck;
+      camT.height += (2.6 - 0.7 * near + 1.1 * lift - camT.height) * ck;
+      camT.side += (0.52 * near * (1 - 0.7 * lift) - camT.side) * ck;
+    }
+    // A 方案：BOSS 挡镜头时抖动消隐（每帧一次包围球判定，成本可忽略）
+    this.#updateBossFade(dt, me);
+
+    // 动作播到中段才结算伤害，飘字和特效跟挥手对得上。
+    if (me.attackHitT > 0) {
+      me.attackHitT -= dt;
+      if (me.attackHitT <= 0 && me.pendingAttack) {
+        const a = me.pendingAttack;
+        const boss = this.boss;
+        if (boss && !boss.dead && Math.hypot(me.footPos.x - boss.pos.x, me.footPos.z - boss.pos.z) < a.range) {
+          this.fx.play(a.fx, boss.pos.x, 1.8, boss.pos.z, a.scale);
+          // J/K 普攻不吃技能变异卡（变异只作用于 1~6 技能）
+          this.#dealHeroDamage(a.dmg, {
+            pos: { x: boss.pos.x, z: boss.pos.z }, owner: this.myId, stagger: a.stagger, noMut: true,
+          });
+        }
+        // K 重击：顺带清扫身边小怪（60% 伤害）；J 普攻不参与（用户口径）
+        if (a.minionSplash) {
+          this.#damageMinionsAt(me.footPos.x, me.footPos.z, a.range, a.dmg * 0.6);
+        }
+        me.pendingAttack = null;
+      }
+    }
+    const boss = this.boss;
+    if (!me.alive || !boss || boss.dead) return;
+    const dist = Math.hypot(me.footPos.x - boss.pos.x, me.footPos.z - boss.pos.z);
+    const attackRange = this.footRange.attack;
+    const skillRange = this.footRange.skill;
+    if (!teamUltHeld && down('j') && this.footCd <= 0 && dist < attackRange) {
+      this.footCd = FOOT_ATTACK_CD * this.#hexHeroMul(this.myId).footCd;
+      // 普攻永远面朝 BOSS：四角色同一条口径，不再由最后按下的方向键决定动作朝向
+      this.#faceBossForAttack(me, rig, boss);
+      rig?.play('attack2', { once: true });
+      // 移动锁跟整段骨骼动作走，不再用写死的 0.45s（动作尾部还能滑步）。
+      me.castLockT = Math.max(me.castLockT || 0, Number(rig?.current?.getClip?.()?.duration) || 0.45);
+      me.pendingAttack = { dmg: FOOT_ATTACK_DAMAGE, range: attackRange, stagger: 4, fx: 'fxMagic1Water', scale: 0.8 };
+      me.attackHitT = 0.45;
+      this.#sendHeroCast(
+        { id: 'footJ', clip: 'attack2', fx: '', hitFx: 'fxMagic1Water', color: 0x9fe8ff, multiHit: 1, plain: true, beatAt: 0.45 },
+        me, rig, { kind: 'sword', style: 'melee', dx: Math.sin(me.footHeading), dz: Math.cos(me.footHeading), dist: attackRange },
+      );
+    }
+    if (!teamUltHeld && down('k') && me.footSkillCd <= 0
+      && (dist < skillRange || this.#nearestMinionDist(me.footPos.x, me.footPos.z) < skillRange)
+      && (me.silenceT || 0) <= 0) {
+      me.footSkillCd = FOOT_SKILL_CD * this.#hexHeroMul(this.myId).footCd;
+      // BOSS 不在范围、只是来清小怪时，朝最近的小怪砸
+      if (dist < skillRange) this.#faceBossForAttack(me, rig, boss);
+      else this.#faceNearestMinion(me);
+      rig?.play('attack3', { once: true });
+      me.castLockT = Math.max(me.castLockT || 0, Number(rig?.current?.getClip?.()?.duration) || 0.8);
+      me.pendingAttack = {
+        dmg: FOOT_SKILL_DAMAGE, range: skillRange, stagger: 14,
+        fx: 'fxMagic2Holy', scale: 1.8, minionSplash: true,
+      };
+      me.attackHitT = 0.8;
+      this.#sendHeroCast(
+        { id: 'footK', clip: 'attack3', fx: '', hitFx: 'fxMagic2Holy', color: 0xffd166, multiHit: 1, plain: true, beatAt: 0.8 },
+        me, rig, { kind: 'sword', style: 'melee', dx: Math.sin(me.footHeading), dz: Math.cos(me.footHeading), dist: skillRange },
+      );
+    }
+    // 1-6 六招：上车阶段是道具槽，下车后由 Input.skillMode 让位给技能。
+    for (const s of this.heroSkills) {
+      if (!teamUltHeld && down(s.key) && s.cdLeft <= 0) this.#castHeroSkill(s, me, rig);
+    }
+    // 第七格究极大招：0 键边沿触发，条件全满足才放；按住不会连发。
+    const ultDown = down('0');
+    const ultPressed = ultDown && !me._ultKeyHeld;
+    me._ultKeyHeld = ultDown;
+    if (!teamUltHeld && ultPressed && this.#heroUltReady(me) && (me.silenceT || 0) <= 0) this.#castHeroUlt(me, rig);
+  }
+
+  /**
+   * 队友施法的音效（2026-12-14）：按施法者与自己的距离衰减 + 远处低通，
+   * 跟项目里「远端技能 FX 各端本地播」同一条口径 —— 不新增任何网络消息，
+   * 只读已经收到的 heroCast 事件。
+   */
+  #remoteCastSfx(name, p, vol = 1) {
+    if (!name || !p?.footPos) return;
+    const me = this.players.get(this.myId);
+    const d = me?.footPos ? Math.hypot(p.footPos.x - me.footPos.x, p.footPos.z - me.footPos.z) : 0;
+    const k = Math.max(0.28, 1 - d / 45);
+    audio.play(name, { vol: vol * k, gap: 70, lowpass: d > 16 ? 2200 : 0 });
+  }
+
+  /**
+   * 下车施法联机广播（双向）：只发「谁、哪一招、从哪、朝哪」的演出参数，
+   * 伤害仍由本机走 bossHit → 房主权威结算，绝不让客机各自扣 BOSS 血。
+   *
+   * 2026-12-05 用户反馈「双开局域网只看得到对方在走动，看不到打斗和特效」根因：
+   * 下车技能的 rig.play / fx.play / skillFx 全是本地调用，没有一条联机通道；
+   * party 快照虽有 fp 字段，但只有房主→客机单向且只到得了基础姿态。
+   * 这条消息补上后，房主和客机都会收到对方的施法，按同一份动画时间轴重建演出。
+   */
+  #sendHeroCast(skill, me, rig, opts = {}) {
+    if (this.solo || !this.net || !skill?.clip) return;
+    const origin = new THREE.Vector3();
+    const kind = opts.kind || 'body';
+    if (kind === 'bow') rig?.getBowString?.(origin);
+    else if (kind === 'staff') rig?.getStaffTip?.(origin);
+    else if (kind === 'shield') rig?.getShieldCenter?.(origin);
+    else if (kind === 'sword') rig?.getSwordTip?.(origin);
+    else origin.set(me.footPos.x, me.footY + 1.2, me.footPos.z);
+    const b = this.boss?.pos || { x: origin.x, z: origin.z };
+    const n = (v, d = 2) => +Number(v || 0).toFixed(d);
+    // BOSS 附着特效（冰柱 / 毒池 / 毒雾）以前只在施法者本机生成，
+    // 远端只重建箭矢飞行和命中火星 → 其他客户端看不到 BOSS 被冻住 / 中毒。
+    // 状态值本身仍走 bossHit→房主权威，这里只带「命中那一刻该播什么演出」。
+    const bossFx = {};
+    if (skill.freeze) bossFx.freeze = +Number(skill.freeze).toFixed(2);
+    if (skill.dotDps) {
+      bossFx.dotTime = +Number(skill.dotTime || 0).toFixed(2);
+      bossFx.color = skill.color || 0xffffff;
+      if (skill.poisonPool) bossFx.pool = 1;
+    }
+    this.net.send({
+      t: 'heroCast', by: this.myId,
+      id: skill.id, clip: skill.clip, style: opts.style || 'melee', kind,
+      ult: skill.ult ? 1 : 0,
+      fx: skill.fx || '', fx2: skill.fx2 || '', hitFx: skill.hitFx || '',
+      // 大素材（T1_Blow11 等）需要逐个技能放大，远端必须跟本机同倍率。
+      fxScale: skill.fxScale || 0, hitFxScale: skill.hitFxScale || 0,
+      comboFx: skill.comboFx || null, comboColors: skill.comboColors || null,
+      multi: Math.max(1, skill.multiHit || 1),
+      color: skill.color || 0xffffff, fxColor: skill.fxColor || 0,
+      beam: skill.beam || null, arrow: skill.arrow || null,
+      groundWave: skill.groundWave ? 1 : 0, plain: skill.plain ? 1 : 0,
+      waveVisual: skill.waveVisual || '', waveFx: skill.waveFx || '',
+      coneVisual: skill.coneVisual || '',
+      dx: n(opts.dx, 3), dz: n(opts.dz, 3), dist: n(opts.dist),
+      bx: n(b.x), bz: n(b.z),
+      hx: n(me.footPos.x), hy: n(me.footY), hz: n(me.footPos.z), hh: n(me.footHeading, 3),
+      dash: skill.dashToBoss || 0, leap: skill.leap ? 1 : 0,
+      bossFx: Object.keys(bossFx).length ? bossFx : null,
+      fxExtras: opts.fxExtras || null,
+      // 大招时间轴：远端必须和本机一样先等横幅，再在同一帧起手 / 命中。
+      castAt: Number(skill.castAt) || 0,
+      hitDelay: Number(skill.hitDelay) || 0,
+      fxLoop: skill.fxLoop || '',
+      loopLife: Number(skill.loopLife) || 0,
+      loopScale: Number(skill.loopScale) || 0,
+      loopColor: Number(skill.loopColor) || 0,
+      // 中段挥砍节拍：远端也按动画时间轴在剑尖放刀光，不结算伤害。
+      slashes: Array.isArray(skill.slashBeats) ? skill.slashBeats : null,
+      // 2026-12-10：命中帧/收势也一起下发，远端不再用默认 0.12s 重建，
+      // 术士长吟唱/药师治疗/格挡反击在队友端才能和施法者同帧出特效。
+      beatAt: Number(skill.beatAt) || 0,
+      beatPct: Number(skill.beatPct) || 0,
+      recoverPct: Number(skill.recoverPct) || 0,
+      skillType: skill.type || '',
+      projectile: skill.projectile || null,
+      guard: Number(skill.guard) || 0,
+      healLink: (skill.party || skill.partyHeal) ? 1 : 0,
+      trigger: skill.trigger || '',
+      arrowRain: skill.arrowRain || null,
+      inferno: skill.inferno || null,
+      bloom: skill.bloom || null,
+      // 究极大招横幅也要全端可见：事件里带名字/角色/时长，各端本地出同一条横幅。
+      // 伤害/状态仍走 bossHit→房主权威，这里只是表现层数据。
+      ultName: skill.ult ? (skill.name || '') : '',
+      ultCharacterId: skill.ult ? (this.charRigs.get(this.myId)?.def?.id || '') : '',
+      ultBannerDur: skill.ult ? Number(skill.bannerDur) || 1.3 : 0,
+      ultSkillDur: skill.ult ? Number(skill.skillDur) || 0 : 0,
+    });
+  }
+
+  /** 收到远端施法：播骨骼动作 + 按动画时间轴挂演出；不结算任何伤害。 */
+  #handleHeroCast(msg, replay = false) {
+    if (!msg || msg.by === this.myId || !msg.clip) return;
+    const p = this.players.get(msg.by);
+    const rig = this.charRigs.get(msg.by);
+    // 究极大招全程无敌：施法者广播「大招总时长」，房主收到后也不再对这名玩家结算伤害，
+    // 远端客户端同样按这个时长挂无敌（受击骨骼因此不会在任何人身上出现）。
+    if (!replay && p && msg.ult) {
+      const dur = Math.max(Number(msg.ultSkillDur) || 0, (Number(msg.castAt) || 0) + 1.8);
+      p.invuln = Math.max(p.invuln || 0, dur + 0.3);
+    }
+    // 格挡窗口：远端施法同样开启，房主在 #damagePlayer 里判定格挡成功并回发 bossGuard。
+    if (!replay && p && msg.guard) {
+      p.guardT = (Number(msg.guard) || 0) + (msg.guard ? this.#mutTier('mutBulwark') : 0);
+      p.invuln = Math.max(p.invuln || 0, p.guardT);
+      p.guardSuccess = false;
+    }
+    // 下车状态 / 角色模型都是异步到位的：以前这里直接 return，整段施法（尤其大招）
+    // 在客机就永久丢了。先排队，#updateRemoteFoot 就绪后补播（3s 内有效）。
+    if (!p?.onFoot || !rig?.loaded) {
+      if (p) {
+        p.pendingHeroCast = msg;
+        p.pendingHeroCastAt = performance.now();
+      }
+      return;
+    }
+    // 朝向跟本机对齐：房主/客机收到的 hh 已是「起手瞬间正对 BOSS」的角度，
+    // 立刻套用并同步插值目标，避免远端还朝最后一次移动方向挥刀/搭箭。
+    if (Number.isFinite(msg.hh)) {
+      p.footHeading = msg.hh;
+      if (p.footNetTarget) p.footNetTarget.h = msg.hh;
+      rig.follow(p.footPos.x, p.footY, p.footPos.z, p.footHeading);
+    }
+    const castAt = Number(msg.castAt) || 0;
+    const waitingUlt = !!msg.ult && castAt > 0;
+    // 究极大招横幅：施法者 0s 就出，其他端收到事件后也出同一条（UI 纯表现）。
+    if (waitingUlt && msg.ultName) {
+      try {
+        this.opts.onHeroUltCutscene?.({
+          characterId: msg.ultCharacterId || '', name: msg.ultName,
+          dur: Number(msg.ultBannerDur) || 1.3, castAt,
+          skillDur: Number(msg.ultSkillDur) || castAt + 1.8,
+        });
+      } catch { /* UI 未接时静默 */ }
+      // 队友的大招音：远端也响，按距离衰减（自己那台由 #castHeroUlt 本机播）。
+      const ruSfx = HERO_ULT_SFX_BY_ID[msg.id];
+      if (ruSfx) this.#remoteCastSfx(ruSfx, p, 0.62);
+    }
+    // 大招横幅期间远端角色也不动，到 castAt 才播动作，避免「人先打完横幅才出」。
+    const melee = msg.style === 'melee' && HERO_SKILLS.find((skill) => skill.id === msg.id);
+    const hold = msg.style === 'beam' || !!melee?.comboClips || msg.skillType === 'guard';
+    if (!waitingUlt) rig.play(msg.clip, { once: true, hold, fade: 0.06 });
+
+    // 瞬移/起跳类招式：远端也要跟着位移，否则剑光在 BOSS 面前、人在远处。
+    if (msg.dash && Number.isFinite(msg.bx) && Number.isFinite(msg.bz)) {
+      const ox = p.footPos.x - msg.bx, oz = p.footPos.z - msg.bz;
+      const d = Math.hypot(ox, oz) || 1;
+      p.footPos.x = msg.bx + (ox / d) * msg.dash;
+      p.footPos.z = msg.bz + (oz / d) * msg.dash;
+    }
+    if (msg.leap && p.footY <= FOOT_GROUND_Y + 0.02) {
+      p.footVy = FOOT_JUMP_VY * 1.25 * this.#hexHeroMul(msg.by).jump;
+      this.#remoteCastSfx('foot_jump', p, 0.42);
+    }
+    // 队友专属技能音（2026-12-14 返工版）：按招式 id + 施法者角色查；同样按距离衰减，
+    // 远端各端本地播，只读既有 heroCast 事件 —— 联机协议一条没动。
+    const remoteChar = rig?.def?.id || p?.def?.id || '';
+    const remoteSkillSfx = `hero_${remoteChar}_${msg.id}`;
+    if (!msg.ult && audio.isSfxReady(remoteSkillSfx)) this.#remoteCastSfx(remoteSkillSfx, p, 0.5);
+    // 队友起手音（2026-12-14）：按招式类别给一声，别让远处的人「无声放技能」。
+    if (!msg.ult) {
+      if (msg.dash) this.#remoteCastSfx('foot_dash', p, 0.46);
+      if (msg.kind === 'bow') this.#remoteCastSfx('bow_draw', p, 0.42);
+      else if (msg.kind === 'staff') this.#remoteCastSfx('staff_sweep', p, 0.42);
+      else if (msg.kind === 'shield') this.#remoteCastSfx('shield_brace', p, 0.46);
+    }
+    const duration = rig.current?.getClip?.()?.duration || 1.8;
+    let beats;
+    let timeline;
+    if (waitingUlt) {
+      beats = [{ at: castAt, kind: 'ultStart', index: 0 }];
+      for (const [i, s] of (Array.isArray(msg.slashes) ? msg.slashes : []).entries()) {
+        beats.push({ at: castAt + Number(s.at), kind: 'ultSlash', index: i, slash: s });
+      }
+      beats.push({ at: castAt + (Number(msg.hitDelay) || 0), kind: 'ultHit', index: 0 });
+    } else {
+      timeline = buildCastTimeline(melee || {
+        multiHit: Math.max(1, msg.multi | 0),
+        beatAt: Number(msg.beatAt) || 0,
+        beatPct: Number(msg.beatPct) || 0,
+        recoverPct: Number(msg.recoverPct) || 0,
+        castAt: castAt || undefined,
+        beam: msg.beam,
+        guard: msg.guard,
+        type: msg.skillType || '',
+      }, duration, msg.style || 'melee');
+      beats = timeline.beats;
+      if (msg.skillType === 'guard') this.#playShieldGuard(p, rig, msg);
+      if (msg.style === 'beam') {
+        const tip = new THREE.Vector3();
+        if (msg.kind === 'bow') rig.getBowString?.(tip);
+        else rig.getStaffTip?.(tip);
+        this.skillFx.charge('holy', { ...tip, duration: beats[0].at, radius: 2.2 });
+      }
+    }
+    p.remoteCast = {
+      rig, beats, next: 0, t: 0, id: msg.id, clip: msg.clip, msg,
+      waitStart: waitingUlt ? castAt : 0, started: !waitingUlt, useAccum: waitingUlt || hold,
+      recoverAt: timeline?.recoverAt, hold,
+    };
+    // 术士暗影飞行体：队友端也按同一个命中节拍生成飞行光球。
+    if (msg.projectile && !waitingUlt) {
+      this.#spawnHeroProjectile(msg.by, msg.projectile, beats[0]?.at || 0.3, {
+        x: Number(msg.hx) || 0,
+        y: (Number(msg.hy) || 0) + 1.15,
+        z: Number(msg.hz) || 0,
+      });
+    }
+  }
+
+  /**
+   * 术士暗影/灵魂飞行体（纯视觉，伤害仍在命中帧结算）。
+   * 用 Effekseer 光球本身作为飞行体，从施法瞬间的杖尖插值到 BOSS 胸口；
+   * 飞行时间严格等于命中帧，这样本地和队友端都在同一刻看到爆点。
+   */
+  #spawnHeroProjectile(byId, cfg, travel, originOverride) {
+    if (!cfg || !this.fx) return;
+    const p = this.players.get(byId);
+    if (!p || !this.boss || this.boss.dead) return;
+    const dur = Math.max(0.12, Number(travel) || 0.3);
+    let from = originOverride;
+    if (!from) {
+      const rig = this.charRigs.get(byId);
+      const v = new THREE.Vector3();
+      if (rig?.getStaffTip) {
+        rig.getStaffTip(v);
+        from = { x: v.x, y: v.y, z: v.z };
+      } else {
+        from = { x: p.footPos.x, y: p.footY + 1.15, z: p.footPos.z };
+      }
+    }
+    const t0 = performance.now();
+    const boss = this.boss;
+    const follow = () => {
+      const k = Math.min(1, (performance.now() - t0) / (dur * 1000));
+      const bx = boss?.pos?.x ?? from.x;
+      const bz = boss?.pos?.z ?? from.z;
+      const by = (boss?.pos?.y ?? 1.2) + 0.8;
+      return {
+        x: from.x + (bx - from.x) * k,
+        y: from.y + (by - from.y) * k,
+        z: from.z + (bz - from.z) * k,
+      };
+    };
+    const key = `heroProj_${byId}_${(this._heroProjSeq = (this._heroProjSeq || 0) + 1)}`;
+    this.fx.playAttached(key, cfg.body || 'fxCosmicMist', follow, {
+      life: dur + 0.2,
+      loop: true,
+      scale: Number(cfg.scale) || 0.2,
+      color: Number(cfg.color) || 0x9b6bff,
+    });
+  }
+
+  /**
+   * 药师治疗连线：杖尖 → 每个队友拉几段绿色光柱（T2_Light3）。
+   * 只做表现，治疗数值仍走 bossHeal→房主权威。
+   */
+  #spawnHealLinks(byId, life = 0.45) {
+    if (!this.fx) return;
+    const casterRig = this.charRigs.get(byId);
+    if (!casterRig?.getStaffTip) return;
+    const caster = this.players.get(byId);
+    if (!caster) return;
+    const targets = [];
+    for (const q of this.players.values()) {
+      if (!q || !q.alive || q === caster) continue;
+      if (!q.onFoot && !q.boat) continue;
+      targets.push(q);
+    }
+    if (!targets.length) return;
+    const segs = 3;
+    for (const q of targets) {
+      const posOf = () => (q.onFoot
+        ? { x: q.footPos.x, y: q.footY + 1.15, z: q.footPos.z }
+        : { x: q.boat.pos.x, y: 1.15, z: q.boat.pos.z });
+      for (let i = 0; i < segs; i++) {
+        const f = (i + 1) / (segs + 1);
+        const follow = () => {
+          const v = new THREE.Vector3();
+          casterRig.getStaffTip(v);
+          const t = posOf();
+          return {
+            x: v.x + (t.x - v.x) * f,
+            y: v.y + (t.y - v.y) * f,
+            z: v.z + (t.z - v.z) * f,
+          };
+        };
+        const rot = () => {
+          const v = new THREE.Vector3();
+          casterRig.getStaffTip(v);
+          const t = posOf();
+          const dx = t.x - v.x, dy = t.y - v.y, dz = t.z - v.z;
+          const h = Math.hypot(dx, dz) || 0.001;
+          return { x: Math.atan2(h, dy), y: Math.atan2(dx, dz), z: 0 };
+        };
+        const key = `healLink_${byId}_${q.id}_${i}_${(this._healLinkSeq = (this._healLinkSeq || 0) + 1)}`;
+        this.fx.playAttached(key, 'fxTrackBeam', follow, {
+          life: Math.max(0.15, life),
+          loop: false,
+          scale: 0.22,
+          color: 0x6ff0b8,
+          rot,
+        });
+      }
+    }
+  }
+
+  /**
+   * 药师过量治疗护盾：满血后溢出的治疗转成护盾值（上限 30% 最大生命，8 秒后衰减）。
+   * 只吸收受击演出/伤害，不改变下车角色“血条不扣”的现有生死规则。
+   */
+  #grantShield(p, amount) {
+    if (!p || !p.alive || !(amount > 0)) return;
+    const maxShield = PLAYER_MAX_HP * 0.3;
+    p.shield = Math.min(maxShield, Math.max(0, p.shield || 0) + amount);
+    p.shieldT = 8;
+    if (p.shield > 0.5 && !p.shieldAura) {
+      p.shieldAura = true;
+      this.#playShieldAura(p);
+    }
+  }
+
+  /** 绿色 Three.js 护盾罩：跟随角色，盾值归零时由 #updatePlayers / #stopShieldAura 销毁。 */
+  #playShieldAura(p) {
+    if (!this.scene || this.heroShields.has(p.id)) return;
+    const sh = new HeroShield(this.scene, { color: 0x2fcf85 });
+    sh.setFollow(() => (p.onFoot
+      ? { x: p.footPos.x, y: p.footY, z: p.footPos.z }
+      : { x: p.boat?.pos?.x ?? p.footPos.x, y: 0.05, z: p.boat?.pos?.z ?? p.footPos.z }));
+    this.heroShields.set(p.id, sh);
+  }
+
+  /** 停掉并销毁某位玩家的护盾罩。 */
+  #stopShieldAura(p) {
+    const sh = this.heroShields.get(p.id);
+    if (!sh) return;
+    sh.dispose();
+    this.heroShields.delete(p.id);
+  }
+
+  /** 护盾吸收：返回剩余还需要结算的伤害；盾破时销毁护盾罩。 */
+  #absorbShield(p, amount) {
+    if (!p || !(amount > 0) || !(p.shield > 0)) return amount;
+    const absorb = Math.min(p.shield, amount);
+    p.shield = Math.max(0, p.shield - absorb);
+    if (p.shield <= 0) {
+      p.shieldAura = false;
+      p.shieldT = 0;
+      this.#stopShieldAura(p);
+    }
+    // 吸收演出：护罩整体闪白 + 一圈扩张波纹（120ms 节流，连击不糊屏）。
+    const now = performance.now();
+    if (!p.shieldFxAt || now - p.shieldFxAt > 120) {
+      p.shieldFxAt = now;
+      this.heroShields.get(p.id)?.pulse(0.5 + Math.min(1, absorb / (PLAYER_MAX_HP * 0.3)));
+    }
+    return Math.max(0, amount - absorb);
+  }
+
+  /** 术士格挡成功：紫色护盾火花 + 提示；房主把结果回发给施法者（远端由房主判定）。 */
+  #onHeroGuardSuccess(p) {
+    // 磐盾大招条件：记录格挡成功时刻，3 秒内可开「铁壁擎天」。
+    p.lastGuardAt = Date.now() / 1000;
+    const pos = p.onFoot
+      ? { x: p.footPos.x, y: p.footY + 1.1, z: p.footPos.z }
+      : { x: p.boat.pos.x, y: 1.1, z: p.boat.pos.z };
+    const isTank = this.charRigs.get(p.id)?.def?.id === 'tank01';
+    if (isTank) {
+      this.#rewardParty('guard', p.id);
+      // 磐盾：金色护盾半球闪一下，和术士的紫色格挡层彻底区分。
+      this.fx?.play('charShieldDome', pos.x, pos.y, pos.z, 0.32);
+      this.skillFx?.sparks({
+        x: pos.x, y: pos.y, z: pos.z, color: 0xffd166, count: 20, up: 4, spread: 1.8,
+      });
+    } else {
+      this.fx?.play('antimagn', pos.x, pos.y, pos.z, 0.55, 0x9b6bff);
+      this.skillFx?.sparks({
+        x: pos.x, y: pos.y, z: pos.z, color: 0x9b6bff, count: 20, up: 4, spread: 1.8,
+      });
+    }
+    if (p.id === this.myId) {
+      this.opts.onToast?.(isTank ? '🛡 格挡成功 · 铁壁擎天的格挡条件已满足' : '格挡成功 · 暗影新星强化');
+      this.hitStop = Math.max(this.hitStop || 0, 0.05);
+      this.#shakeCamera(0.2);
+      audio.play('boss_control_hit', { gap: 200, vol: 0.5 });
+    }
+    if (this.isHost && !this.solo && p.id !== this.myId) {
+      this.net?.send({ t: 'bossGuard', id: p.id, ok: 1 });
+    }
+  }
+
+  /**
+   * 远端重建 BOSS 身上的附着特效（冰柱 / 毒池 / 毒雾）。
+   * 只演出、不结算：状态时长与伤害仍由 bossHit→房主→bossState 权威链下发，
+   * 这里补的是「其他客户端看不到冰壳/紫雾」那一层纯视觉表现。
+   */
+  #replayBossStatusFx(fx) {
+    if (!fx || !this.boss || this.boss.dead) return;
+    const b = this.boss;
+    if (fx.freeze > 0) {
+      this.skillFx.pillar('ice', {
+        x: b.pos.x, z: b.pos.z, radius: 3.2,
+        height: (b.def?.height || 7) * 1.15, duration: fx.freeze,
+      });
+    }
+    if (fx.dotTime > 0) {
+      if (fx.pool) this.arrowFx.poisonPool({
+        x: b.pos.x, z: b.pos.z, radius: 2.6, duration: fx.dotTime,
+      });
+      // playAttached 的 follow 每帧跟 BOSS 走，避免毒雾留在原地。
+      this.fx.playAttached('bossPoison', 'fxMagicDark',
+        () => ({ x: this.boss.pos.x, y: 1.6, z: this.boss.pos.z }),
+        { life: fx.dotTime, loop: true, scale: 0.42, color: fx.color || 0xffffff });
+    }
+  }
+
+  /** 远端事件帧：刀光/箭矢/光束/治疗特效，全部只演出、不结算。 */
+  #fireRemoteBeat(ev, msg, p, rig) {
+    if (!p?.alive || !rig) return;
+    const hits = Math.max(1, msg.multi | 0);
+    const kind = msg.kind || 'body';
+    const origin = new THREE.Vector3();
+    if (kind === 'bow') rig.getBowString?.(origin);
+    else if (kind === 'staff') rig.getStaffTip?.(origin);
+    else if (kind === 'shield') rig.getShieldCenter?.(origin);
+    else if (kind === 'sword') rig.getSwordTip?.(origin);
+    else origin.set(p.footPos.x, p.footY + 1.2, p.footPos.z);
+    if (!Number.isFinite(origin.x) || origin.lengthSq() < 1e-8) {
+      origin.set(p.footPos.x, p.footY + 1.2, p.footPos.z);
+    }
+    const hitAt = { x: msg.bx, y: 1.8, z: msg.bz };
+    const colors = Array.isArray(msg.comboColors) && msg.comboColors.length
+      ? msg.comboColors : [msg.color || 0xffffff];
+    const color = colors[ev.index % colors.length];
+    // 究极大招：远端只重建演出，伤害/状态仍走 bossHit 权威链。
+    if (msg.ult) {
+      // 起手帧：角色这一刻才动，持续层同时挂上（横幅先淡出，光环继续）。
+      if (ev.kind === 'ultStart') {
+        const webUlt = this.webVfx && msg.ultCharacterId === 'yaoshi01' && this.webStaff?.(msg.by);
+        if (webUlt) {
+          this.webVfx.spawn('aegis', {
+            x: p.footPos.x, y: (p.footY || 0) + 0.9, z: p.footPos.z, ttl: 1.2,
+            follow: () => ({ x: p.footPos.x, y: (p.footY || 0) + 0.9, z: p.footPos.z }),
+            options: { size: 0.85, speed: 1 },
+          });
+        } else if (msg.fxLoop) {
+          this.fx.playAttached(`heroUltLoop_${msg.by}`, msg.fxLoop,
+            () => ({ x: p.footPos.x, y: p.footY + 0.35, z: p.footPos.z }),
+            {
+              life: Number(msg.loopLife) || 1.8, loop: true, loopEvery: 0.45, pool: 2,
+              scale: Number(msg.loopScale) || 0.5, color: Number(msg.loopColor) || color,
+            });
+        }
+        return;
+      }
+      if (ev.kind === 'ultSlash' && ev.slash) {
+        if (this.webVfx && msg.trigger === 'healer' && ev.index === 0 && this.webStaff?.(msg.by)) {
+          this.webVfx.spawn('relic', {
+            x: p.footPos.x, y: (p.footY || 0) + 0.05, z: p.footPos.z,
+            ttl: 2.2, relic: true,
+            options: { color: '#a8f0d0', size: 1.1, speed: 1 },
+          });
+        } else if (ev.slash.fx) {
+          this.fx.play(ev.slash.fx, origin.x, origin.y, origin.z,
+            Number(ev.slash.scale) || 0.85, ev.slash.color || color);
+        }
+        // 男弓手大招第一拍：远端同样重建箭雨演出（不结算伤害）。
+        if (msg.kind === 'bow' && msg.ult && ev.index === 0 && this.boss && !this.boss.dead) {
+          this.#playUltArrowRain(p, rig, this.boss, msg.arrowRain, color);
+        }
+        return;
+      }
+      if (ev.kind && ev.kind !== 'ultHit') return;
+      const fxAt = kind === 'heal'
+        ? { x: p.footPos.x, y: p.footY + 0.6, z: p.footPos.z } : hitAt;
+      if (msg.fx) this.fx.play(msg.fx, fxAt.x, fxAt.y, fxAt.z, msg.fxScale || 1.4, msg.fxColor || color);
+      // 磐盾大招的守护领域在远端同样落在施法者脚下，而不是只在 BOSS 身上爆。
+      if (msg.trigger === 'tank') {
+        const sx = p.footPos.x, sz = p.footPos.z;
+        // 与本地 onHit 同口径：符文压到 0.35、半球 0.2，别在镜头前糊一层金光。
+        this.fx.play('charGuardRune', sx, (p.footY || 0) + 0.05, sz, 0.35, msg.fxColor || color);
+        this.fx.play('charShieldDome', sx, (p.footY || 0) + 0.35, sz, 0.2, msg.fxColor || color);
+        this.skillFx.shockwave('holy', {
+          x: sx, z: sz, speed: 16, maxRadius: 12, band: true,
+        });
+      }
+      if (msg.kind === 'sword' && msg.ult) {
+        this.fx.play('fxSwordMoonlight', fxAt.x, fxAt.y + 1.2, fxAt.z, 2.1, color);
+        this.fx.play('charUltBlow11', fxAt.x, fxAt.y + 0.6, fxAt.z, 1.8, 0xffd166);
+        this.fx.play('charUltBlow13', fxAt.x, fxAt.y + 2.2, fxAt.z, 1.5, 0xffffff);
+      }
+      if (msg.bloom && msg.ult) {
+        if (this.webVfx && msg.ultCharacterId === 'yaoshi01' && this.webStaff?.(msg.by)) {
+          this.webVfx.spawn('bloom', {
+            x: fxAt.x, y: 1.0, z: fxAt.z, ttl: 1.6,
+            options: { color: '#6ff0b8', size: 1.4, quantity: 14, density: 0.6 },
+          });
+        } else {
+          const n = Math.max(4, Math.floor((Number(msg.bloom.clusters) || 10) / 2));
+          for (let i = 0; i < n; i++) {
+            const a = (i / n) * Math.PI * 2;
+            this.fx.play('charCure5', fxAt.x + Math.cos(a) * 2.8, 1.4, fxAt.z + Math.sin(a) * 2.8, 0.9, 0x6ff0b8);
+          }
+          this.fx.play('charCureAura4', fxAt.x, fxAt.y + 1.0, fxAt.z, 1.4, 0x6ff0b8);
+        }
+      }
+      if (msg.inferno && msg.ult) {
+        const n = Math.max(4, Math.floor((Number(msg.inferno.pillars) || 8) / 2));
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          this.fx.play('charFire5', fxAt.x + Math.cos(a) * 3.2, 1.2, fxAt.z + Math.sin(a) * 3.2, 1.1, 0xff5a3d);
+        }
+        this.fx.play('charUltBlow11', fxAt.x, fxAt.y + 1.0, fxAt.z, 1.8, 0xff5a3d);
+      }
+      // 远端男弓终极命中：同样的 Effekseer 多层大爆，不生成 three.js 白光圈。
+      if (msg.kind === 'bow' && msg.ult) {
+        const by = (this.boss?.def?.height || 7) * 0.5;
+        this.#bowUltBigBurst(hitAt.x, by, hitAt.z);
+      }
+      if (!(msg.kind === 'bow' && msg.ult)) this.skillFx.ringBurst('ice', {
+        x: fxAt.x, z: fxAt.z, radius: 10, count: 36, up: 7, color,
+      });
+      // 药师大招：队友端也看到杖尖向每个队友拉出的治疗连线。
+      if (msg.healLink) this.#spawnHealLinks(msg.by, 0.55);
+      return;
+    }
+    const style = msg.style || 'melee';
+    const dx = msg.dx || 0, dz = msg.dz || 1;
+    if (msg.skillType === 'guard') return;
+
+    if (style === 'bow') {
+      if (!msg.arrow) return;
+      const target = this.boss;
+      if (msg.fx) this.fx.play(msg.fx, origin.x, origin.y, origin.z, msg.fxScale || 0.35);
+      this.arrowFx.shoot({
+        from: { x: origin.x, y: origin.y, z: origin.z }, to: hitAt,
+        color: msg.arrow.color, variant: msg.arrow.variant,
+        onHit: () => {
+          if (target !== this.boss || target?.dead || target?.airborne || this.prefixInvulnT > 0) return;
+          if (msg.hitFx) this.fx.play(msg.hitFx, hitAt.x, hitAt.y, hitAt.z, msg.hitFxScale || 0.45);
+          this.skillFx.sparks({ x: hitAt.x, y: hitAt.y, z: hitAt.z, color, count: 18 });
+          // 冰箭冰柱 / 毒箭毒池紫雾：本地在 applyHit 里播，远端必须在此重建。
+          this.#replayBossStatusFx(msg.bossFx);
+          this.#kickBossVisual(msg.dx, msg.dz, 0.32, { id: msg.id, index: ev.index, remote: true });
+        },
+      });
+      return;
+    }
+    if (style === 'beam') {
+      if (ev.index !== 0) return;
+      const webBeam = this.webVfx && msg.id === 'judgmentBeam' && this.webStaff?.(msg.by);
+      if (webBeam) {
+        this.webVfx.spawn('halo', {
+          x: origin.x, y: origin.y, z: origin.z, ttl: 1.1,
+          endpoints: () => ({
+            from: { x: origin.x, y: origin.y, z: origin.z },
+            to: { x: msg.bx ?? hitAt.x, y: 1.8, z: msg.bz ?? hitAt.z },
+          }),
+          options: { color: '#6ff0b8', size: 1.0, density: 0.5 },
+        });
+      } else if (msg.fx) {
+        this.fx.play(msg.fx, origin.x, origin.y, origin.z, msg.fxScale || 0.5);
+      }
+      this.skillFx.sparks({ x: origin.x, y: origin.y, z: origin.z, color: 0xff5a4d, count: 20, up: 5 });
+      if (msg.beam) this.arrowFx.beam({
+        from: { x: origin.x, y: origin.y, z: origin.z }, to: hitAt,
+        color: msg.beam.color, duration: msg.beam.duration, width: msg.beam.width,
+      });
+      // 药师圣光裁决的三层附层：杖尖祝福 / 命中圣光 / 地面法阵，和本机同源。
+      if (kind === 'bow' && msg.hitFx) this.fx.play(msg.hitFx, hitAt.x, hitAt.y, hitAt.z, msg.hitFxScale || 0.45);
+      if (Array.isArray(msg.fxExtras)) {
+        if (msg.fxExtras[0]) this.fx.play(msg.fxExtras[0], origin.x, origin.y, origin.z, 0.7);
+        if (msg.fxExtras[1]) this.fx.play(msg.fxExtras[1], hitAt.x, hitAt.y, hitAt.z, 0.9);
+        if (msg.fxExtras[2]) this.fx.play(msg.fxExtras[2], hitAt.x, 0.1, hitAt.z, 1.1);
+        if (msg.fxExtras[3]) this.fx.play(msg.fxExtras[3], hitAt.x, hitAt.y, hitAt.z, msg.hitFxScale || 1.2);
+      }
+      this.skillFx.sparks({ x: hitAt.x, y: hitAt.y, z: hitAt.z, color, count: 18 });
+      // 星陨箭是瞬发命中：远端也要在同一帧长出冰柱/毒雾（若有）。
+      this.#replayBossStatusFx(msg.bossFx);
+      this.#kickBossVisual(msg.dx, msg.dz, 0.32, { id: msg.id, index: ev.index, remote: true });
+      return;
+    }
+    if (style === 'heal') {
+      const y = p.footY + 1.35;
+      const hc = msg.fxColor || color;
+      const webHeal = this.webVfx && this.webStaff?.(msg.by);
+      if (webHeal && msg.id === 'selfHeal') {
+        this.webVfx.spawn('healing', {
+          x: p.footPos.x, y: (p.footY || 0) + 0.05, z: p.footPos.z, ttl: 1.0,
+          options: { color: '#6ff0b8', size: 0.8, density: 0.5 },
+        });
+      } else if (webHeal && msg.id === 'partyHeal') {
+        this.webVfx.spawn('verdant', {
+          x: p.footPos.x, y: (p.footY || 0) + 1.05, z: p.footPos.z, ttl: 1.1,
+          options: { size: 0.9, speed: 1 },
+        });
+      } else if (msg.fx) {
+        this.fx.play(msg.fx, p.footPos.x, y, p.footPos.z, 0.6);
+      }
+      this.skillFx.sparks({ x: p.footPos.x, y, z: p.footPos.z, color: hc, count: 18, up: 5, spread: 2.4 });
+      this.skillFx.ringBurst('ice', {
+        x: p.footPos.x, z: p.footPos.z, radius: 3.5, count: 20, up: 4, ring: true, color: hc,
+      });
+      // 群疗：从药师杖尖向每个队友拉一条绿色光柱。
+      if (msg.healLink) this.#spawnHealLinks(msg.by, 0.5);
+      return;
+    }
+
+    // melee：刀光从「这一帧的剑尖」发出，和本机 #fireMeleeBeat 同源。
+    const fxList = Array.isArray(msg.comboFx) && msg.comboFx.length
+      ? msg.comboFx : [msg.fx, msg.fx2 || msg.fx].filter(Boolean);
+    const spread = (ev.index - (hits - 1) / 2) * 0.35;
+    if (this.webVfx && msg.id === 'holyNova' && ev.index === 0 && this.webStaff?.(msg.by)) {
+      this.webVfx.spawn('thorn', {
+        x: p.footPos.x, y: (p.footY || 0) + 0.12, z: p.footPos.z, ttl: 1.2,
+        options: { color: '#6ff0b8', size: 1.1, quantity: 4, density: 0.6 },
+      });
+    } else if (fxList.length && !msg.projectile) {
+      this.fx.play(
+        fxList[ev.index % fxList.length],
+        origin.x + dz * spread, origin.y, origin.z - dx * spread,
+        msg.fxScale || (hits > 1 ? 0.32 : 0.42),
+        msg.fxColor || null,
+      );
+    }
+    if (ev.index !== hits - 1) return;
+    if (msg.hitFx) this.fx.play(msg.hitFx, hitAt.x, hitAt.y, hitAt.z, msg.hitFxScale || 0.45, msg.fxColor || null);
+    if (msg.plain) return;
+    this.skillFx.sparks({ x: hitAt.x, y: hitAt.y, z: hitAt.z, color, count: 18 });
+    if (msg.groundWave) {
+      this.skillFx.shockwave(msg.waveVisual || 'ice', { x: origin.x, z: origin.z, speed: 26, maxRadius: 14, band: true });
+      if (msg.waveFx) this.fx.play(msg.waveFx, origin.x, 0.8, origin.z, 1.0, msg.fxColor || null);
+    } else {
+      this.skillFx.cone(msg.coneVisual || 'ice', {
+        x: origin.x, y: origin.y, z: origin.z, dx, dz,
+        range: Math.min(msg.dist || 12, 4.5), duration: 0.22,
+      });
+    }
+  }
+
+  /** 每帧推进所有远端玩家的施法事件账（房主也要看客机，不能只在客机跑）。 */
+  #updateRemoteCasts(dt) {
+    for (const p of this.players.values()) {
+      const c = p.remoteCast;
+      if (!c) continue;
+      if (!p.alive || !p.onFoot || !c.rig) { p.remoteCast = null; continue; }
+      // 大招横幅等待期用累加时钟；此时角色还是基础姿态，不能按 currentKey 判失败。
+      if (c.useAccum) c.t += dt;
+      else {
+        const at = actionTime(c.rig);
+        if (at === null) c.t += dt;
+        else if (at + 0.02 < c.t) { p.remoteCast = null; continue; }
+        else c.t = at;
+      }
+      if (!c.started && c.waitStart > 0) {
+        if (c.t < c.waitStart) continue;
+        c.started = true;
+        c.rig.play(c.clip, { once: true, fade: 0.06 });
+      }
+      if ((!c.rig.onceAction && !c.rig.onceHold) || c.rig.currentKey !== c.clip) { p.remoteCast = null; continue; }
+      while (c.next < c.beats.length && c.t >= c.beats[c.next].at) {
+        const ev = c.beats[c.next++];
+        if (ev.clip && ev.index > 0) {
+          c.clip = ev.clip;
+          c.rig.play(ev.clip, { once: true, hold: true, fade: 0.04 });
+        }
+        try { this.#fireRemoteBeat(ev, c.msg, p, c.rig); }
+        catch (err) { console.warn('[heroCast] 远端事件执行失败', c.msg.id, ev, err); }
+      }
+      if (c.next >= c.beats.length && c.t >= (c.recoverAt ?? (c.beats.at(-1)?.at || 0) + 0.4)) {
+        if (c.recoverAt != null) c.rig.releaseCast(c.rig.basePose || 'standStill');
+        p.remoteCast = null;
+      }
+    }
+  }
+
+  /**
+   * 第七格大招条件表：按键判定和 HUD 共用同一份结果，避免「亮了却放不出」。
+   * progress 只用于显示 3 项条件的完成度；missing 是给 tooltip 的缺项文案。
+   */
+  #heroUltState(me = this.players.get(this.myId)) {
+    const u = this.heroUlt;
+    if (!u || !me?.onFoot || !me.alive || u.used || !this.boss || this.boss.dead) {
+      return { ready: false, used: !!u?.used, missing: [], progress: 0, cond: u?.cond || [] };
+    }
+    // 验收模式：跳过全部三项条件，只保留上面的「下车/存活/BOSS在场/本关未用过」门槛。
+    if (HERO_ULT_FREE_TEST) {
+      return { ready: true, used: false, missing: [], progress: 1, cond: u.cond };
+    }
+    const st = this.bossStatus || {};
+    const b = this.boss;
+    const dist = Math.hypot(me.footPos.x - b.pos.x, me.footPos.z - b.pos.z);
+    const missing = [];
+    let done = 0;
+    const check = (ok, label) => {
+      if (ok) done += 1; else missing.push(label);
+    };
+    if (u.trigger === 'girl') {
+      check((b.staggerLeft || 0) > 0 || (st.heavyWound || 0) > 0, u.cond[0]);
+      check(me.footY > FOOT_GROUND_Y + 0.8, u.cond[1]);
+      check(dist <= u.range, u.cond[2]);
+    } else if (u.trigger === 'boy') {
+      check((st.frozen || 0) > 0, u.cond[0]);
+      check(dist >= (u.minRange || 18) && dist <= u.range, u.cond[1]);
+      check((me.ultNoHitT || 0) >= 4, u.cond[2]);
+    } else if (u.trigger === 'healer') {
+      check((me.ultHealWindow || 0) > 0, u.cond[0]);
+      check((st.vulnerable || 0) > 0, u.cond[1]);
+      check((me.ultHealTotal || 0) >= (u.needHeal || 120), u.cond[2]);
+    } else if (u.trigger === 'warlock') {
+      check((st.poison || 0) > 0 && (st.vulnerable || 0) > 0 && (st.silence || 0) > 0, u.cond[0]);
+      check(!!b.maxHp && b.hp / b.maxHp <= 0.3, u.cond[1]);
+      check(dist <= u.range, u.cond[2]);
+    } else if (u.trigger === 'tank') {
+      // 磐盾：BOSS 破韧/重伤 + 3 秒内成功格挡过 + 10m 内。
+      check((b.staggerLeft || 0) > 0 || (st.heavyWound || 0) > 0, u.cond[0]);
+      check(Date.now() / 1000 - (me.lastGuardAt || 0) <= 3, u.cond[1]);
+      check(dist <= u.range, u.cond[2]);
+    }
+    return { ready: !missing.length, used: false, missing, progress: done / 3, cond: u.cond };
+  }
+
+  #heroUltReady(me) {
+    return this.#heroUltState(me).ready;
+  }
+
+  /** 男弓大招：每支箭落地的 Effekseer 小爆（只视觉，不伤害）。 */
+  #bowUltSmallBurst(x, y, z) {
+    this.fx?.play('fxFireBurst', x, Math.max(0.8, y), z, 0.55, 0xffb347);
+  }
+
+  /** 男弓大招：ultHit 在 BOSS 处叠多层 Effekseer 大爆（只视觉，不伤害）。 */
+  #bowUltBigBurst(x, y, z) {
+    this.fx?.play('charUltBlow11', x, y + 0.4, z, 2.2, 0xffd166);
+    this.fx?.play('charBlow15', x, y + 0.9, z, 1.8, 0xff5a3d);
+    this.fx?.play('charUltBlow13', x, y + 1.8, z, 1.5, 0xffd166);
+    this.fx?.play('fxFireBurst', x, y + 0.2, z, 1.2, 0xff8a33);
+  }
+
+  /**
+   * 男弓手大招「陨星贯日」：朝天射出一箭 → 飞到 BOSS 正上方顶点 →
+   * 分裂成 N 支彩色下坠箭雨。全部是 three.js 真箭矢飞行体（不用陨石雨素材），
+   * 伤害在 ultHit 帧由 onHit 一次性结算走 bossHit 权威链（用户定：一次总伤）。
+   */
+  #playUltArrowRain(me, rig, boss, cfg, color) {
+    const from = new THREE.Vector3();
+    rig?.getBowString?.(from);
+    if (!Number.isFinite(from.x) || from.lengthSq() < 1e-6) {
+      from.set(me.footPos.x, (me.footY || 0) + 1.4, me.footPos.z);
+    }
+    const apexY = Math.max(14, (boss.def?.height || 7) * 2.2);
+    const apex = { x: boss.pos.x, y: apexY, z: boss.pos.z };
+    // 箭雨配色：白/金/青/紫/橙/彩虹轮换，让满屏箭五颜六色。
+    const RAIN_COLORS = ['gold', 'cyan', 'purple', 'orange', 'rainbow', 'white'];
+    const bigScale = Math.max(1, Number(cfg?.scale) || 2.2);
+    // 第一箭：从弓弦朝天飞到顶点，本身也放大。
+    this.arrowFx?.shoot({
+      from: { x: from.x, y: from.y, z: from.z }, to: apex,
+      color: 'gold', variant: 'single', speed: 34, scale: bigScale * 1.25,
+      trailMode: 'color', // 大招箭雨：按箭色染火球+拖尾调淡，不再一色橙火球盖住彩色
+      noImpactBurst: true, // 顶点分裂不要 three.js 白球
+      onHit: () => {
+        const n = Math.max(8, Number(cfg?.count) || 28);
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2 + Math.random() * 0.3;
+          const r = Math.random() * 4.6;
+          const to = {
+            x: boss.pos.x + Math.cos(a) * r,
+            y: Math.max(0.4, (boss.def?.height || 7) * 0.12),
+            z: boss.pos.z + Math.sin(a) * r,
+          };
+          // 每支箭：放大规格 + 随机配色 + 错开下落速度，形成彩色箭幕。
+          this.arrowFx?.shoot({
+            from: { x: apex.x + Math.cos(a) * 0.6, y: apex.y, z: apex.z + Math.sin(a) * 0.6 },
+            to, color: RAIN_COLORS[i % RAIN_COLORS.length], variant: 'single',
+            speed: 28 + Math.random() * 10,
+            scale: bigScale * (0.85 + Math.random() * 0.5),
+            trailMode: 'color', // 每支箭火球/拖尾按自身颜色染色并调淡，六色齐显
+            noImpactBurst: true, // 不要 three.js 白球，改 Effekseer 小爆
+            onHit: () => this.#bowUltSmallBurst(to.x, to.y, to.z),
+          });
+        }
+      },
+    });
+  }
+
+  /**
+   * 释放究极大招：0s 横幅 → castAt 角色起手 → castAt+hitDelay 命中。
+   * 演出走 heroCast / 持续特效走 fx.playAttached；伤害与状态仍走 bossHit 房主权威链。
+   * 用户口径：不能横幅、动作、特效一起淡出——横幅 1.3s 先走，动作和持续层继续到 3.3s。
+   */
+  #castHeroUlt(me, rig) {
+    const u = this.heroUlt;
+    if (!u || u.used || !me?.alive) return;
+    const boss = this.boss;
+    if (!boss || boss.dead) return;
+    u.used = true;
+    const castAt = Math.max(0.1, Number(u.castAt) || 0.9);
+    const hitDelay = Math.max(0, Number(u.hitDelay) || 0.5);
+    const actionDur = Math.max(0.6, Number(u.duration) || 1.8);
+    const bannerDur = 1.3;
+    const totalDur = castAt + actionDur;
+    const hitAt = { x: boss.pos.x, y: 1.8, z: boss.pos.z };
+    const fxAt = u.trigger === 'healer'
+      ? { x: me.footPos.x, y: me.footY + 0.6, z: me.footPos.z }
+      : hitAt;
+    const loopKey = `heroUltLoop_${this.myId}_${u.id}`;
+
+    // 0s：只出横幅，角色还不动、BOSS 还不掉血。
+    try {
+      this.opts.onHeroUltCutscene?.({
+        characterId: this.charRigs.get(this.myId)?.def?.id,
+        name: u.name, dur: bannerDur, castAt, skillDur: totalDur,
+      });
+    } catch { /* UI 未接时静默 */ }
+    // 大招技能音：和横幅同一帧（0s）响，此时角色还没起手，听感是「喊招」。
+    // 只在本机播；远端由 heroCast 事件各自补播（见 #handleHeroCast）。
+    const ultSfx = HERO_ULT_SFX_BY_ID[u.id];
+    if (ultSfx) audio.play(ultSfx, { gap: 0, vol: 0.62 });
+    // A 版大招语音（只有自己听得到，不广播）：错开 0.12s 起，让技能音的起手瞬态
+    // 先落地，不然两个 attack 叠在同一帧会听成"噗"。
+    const myChar = this.charRigs.get(this.myId)?.def?.id || '';
+    if (VOICE_CHARS.has(myChar)) {
+      audio.play(`voice_${myChar}_ult`, { gap: 0, vol: 0.92, at: 0.12 });
+    }
+
+    // 用户口径：究极大招从按下大招键到特效结束全程无敌（totalDur 已含 0.9s 起手 + 4.2s 连招）。
+    me.invuln = Math.max(me.invuln || 0, totalDur + 0.3);
+    // 大招期间的镜头抬升计时：整段演出都保持拉远，结束后由 #updateOnFoot 平滑落回。
+    if (me.id === this.myId) me.ultCamT = totalDur + 0.15;
+
+    const bdx = boss.pos.x - me.footPos.x, bdz = boss.pos.z - me.footPos.z;
+    const bl = Math.hypot(bdx, bdz) || 1;
+    const kind = u.trigger === 'boy' ? 'bow' : u.trigger === 'healer' ? 'staff' : 'sword';
+    const style = u.trigger === 'healer' ? 'heal' : u.trigger === 'boy' ? 'bow' : 'melee';
+    this.#sendHeroCast(
+      { ...u, ult: true, fxColor: u.color, cd: 0, bannerDur, skillDur: totalDur }, me, rig,
+      { kind, style, dx: bdx / bl, dz: bdz / bl, dist: bl },
+    );
+
+    // castAt：角色真正起手，持续层从这一帧开始挂（生命独立，横幅淡出后还在）。
+    const onStart = () => {
+      // 大招也统一面向 BOSS；放在 castAt 而不是 0s，不动「0s 只出横幅+锁输入」的时序。
+      this.#faceBossForAttack(me, rig, boss);
+      const webUlt = this.webVfx && u.trigger === 'healer' && this.webStaff?.(this.myId);
+      if (webUlt) {
+        // 织光护盾：只在无敌窗口内护体，替换原 charCureAura4 持续层。
+        this.webVfx.spawn('aegis', {
+          x: me.footPos.x, y: me.footY + 0.9, z: me.footPos.z, ttl: 1.2,
+          follow: () => ({ x: me.footPos.x, y: me.footY + 0.9, z: me.footPos.z }),
+          options: { size: 0.85, speed: 1 },
+        });
+      } else if (u.fxLoop) {
+        this.fx.playAttached(loopKey, u.fxLoop,
+          () => ({ x: me.footPos.x, y: me.footY + 0.35, z: me.footPos.z }),
+          {
+            life: Number(u.loopLife) || actionDur, loop: true, loopEvery: 0.45, pool: 2,
+            scale: Number(u.loopScale) || 0.5, color: u.loopColor || u.color,
+          });
+      }
+      if (u.trigger === 'girl' && rig?.sword) {
+        this.arrowFx?.playSwordQi(rig, u.color, actionDur);
+        this.arrowFx?.playWeaponTrail(rig, 'sword', u.color, actionDur);
+      }
+      // 磐盾起手：金色粒子从四周向盾汇聚，读起来是「在攒守护领域」。
+      if (u.trigger === 'tank') {
+        this.skillFx.charge('holy', {
+          x: me.footPos.x, y: me.footY + 1.0, z: me.footPos.z,
+          duration: 0.8, radius: 3.4,
+        });
+      }
+    };
+    // castAt+hitDelay：爆发与结算。动作已经开始，伤害不再抢在横幅那一帧。
+    const onHit = () => {
+      if (!me.alive || !this.boss || this.boss.dead) return;
+      this.fx.play(u.fx, fxAt.x, fxAt.y, fxAt.z, u.fxScale || 1.4, u.color);
+      // 磐盾「铁壁擎天」：命中帧在施法者脚下展开金色守护符文 + 半球护盾冲击波，
+      // BOSS 身上仍保留 u.fx 的终结爆点（fxAt）。
+      if (u.trigger === 'tank') {
+        const sx = me.footPos.x, sz = me.footPos.z;
+        // 2026-12-14 用户口径「别把角色糊住」：符文阵只留脚下薄薄一层（0.35），
+        // 光柱不再铺到半屏；领域范围交给 three.js 冲击波/粒子读。
+        this.fx.play('charGuardRune', sx, me.footY + 0.05, sz, 0.35, u.color);
+        this.fx.play('charShieldDome', sx, me.footY + 0.35, sz, 0.2, u.color);
+        this.skillFx.shockwave('holy', {
+          x: sx, z: sz, speed: 16, maxRadius: u.range, band: true,
+        });
+        // 守护领域本体：贴地金色圆盘撑满整个 10m，2.2 秒后淡出（只标范围，不挡人）。
+        this.skillFx.field('holy', {
+          x: sx, z: sz, radius: u.range, duration: 2.2, color: u.color,
+        });
+        this.skillFx.ringBurst('holy', {
+          x: sx, z: sz, radius: u.range, count: 26, up: 8, color: u.color,
+        });
+        // 领域展开的金色火星：从脚边向上迸发，补「砸地」的重量感。
+        this.skillFx.sparks({
+          x: sx, y: me.footY + 0.6, z: sz, color: u.color, count: 16, up: 9, spread: 7,
+        });
+      }
+      // 终极一击：在原来单发爆点上叠月牙刀光 + 粉红大爆 + 雷幕，
+      // 三层错位高度覆盖 BOSS 全身，做出「一剑劈断」的最炫一击。
+      if (u.trigger === 'girl') {
+        this.fx.play('fxSwordMoonlight', fxAt.x, fxAt.y + 1.2, fxAt.z, 2.1, u.color);
+        this.fx.play('charUltBlow11', fxAt.x, fxAt.y + 0.6, fxAt.z, 1.8, 0xffd166);
+        this.fx.play('charUltBlow13', fxAt.x, fxAt.y + 2.2, fxAt.z, 1.5, 0xffffff);
+        this.fx.play('fxThunderRing', fxAt.x, fxAt.y + 0.2, fxAt.z, 1.3, 0x9fe8ff);
+        this.skillFx.bolt({ x: fxAt.x, z: fxAt.z, height: 22, color: u.color });
+        this.skillFx.ringBurst('ice', {
+          x: fxAt.x, z: fxAt.z, radius: 14, count: 48, up: 10, color: u.color,
+        });
+      }
+      // 术士地狱火：BOSS 周围多根火柱同时喷发 + 中心大爆。
+      if (u.trigger === 'warlock') {
+        const n = Math.max(4, Number(u.inferno?.pillars) || 8);
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          const r = 2.2 + Math.random() * 3.0;
+          const px = fxAt.x + Math.cos(a) * r, pz = fxAt.z + Math.sin(a) * r;
+          this.fx.play('charFire5', px, 1.2, pz, 1.3, 0xff5a3d);
+          this.fx.play('fxMeteor', px, (this.boss.def?.height || 7) * 0.6, pz, 1.0, 0xff8a33);
+          this.skillFx.sparks({ x: px, y: 1.0, z: pz, color: 0xff5a3d, count: 12, up: 6 });
+        }
+        this.fx.play('charUltBlow11', fxAt.x, fxAt.y + 1.0, fxAt.z, 2.0, 0xff5a3d);
+        this.#shakeCamera(1.2);
+      }
+      // 男弓终极命中：多层 Effekseer 爆炸，替代原来的 three.js 白光圈。
+      if (u.trigger === 'boy') {
+        const by = (this.boss.def?.height || 7) * 0.5;
+        this.#bowUltBigBurst(fxAt.x, by, fxAt.z);
+      }
+      if (u.trigger !== 'boy') this.skillFx.ringBurst('ice', {
+        x: fxAt.x, z: fxAt.z, radius: 10, count: 36, up: 7, color: u.color,
+      });
+      this.#shakeCamera(u.trigger === 'girl' ? 1.4 : u.trigger === 'boy' ? 1.2 : 0.9);
+      // 五角色大招命中都给冲击（女剑士最重）；中心落在 BOSS 胸口。
+      const ultImpact = ULT_IMPACT[u.trigger];
+      if (ultImpact) {
+        this.hitStop = Math.max(this.hitStop, ultImpact.stop);
+        this.#fireImpact(ultImpact.strength, {
+          x: this.boss.pos.x, y: (this.boss.def?.height || 7) * 0.5, z: this.boss.pos.z,
+        });
+      } else {
+        this.hitStop = Math.max(this.hitStop, 0.1);
+      }
+      // 角色究极命中瞬间慢镜
+      this.opts.onSlowMo?.(0.35, 0.8);
+
+      if (u.partyHeal) {
+        // 2026-12-08 v2：万华回生。用户定「有阵亡队友先全体复活（无视次数，50% 血）」。
+        const ratio = Number(u.reviveAll?.hpRatio) || 0.5;
+        const revived = [];
+        for (const p of this.players.values()) {
+          if (!p?.boat) continue;
+          if (!this.isHost && p.id !== this.myId) continue;
+          if (!p.alive) revived.push(p.id);
+          this.#applyBeacon(p, { src: 'heroUltRevive', by: this.myId }, 0, ratio);
+          this.#playHealAura(p, { color: 0x2bd47a, party: true, style: 'party' });
+        }
+        if (!this.solo) {
+          // 队伍所有人（含阵亡者）都发；收到的人按自己生死决定复活或回血。
+          const ids = [...this.players.keys()].filter((id) => id !== this.myId);
+          this.net?.send({
+            t: 'bossBeacon', by: this.myId, heal: 0, revive: ratio,
+            ids, src: 'heroUltRevive',
+          });
+        }
+        if (revived.length) {
+          this.opts.onToast?.(`✚ 万华回生：复活 ${revived.length} 名队友（50% 血）`);
+        }
+        // 药师长大招：杖尖向每个队友拉出治疗连线（与群疗同一套表现）。
+        this.#spawnHealLinks(this.myId, 0.55);
+      }
+      // 法师花草绽放：BOSS 身上多簇绿花 + 圣光，配合四 debuff。
+      if (u.trigger === 'healer' && u.bloom) {
+        if (this.webVfx) {
+          // 生机光绽：十簇小绿花收成一朵中心绽放，染成主题翠绿。
+          this.webVfx.spawn('bloom', {
+            x: fxAt.x, y: 1.0, z: fxAt.z, ttl: 1.6,
+            options: { color: '#6ff0b8', size: 1.4, quantity: 14, density: 0.6 },
+          });
+        } else {
+          const n = Math.max(4, Number(u.bloom.clusters) || 10);
+          for (let i = 0; i < n; i++) {
+            const a = (i / n) * Math.PI * 2;
+            const r = 1.0 + Math.random() * 3.5;
+            const bx = fxAt.x + Math.cos(a) * r, bz = fxAt.z + Math.sin(a) * r;
+            this.fx.play('charCure5', bx, 1.0 + Math.random() * 2.0, bz, 1.0, 0x6ff0b8);
+            this.fx.play('charHozyo5', bx, 1.4, bz, 0.8, 0x8fffc8);
+          }
+          this.fx.play('charCureAura4', fxAt.x, fxAt.y + 1.0, fxAt.z, 1.6, 0x6ff0b8);
+        }
+        this.skillFx.ringBurst('ice', {
+          x: fxAt.x, z: fxAt.z, radius: 12, count: 40, up: 8, color: 0x6ff0b8,
+        });
+      }
+
+      // 房主本机也要先写本地状态，再让 #dealHeroDamage 把同一份状态随 bossHit 送上去。
+      if (u.status) {
+        for (const [key, value] of Object.entries(u.status)) {
+          this.bossStatus[key] = Math.max(this.bossStatus[key] || 0, value || 0);
+        }
+      }
+      let dmg = u.dmg;
+      if (u.execute && this.boss.maxHp && this.boss.hp / this.boss.maxHp <= u.execute) {
+        dmg = Math.max(dmg, this.boss.hp + 10);
+      }
+      this.#dealHeroDamage(dmg, {
+        crit: true, pos: { x: hitAt.x, z: hitAt.z }, owner: this.myId,
+        status: u.status || null, stagger: u.stagger || 0,
+      });
+      this.opts.onToast?.(`✦ ${u.name} · 究极释放`);
+    };
+
+    const beats = [
+      { at: castAt, kind: 'ultStart', index: 0, clip: u.clip },
+    ];
+    // 中段每一挥砍：剑尖现取骨骼姿态放 Effekseer 刀光（只演出，不结算伤害）。
+    // 末次 ultHit 仍在 hitDelay = 终极一击的帧，伤害权威不变。
+    for (const [i, s] of (u.slashBeats || []).entries()) {
+      beats.push({ at: castAt + Number(s.at), kind: 'ultSlash', index: i, slash: s });
+    }
+    beats.push({ at: castAt + hitDelay, kind: 'ultHit', index: 0 });
+    const timeline = buildCastTimeline({ ...u, endPolicy: 'auto' }, totalDur, 'melee', beats);
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    const cast = this.#newHeroCast(u, rig, timeline, {
+      awaitStart: true, started: false, useAccum: true, startClip: u.clip,
+      // 真腾空：c.t 相对整段时间轴（含 castAt）。
+      // girl 4.2m 乱挥段；boy 6.5m 拉弓射箭 + 箭雨下落段，落地对齐 hitDelay。
+      flight: u.trigger === 'girl'
+        ? { rise: castAt + 1.9, hold: castAt + 2.4, apex: castAt + 3.0, land: castAt + 3.45, height: 4.2 }
+        : u.trigger === 'boy'
+          ? { rise: castAt + 0.15, hold: castAt + 1.0, apex: castAt + 2.4, land: castAt + 3.5, height: Number(u.flightHeight) || 6.5 }
+          : u.trigger === 'warlock'
+            ? { rise: castAt + 0.6, hold: castAt + 1.3, apex: castAt + 2.2, land: castAt + 3.4, height: 3.0 }
+            : null,
+      onStart,
+      onEvent: (ev) => {
+        if (ev.kind === 'ultHit') { onHit(); return; }
+        if (ev.kind === 'ultSlash' && ev.slash) {
+          // 男弓手第一拍：朝天射一箭 → 顶点分裂箭雨（纯演出）。
+          if (u.trigger === 'boy' && ev.index === 0 && this.boss && !this.boss.dead) {
+            this.#playUltArrowRain(me, rig, this.boss, u.arrowRain, u.color);
+          }
+          // 剑尖取当帧真实骨骼位置，每一刀都从「挥到的地方」发光。
+          const tip = new THREE.Vector3();
+          rig?.getSwordTip?.(tip);
+          const p = Math.hypot(tip.x, tip.z) > 0.01
+            ? { x: tip.x, y: tip.y, z: tip.z }
+            : { x: me.footPos.x, y: me.footY + 1.1, z: me.footPos.z };
+          if (u.trigger === 'healer' && ev.index === 0 && this.webVfx) {
+            // 圣遗物降临：替换第一拍 charCure1，金字塔占位体换成绿色法晶。
+            this.webVfx.spawn('relic', {
+              x: me.footPos.x, y: (me.footY || 0) + 0.05, z: me.footPos.z,
+              ttl: 2.2, relic: true,
+              options: { color: '#a8f0d0', size: 1.1, speed: 1 },
+            });
+          } else {
+            this.fx.play(ev.slash.fx, p.x, p.y, p.z,
+              Number(ev.slash.scale) || 0.85, ev.slash.color || u.color);
+          }
+          this.arrowFx?.playSwordQi(rig, ev.slash.color || u.color, 0.35);
+        }
+      },
+    });
+    cast.fxKeys.push(loopKey);
+    me.cast = cast;
+    this.lastHeroFx = {
+      id: u.id, ult: true, clip: u.clip, castAt, hitDelay, totalDur,
+      me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+      boss: { x: boss.pos.x, z: boss.pos.z },
+    };
+  }
+
+  /**
+   * 下车攻击统一朝向：按攻击键的瞬间把身体正对 BOSS。
+   * 2026-12-08 用户口径：男弓箭手 J 只跟着方向键转，BOSS 不在那一侧时
+   * 拉弓/挥刀动作很怪；四个角色统一按「攻击目标」而不是「最后移动方向」来站。
+   *
+   * 只改视觉朝向（footHeading + rig），不改伤害/命中判定，也不改相机方向映射：
+   * 移动仍由相机方向算，W 还是「往屏幕上方走」。
+   * 裂地剑气的 frontOnly 放空判定必须在调用本函数**之前**用原始朝向算，
+   * 否则会自动转正导致永远不落空。
+   */
+  #faceBossForAttack(me, rig, boss) {
+    if (!boss || boss.dead || !me) return;
+    const dx = boss.pos.x - me.footPos.x;
+    const dz = boss.pos.z - me.footPos.z;
+    if (Math.hypot(dx, dz) < 1e-4) return;
+    me.footHeading = Math.atan2(dx, dz);
+    // boat.heading 是逻辑朝向（BOSS 瞄准/小怪读它），同步跟上避免演出与判定错位
+    if (me.boat) me.boat.heading = me.footHeading;
+    rig?.follow(me.footPos.x, me.footY, me.footPos.z, me.footHeading);
+  }
+
+  /**
+   * 释放一招下车技能。
+   * 近战起点取剑尖（CharacterRig#getSwordTip），远程起点取角色身前 footHeading 方向；
+   * 命中演出固定在 BOSS 身上，保证「从角色打到怪物」的读法。
+   */
+  #castHeroSkill(skill, me, rig) {
+    if (!me.alive) return;
+    // 第五关「堕翼禁言」：封印期间英雄 1-6 招全部不可用（普通攻击 J 不受影响）
+    if ((me.silenceT || 0) > 0) {
+      this.opts.onToast?.('🔇 堕翼禁言：英雄技能被封印');
+      return;
+    }
+    const boss = this.boss;
+    const support = skill.type === 'heal' || skill.type === 'guard';
+    if (!support && (!boss || boss.dead)) return;
+    const dist = support ? 0 : Math.hypot(me.footPos.x - boss.pos.x, me.footPos.z - boss.pos.z);
+    if (!support && !skill.dashToBoss && dist > skill.range * this.#hexHeroMul(this.myId).range) return;
+    // 2026-12-14 白噪返工版：每招一条专属释放音（key = hero_<角色id>_<技能id>）。
+    // 放在射程判定之后 —— 放空不响。只在本机播；远端由 heroCast 事件各自补播，
+    // 不新增任何网络消息或字段（见 #handleHeroCast）。
+    const myChar = this.charRigs.get(this.myId)?.def?.id || this.heroId || '';
+    const skillSfx = `hero_${myChar}_${skill.id}`;
+    // 2026-12-15：表内 SAMPLE_VOL 0.8 × 这里 0.8 = 有效 0.64（原来 0.5×0.5=0.25 太轻）
+    if (audio.isSfxReady(skillSfx)) audio.play(skillSfx, { gap: 60, vol: 0.8 });
+    // 双发：每第 3 次施放给本次施法追加伤害（治疗也计数，但只有伤害招吃得到）
+    const castN = (this.mutCastCount.get(this.myId) || 0) + 1;
+    this.mutCastCount.set(this.myId, castN % 3 === 0 ? 0 : castN);
+    me.mutTwinBonus = castN % 3 === 0 ? this.#mutTier('mutTwin') : 0;
+    // 玲珑治疗不依赖 BOSS：单人自疗，联机给队友回血。
+    if (skill.type === 'heal') { this.#castHealSkill(skill, me, rig); return; }
+    // 磐盾铁壁：纯格挡，不需要 BOSS 在射程内，也不结算 0 伤害。
+    if (skill.type === 'guard') { this.#castGuardSkill(skill, me, rig); return; }
+    skill.cdLeft = skill.cd * this.#hexHeroMul(this.myId).cd;
+
+    // ===== 男角色弓箭分支：箭矢/光束飞行体，命中时结算（视觉判定同源）=====
+    const bowRig = this.charRigs.get(this.myId);
+    if (bowRig?.bow && (skill.arrow || skill.beam)) {
+      this.#castBowSkill(skill, me, bowRig, boss);
+      return;
+    }
+    // 玲珑大招：杖尖射出圣光光束直击 BOSS，命中后结算（与弓光束分开）。
+    if (rig?.staff && skill.type === 'beam') {
+      this.#castStaffBeamSkill(skill, me, rig, boss);
+      return;
+    }
+
+    // 裂地剑气 / 四连斩的严格前方判定：必须在拨向 BOSS **之前**记录原始朝向。
+    // 用户口径：BOSS 不在剑的正前方（±25°）就放空，不能靠施法自动转身"贴"上去。
+    const rawHeading = me.footHeading;
+    const aim = Math.atan2(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z);
+    let dhAim = aim - rawHeading;
+    while (dhAim > Math.PI) dhAim -= Math.PI * 2;
+    while (dhAim < -Math.PI) dhAim += Math.PI * 2;
+    const aimOff = Math.abs(dhAim);
+    // frontOnly：BOSS 不在正前方就放空（只进冷却，不位移、不出伤）
+    if (skill.frontOnly && aimOff > (skill.frontArc || 50) * Math.PI / 360) {
+      skill.cdLeft = skill.cd * this.#hexHeroMul(this.myId).cd;
+      this.lastHeroFx = {
+        id: skill.id, clip: skill.clip, whiffed: true, reason: 'front',
+        aimOff: THREE.MathUtils.radToDeg(aimOff),
+        me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+        boss: { x: boss.pos.x, z: boss.pos.z },
+      };
+      this.opts.onToast?.('⚔ 剑气放空 · BOSS 不在正前方');
+      return;
+    }
+
+    // 只有「星陨跳斩」这类明确带 leap 的招才起跳。
+    // 之前每招都强制跃起，用户按 1~6 全都在跳、还把挥剑动作盖成 jump，是明显 bug。
+    if (skill.leap && me.footY <= FOOT_GROUND_Y + 0.02 && me.footJumpCd <= 0) {
+      me.footVy = FOOT_JUMP_VY * 1.25 * this.#hexHeroMul(this.myId).jump;
+      me.footJumpCd = 0.7;
+      audio.play('foot_jump', { gap: 120, vol: 0.4 });
+    }
+    if (skill.invuln) me.invuln = Math.max(me.invuln || 0, skill.invuln);
+
+    // 瞬移类（雷光突进 / 四象剑舞）：把角色挪到 BOSS 面前再出招。
+    // 保留 0.5s 无敌防止贴脸瞬间被 BOSS 贴地技能反打。
+    if (skill.dashToBoss) {
+      const d = Math.hypot(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z) || 1;
+      const ux = (boss.pos.x - me.footPos.x) / d, uz = (boss.pos.z - me.footPos.z) / d;
+      // 突进落点也要尊重阻挡圈：dashToBoss 3/3.4m 小于模型半径，
+      // 直接落会在模型内部。取 max 贴到外沿，既保留贴脸出招也不穿模。
+      const dashStand = boss.dead || boss.airborne || (boss.status?.bubble > 0)
+        ? skill.dashToBoss
+        : Math.max(skill.dashToBoss, (boss.def?.radius || 5) + FOOT_BOSS_GAP);
+      me.footPos.x = boss.pos.x - ux * dashStand;
+      me.footPos.z = boss.pos.z - uz * dashStand;
+      me.invuln = Math.max(me.invuln || 0, 0.5);
+      this.skillFx.sparks({ x: me.footPos.x, y: me.footY + 1.2, z: me.footPos.z, color: skill.color, count: 16 });
+      audio.play('foot_dash', { gap: 120, vol: 0.46 });
+    }
+
+    // 移动中也能施法：位移由相机方向独立累加，不依赖 footHeading。
+    // 2026-12-08：不再只拨 1.1rad，起手就完整正对 BOSS（四角色统一），
+    // 否则 BOSS 在身后时剑/杖动作会朝反方向挥。WASD 映射仍走相机，不受影响。
+    // frontOnly 的放空判定在上面用 rawHeading 算过，这里转正不改判定结果。
+    this.#faceBossForAttack(me, rig, boss);
+    rig?.play(skill.clip, { once: true, hold: !!skill.comboClips });
+
+    const origin = new THREE.Vector3();
+    const swordDir = new THREE.Vector3();
+    const hasBow = !!rig?.bow;
+    const hasStaff = !!rig?.staff;
+    // 磐盾的盾系招式：特效起点取左手盾牌中心，而不是右手剑尖。
+    const useShield = skill.origin === 'shield' && !!rig?.getShieldCenter;
+    if (hasBow) {
+      // 男角色：远程箭矢从弓弦搭箭位发出（CharacterRig#getBowString），
+      // 而不是身前 0.9m —— 视觉上必须是「箭离弦」，不是凭空冒出的火球。
+      rig.getBowString(origin);
+    } else if (hasStaff) {
+      // 玲珑：法术从杖尖发出，方向直瞄 BOSS。
+      rig.getStaffTip(origin);
+    } else if (useShield) {
+      rig.getShieldCenter(origin);
+    } else if (rig?.loaded) {
+      // 女角色六招（含远程）一律从剑尖起手：竖握后剑尖在身侧上方，
+      // 特效沿「握柄 → 剑尖」的水平投影飞出，不再从身体胸口凭空冒出。
+      rig.getSwordTip(origin);
+      rig.getSwordDirection(swordDir);
+    } else {
+      // 模型没加载时才退回身前，保证特效永远有起点。
+      origin.set(
+        me.footPos.x + Math.sin(me.footHeading) * 0.9,
+        me.footY + 1.2,
+        me.footPos.z + Math.cos(me.footHeading) * 0.9,
+      );
+    }
+    // 发射方向：剑方向优先（水平投影太短说明剑接近垂直，退到角色朝向）；
+    // 男角色弓箭 / 法杖 / 盾系都直接瞄 BOSS，避免特效穿过目标。
+    let dx = swordDir.x, dz = swordDir.z;
+    if (hasBow || hasStaff || useShield || !rig?.loaded) {
+      dx = boss.pos.x - origin.x; dz = boss.pos.z - origin.z;
+    } else {
+      const hl = Math.hypot(dx, dz);
+      if (hl < 0.06) { dx = Math.sin(me.footHeading); dz = Math.cos(me.footHeading); }
+      else { dx /= hl; dz /= hl; }
+    }
+    const l = Math.hypot(dx, dz) || 1;
+    dx /= l; dz /= l;
+
+    const hitAt = { x: boss.pos.x, y: 1.8, z: boss.pos.z };
+    // 3A 口径：特效 / 伤害不在这里一次性放完，而是挂到动画时间轴上。
+    // 释放瞬间只锁定「方向 / 落点 / 刀数」；剑尖在每一刀事件触发时现取当前骨骼姿态，
+    // 这样刀光永远从「这一刀真正挥到的位置」发出，而不是起手前那一帧的位置。
+    const hits = skill.multiHit || 1;
+    const fxList = skill.comboFx || [skill.fx, skill.fx2 || skill.fx];
+    const colors = skill.comboColors || [skill.color];
+    const baseDuration = rig?.current?.getClip?.()?.duration || 1.8;
+    const timeline = buildCastTimeline(skill, baseDuration, 'melee');
+    const { beats, duration: clipDuration } = timeline;
+    const useAccum = !!skill.comboClips;
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    // 格挡窗口：0.4s 内被 BOSS 命中会在 #damagePlayer 里记格挡成功，强化新星。
+    if (skill.guard) {
+      // 铁壁：只延长已有格挡窗口，不给无格挡的技能凭空加窗口
+      me.guardT = (Number(skill.guard) || 0) + this.#mutTier('mutBulwark');
+      me.guardSuccess = false;
+    }
+    // 术士暗影飞行体：从起手瞬间的杖尖飞向 BOSS，飞行时间 = 命中帧。
+    if (skill.projectile) {
+      this.#spawnHeroProjectile(this.myId, skill.projectile, beats[0]?.at || 0.3, {
+        x: origin.x, y: origin.y, z: origin.z,
+      });
+    }
+    // 近战专属：挥砍全程挂一条跟随剑尖的剑气带；冰粒包围是剑身常驻层（挂剑时已加）。
+    // 磐盾的盾系招式只用盾面特效，不叠剑尖剑气/剑轨，避免「盾击出剑气」的错位。
+    if (!hasBow && !hasStaff && rig?.sword && skill.origin !== 'shield') {
+      this.arrowFx?.playSwordQi(rig, skill.color, clipDuration + 0.2);
+      this.arrowFx?.playWeaponTrail(rig, 'sword', skill.color, clipDuration + 0.2);
+    } else if (hasStaff && rig?.staff) {
+      // 法杖同样沿杖尖撒短命粒子，攻击轨迹可见，而不是只有起手一发光束。
+      this.arrowFx?.playWeaponTrail(rig, 'staff', skill.color, clipDuration + 0.2);
+      // 杖系技能起手：木杖划空气的一声（0.31s），和治疗系的水晶音区分开。
+      audio.play('staff_sweep', { gap: 120, vol: 0.42 });
+    }
+
+    // 扇形判定沿用原口径：起手瞬间算一次，不因施法期间 BOSS 移动而翻脸。
+    let hit = skill.type !== 'melee';
+    if (!hit) {
+      const bdx = boss.pos.x - me.footPos.x, bdz = boss.pos.z - me.footPos.z;
+      let dh = Math.atan2(bdx, bdz) - me.footHeading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      hit = Math.abs(dh) <= (skill.arc || 90) * Math.PI / 360;
+    }
+    const shot = {
+      dx, dz, hitAt, fxList, colors, hits, hit, dist,
+      per: skill.dmg / hits, hasStaff, hasBow,
+      originKind: hasBow ? 'bow' : hasStaff ? 'staff' : (useShield ? 'shield' : (rig?.loaded ? 'sword' : 'body')),
+    };
+    me.cast = this.#newHeroCast(skill, rig, timeline, {
+      useAccum, playedClips: [],
+      getOrigin: () => {
+        const p = new THREE.Vector3();
+        if (shot.originKind === 'bow') rig?.getBowString(p);
+        else if (shot.originKind === 'staff') rig?.getStaffTip(p);
+        else if (shot.originKind === 'shield') rig?.getShieldCenter?.(p);
+        else if (shot.originKind === 'sword') rig?.getSwordTip(p);
+        else p.set(me.footPos.x, me.footY + 1.2, me.footPos.z);
+        return p;
+      },
+      onEvent: (ev) => this.#fireMeleeBeat(ev, skill, me, boss, rig, shot),
+    });
+
+    // 记录给探针核对：特效起点必须落在剑尖 / 弓弦，不能是船位或 BOSS 位。
+    // tipAtCast / handAtCast 是「释放瞬间」的剑尖与右手世界坐标，
+    // 避免拿 200ms 后的剑尖（角色已跃起挥剑）去比而误判。
+    const handAt = new THREE.Vector3();
+    rig?.root?.getObjectByName('R_Hand')?.getWorldPosition(handAt);
+    const gripAt = new THREE.Vector3();
+    if (!hasBow && rig?.loaded) rig.getSwordGrip(gripAt);
+    const bowAt = new THREE.Vector3();
+    if (hasBow) rig?.getBowString(bowAt);
+    const staffAt = new THREE.Vector3();
+    if (hasStaff) rig?.getStaffTip(staffAt);
+    this.lastHeroFx = {
+      id: skill.id, clip: skill.clip, comboClips: skill.comboClips || null,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      dir: { x: dx, z: dz },
+      tipAtCast: !hasBow && !hasStaff && rig?.loaded ? { x: origin.x, y: origin.y, z: origin.z } : null,
+      gripAtCast: !hasBow && !hasStaff && rig?.loaded ? { x: gripAt.x, y: gripAt.y, z: gripAt.z } : null,
+      bowAtCast: hasBow ? { x: bowAt.x, y: bowAt.y, z: bowAt.z } : null,
+      staffAtCast: hasStaff ? { x: staffAt.x, y: staffAt.y, z: staffAt.z } : null,
+      handAtCast: { x: handAt.x, y: handAt.y, z: handAt.z },
+      hit: hitAt, type: skill.type, invuln: skill.invuln || 0, jump: me.footVy > 0,
+      boss: { x: boss.pos.x, z: boss.pos.z },
+      me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+    };
+
+    // 联机：把这一招广播出去，双方都能看到对方的骨骼动作与刀光。
+    this.#sendHeroCast(skill, me, rig, {
+      kind: hasBow ? 'bow' : hasStaff ? 'staff' : (skill.origin === 'shield' ? 'shield' : 'sword'),
+      style: hasBow ? (skill.beam ? 'beam' : 'bow') : 'melee',
+      dx, dz, dist,
+    });
+    // 伤害改由动画事件帧（#fireMeleeBeat）逐刀结算，仍走既有权威链路。
+  }
+
+  /**
+   * 动画事件帧到点：刀光 / 命中特效 / 伤害在这一刻一起发生。
+   * 对应 UE 的 AnimNotify —— GLB 没有 Notify 轨道，用 AnimationAction.time 当帧号。
+   */
+  #fireMeleeBeat(ev, skill, me, boss, rig, shot) {
+    if (!me.alive || boss !== this.boss || boss.dead) return;
+    // 格挡反击：0.4s 内被 BOSS 命中（#damagePlayer 记录 guardSuccess）→
+    // 暗影新星伤害 ×1.5、半径 ×1.4，让“挡一下再反打”真的有收益。
+    const guardBoost = skill.nova && me.guardSuccess ? 1.4 : 1;
+    const heroRange = (skill.range || 9) * this.#hexHeroMul(this.myId).range * guardBoost;
+    // 药师法术的控制在第 0 段事件写入权威 bossStatus：虚弱＝承伤 ×1.25（见 #dealBossDamage），
+    // 沉默＝BOSS 起不了技能（Boss.status.silence → Boss#pickSkill）。两者都随 10Hz 快照下发。
+    // 专属受击状态随这一刀上报房主（2026-12-06 联机一致性）：
+    // 客机自己先播一次保手感，但房主必须拿到同一份状态，再经 bossState 同步给全场。
+    const beatStatus = {};
+    const canHitBoss = !boss.airborne && !(this.prefixInvulnT > 0);
+    if (ev.index === 0 && canHitBoss) {
+      if (skill.weaken) {
+        this.bossStatus.vulnerable = Math.max(this.bossStatus.vulnerable || 0, skill.weaken);
+        beatStatus.vulnerable = skill.weaken;
+      }
+      if (skill.silenceBoss) {
+        this.bossStatus.silence = Math.max(this.bossStatus.silence || 0, skill.silenceBoss);
+        beatStatus.silence = skill.silenceBoss;
+      }
+      // 女近战：重伤 = 塌翼低头新形态 + 承伤窗口；挑飞 = group 真离地。
+      // 两者都写 bossStatus.root，BOSS 在读条时被打断后不会立刻起下一招。
+      if (skill.heavyWound) {
+        this.bossStatus.heavyWound = Math.max(this.bossStatus.heavyWound || 0, skill.heavyWound);
+        this.bossStatus.root = Math.max(this.bossStatus.root || 0, skill.heavyWound);
+        beatStatus.heavyWound = skill.heavyWound;
+        beatStatus.root = Math.max(beatStatus.root || 0, skill.heavyWound);
+        boss.heavyWound?.(skill.heavyWound);
+        this.fx.playAttached('bossHeavyWound', 'fxMagicDark',
+          () => ({ x: boss.pos.x, y: (boss.def?.height || 7) * 0.42, z: boss.pos.z }),
+          { life: skill.heavyWound, loop: true, scale: 0.5, color: 0xb3203a });
+      }
+      if (skill.launch) {
+        const liftTime = skill.launch;
+        const liftHeight = skill.launchHeight || 5;
+        this.bossStatus.launch = Math.max(this.bossStatus.launch || 0, liftTime);
+        this.bossStatus.root = Math.max(this.bossStatus.root || 0, liftTime);
+        beatStatus.launch = liftTime;
+        beatStatus.root = Math.max(beatStatus.root || 0, liftTime);
+        boss.launch?.(liftTime, liftHeight);
+        this.fx.playAttached('bossLaunch', 'fxUpdraft',
+          () => ({ x: boss.pos.x, y: 0.6, z: boss.pos.z }),
+          { life: liftTime + 0.2, scale: 1.2, color: skill.color });
+      }
+    }
+    const { dx, dz, hitAt, fxList, colors, hits, hit, dist, per, hasStaff, originKind } = shot;
+    // 每刀现取剑尖 / 弓弦 / 杖尖：跟当前骨骼姿态同源。
+    const origin = new THREE.Vector3();
+    if (originKind === 'bow') rig?.getBowString(origin);
+    else if (originKind === 'staff') rig?.getStaffTip(origin);
+    else if (originKind === 'shield') rig?.getShieldCenter?.(origin);
+    else if (originKind === 'sword') rig?.getSwordTip(origin);
+    else origin.set(
+      me.footPos.x + Math.sin(me.footHeading) * 0.9, me.footY + 1.2,
+      me.footPos.z + Math.cos(me.footHeading) * 0.9,
+    );
+
+    if (ev.index === 0 && hasStaff) {
+      this.skillFx.sparks({
+        x: origin.x, y: origin.y, z: origin.z,
+        color: skill.sparkColor ?? 0xff5a4d, count: 14, up: 4, spread: 2.5,
+      });
+    }
+    const spread = (ev.index - (hits - 1) / 2) * 0.35;
+    // 5 键翠光环：棘蔓绽放替换金色雷环，落在施法者脚下；其余招式原样。
+    if (this.webVfx && skill.id === 'holyNova' && ev.index === 0) {
+      this.webVfx.spawn('thorn', {
+        x: me.footPos.x, y: (me.footY || 0) + 0.12, z: me.footPos.z, ttl: 1.2,
+        options: { color: '#6ff0b8', size: 1.1, quantity: 4, density: 0.6 },
+      });
+    } else {
+      // 术士飞行体技能：起手时飞行光球已经发出，这里不再在杖尖补一层爆点，
+      // 只保留 3773 行的小火花当枪口焰；命中帧的 hitFx 仍然照常爆。
+      if (!skill.projectile) {
+        this.#trackCastFx(me.cast, this.fx.play(
+          fxList[ev.index % fxList.length],
+          origin.x + dz * spread, origin.y, origin.z - dx * spread,
+          skill.fxScale ?? (hits > 1 ? 0.32 : 0.42),
+          // 磐盾的盾系特效按主题色染金；其它角色不传 fxColor，保持素材原色。
+          skill.fxColor ?? null,
+        ));
+      }
+    }
+    const last = ev.index === hits - 1;
+    if (last) {
+      this.#trackCastFx(me.cast, this.fx.play(skill.hitFx, hitAt.x, hitAt.y, hitAt.z, skill.hitFxScale ?? 0.45, skill.fxColor ?? null));
+      this.skillFx.sparks({
+        x: hitAt.x, y: hitAt.y, z: hitAt.z,
+        color: hasStaff ? (skill.sparkColor ?? 0xff3b30) : colors[ev.index % colors.length],
+        count: hasStaff ? 28 : 18,
+      });
+      if (skill.nova) {
+        // 格挡反击·暗影新星：脚下向外的血色暗影环，不再朝 BOSS 喷扇形。
+        this.skillFx.shockwave(skill.novaWave || 'blood', {
+          x: origin.x, z: origin.z, speed: 30, maxRadius: heroRange, band: true,
+        });
+        this.fx.play('fxCosmicMist', origin.x, 0.8, origin.z, 1.2 * guardBoost);
+      } else if (skill.groundWave) {
+        // 盾砸地面：three.js 地面冲击波按技能主题色（holy 金）扩散，
+        // 爆点用未被 BOSS 使用过的 charGuardRune，不借 fxCosmicMist。
+        this.skillFx.shockwave(skill.waveVisual || 'ice', {
+          x: origin.x, z: origin.z, speed: 26, maxRadius: heroRange, band: true,
+        });
+        this.fx.play(skill.waveFx || 'fxCosmicMist', origin.x, 0.8, origin.z, 1.0, skill.fxColor ?? null);
+      } else if (!skill.projectile) {
+        const coneVisual = skill.coneVisual
+          || (skill.id === 'thunderRush' ? 'thunder' : skill.id === 'sweepStorm' ? 'thunder' : 'ice');
+        this.skillFx.cone(coneVisual, {
+          x: origin.x, y: origin.y, z: origin.z, dx, dz,
+          range: skill.type === 'melee' ? Math.min(heroRange, 4.5) : dist,
+          duration: skill.type === 'melee' ? 0.22 : 0.36,
+        });
+      }
+    }
+    // 新星是「脚下爆发」：BOSS 不在半径内只放特效、不结算，避免远程白嫖。
+    const novaInRange = !skill.nova || Math.hypot(
+      boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z,
+    ) <= heroRange;
+    if (hit && novaInRange && canHitBoss) {
+      const pick = (v) => Array.isArray(v) ? (v[ev.index] ?? v[v.length - 1]) : v;
+      const stop = pick(skill.hitStops) ?? skill.hitStop ?? 0.04;
+      const shake = pick(skill.shakes) ?? skill.shake ?? 0.35;
+      const recoil = pick(skill.recoils) ?? skill.recoil ?? 0.12;
+      // 先顿一下再退半步：Game.#frame 读 hitStop 把世界 dt 压到 8%，但输入缓冲不冻结。
+      this.hitStop = Math.max(this.hitStop, stop);
+      const impact = this.#heroImpact(skill, me, { last });
+      if (impact) {
+        // 夸张档：在原有 stop 之上再加顿帧；落空不触发，只糊本端屏幕。
+        this.hitStop = Math.max(this.hitStop, impact.stop);
+        this.#fireImpact(impact.strength, {
+          x: boss.pos.x, y: (boss.def?.height || 7) * 0.5, z: boss.pos.z,
+        });
+      }
+      this.#shakeCamera(shake);
+      this.#kickBossVisual(dx, dz, recoil, { id: skill.id, index: ev.index, clip: ev.clip || skill.clip });
+      this.#dealHeroDamage(per * (skill.nova && me.guardSuccess ? 1.5 : 1), {
+        pos: { x: boss.pos.x, z: boss.pos.z }, owner: this.myId,
+        stagger: last ? (skill.finisherStagger || 14) : 6,
+        // 客机靠这条把专属受击状态送到房主；房主本机不需要重复写。
+        status: Object.keys(beatStatus).length ? beatStatus : null,
+      });
+      // 1~6 技能顺带清扫命中点周围的小怪（60% 伤害）；新星是脚下爆发，圆心跟着角色
+      this.#damageMinionsAt(
+        skill.nova ? me.footPos.x : boss.pos.x,
+        skill.nova ? me.footPos.z : boss.pos.z,
+        skill.nova ? 5 : 4,
+        per * 0.6,
+      );
+      // 近战比远程更"吃肉"：延长闪白和受击姿态保持，但不打断读条/破韧。
+      if (boss.state !== 'telegraph' && !(boss.staggerTimer > 0)) {
+        boss.animHold = Math.max(boss.animHold || 0, last ? 0.7 : 0.5);
+      }
+    }
+    if (last && skill.nova) me.guardSuccess = false;
+    // 探针核对：特效起点与动画时间同源。
+    this.lastHeroBeat = {
+      id: skill.id, index: ev.index, at: ev.at, t: me.cast?.t ?? 0,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      hp: boss.hp,
+    };
+  }
+
+  /** 把一次性特效 handle 挂到本次 cast：技能被取消/死亡时能统一停掉。 */
+  #trackCastFx(cast, handle) {
+    if (handle && cast?.fxHandles) cast.fxHandles.push(handle);
+    return handle;
+  }
+
+  /** 统一的施法结束：清句柄 + 语义化释放骨骼姿态。 */
+  #endHeroCast(cast, rig, { fade = 0.12, releasePose = true, clearFx = true } = {}) {
+    if (!cast || cast.ended) return;
+    cast.ended = true;
+    if (clearFx) {
+      for (const h of cast.fxHandles || []) { try { h.stop?.(); } catch { /* 已结束 */ } }
+      if (cast.fxHandles) cast.fxHandles.length = 0;
+      for (const key of cast.fxKeys || []) this.fx?.stopAttached?.(key);
+      if (cast.fxKeys) cast.fxKeys.length = 0;
+    }
+    if (releasePose && rig?.loaded) rig.releaseCast(rig.basePose || 'standStill', fade);
+  }
+
+  /** 创建 1~6 技能共用的 cast 记录。 */
+  #newHeroCast(skill, rig, timeline, extra = {}) {
+    return {
+      rig, id: skill.id, clip: rig?.currentKey,
+      beats: timeline.beats, timeline,
+      next: 0, t: 0, ended: false,
+      fxHandles: [], fxKeys: [],
+      ...extra,
+    };
+  }
+
+  /** 每帧推进当前技能的动画事件帧。动画被打断 / 换招时直接丢弃旧事件。 */
+  #updateHeroCast(dt, me) {
+    const c = me.cast;
+    if (!c) return;
+    if (!me.alive || !c.rig) {
+      this.#endHeroCast(c, c.rig, { releasePose: false, clearFx: true });
+      me.cast = null;
+      return;
+    }
+    // 究极大招：横幅先出，castAt 之前角色保持原姿态、事件不结算；
+    // 到 ultStart 这一帧才真正 play 动作并挂持续层，命中帧在更后面。
+    if (c.awaitStart && !c.started) {
+      c.t += dt;
+      while (c.next < c.beats.length && c.t >= c.beats[c.next].at) {
+        const ev = c.beats[c.next++];
+        if (ev.kind === 'ultStart') {
+          c.rig.play(c.startClip || ev.clip || c.clip, { once: true, fade: 0.08 });
+          c.clip = c.rig.currentKey || c.startClip || ev.clip;
+          c.started = true;
+          try { c.onStart?.(ev); }
+          catch (err) { console.warn('[heroCast] 起手演出失败', c.id, err); }
+        } else {
+          try { c.onEvent(ev); }
+          catch (err) { console.warn('[heroCast] 事件执行失败', c.id, ev, err); }
+        }
+      }
+      return;
+    }
+    // 大招真腾空：按动作时间轴写高度曲线，由 updateOnFoot 的重力段之后覆盖。
+    // 不用一次性 footVy：普通跳跃撑不住 1.2s 乱挥，会中途落地。
+    if (c.flight && c.started) {
+      const f = c.flight;
+      const t = c.t;
+      if (t >= f.rise && t < f.hold) {
+        const k = (t - f.rise) / Math.max(0.01, f.hold - f.rise);
+        me.ultFlightY = FOOT_GROUND_Y + f.height * k * k * (3 - 2 * k); // smoothstep 起跳
+      } else if (t >= f.hold && t < f.apex) {
+        me.ultFlightY = FOOT_GROUND_Y + f.height;
+      } else if (t >= f.apex && t < f.land) {
+        const k = (t - f.apex) / Math.max(0.01, f.land - f.apex);
+        me.ultFlightY = FOOT_GROUND_Y + f.height * (1 - k); // 直线俯冲，配合终极一击
+      }
+      // f.land 之后不再写：重力段正常接管，角色自然落地。
+    }
+    // onceHold 的动作播完时 CharacterRig 的 finished 事件会把 onceAction 清掉，
+    // 但 hold=true 又刻意不自动回 basePose。旧判断 `!onceAction` 会在这里
+    // 直接销毁 cast 且不 release → 光束类（玲珑6 / 银凛5）永远停在最后一帧。
+    // 只要还是同一段 clip 且 hold 标志在，就继续推进时间轴到 recoverAt 统一收势。
+    const holding = !!c.rig.onceHold && c.rig.currentKey === c.clip;
+    if (!c.rig.onceAction && !holding) {
+      this.#endHeroCast(c, c.rig, { releasePose: false, clearFx: true });
+      me.cast = null;
+      return;
+    }
+    if (c.useAccum) {
+      // 四象剑舞：四刀四段 clip，换段会把 AnimationAction.time 清零；
+      // 这里改用累加时钟，事件帧只按 hitGap 走，不会被换段误判成「动作被打断」。
+      c.t += dt;
+    } else {
+      if (c.rig.currentKey !== c.clip) {
+        this.#endHeroCast(c, c.rig, { releasePose: false, clearFx: true });
+        me.cast = null; return;
+      }
+      const at = actionTime(c.rig);
+      // hold 类动作（圣光裁决 / 星陨箭这类「特效比 clip 长」的招）播到末帧后，
+      // AnimationAction.time 会停在 clip 长度不再前进（clampWhenFinished）。
+      // 旧逻辑每帧 c.t = at → 时间轴冻在末帧，recoverAt 永远到不了，
+      // 观感就是「技能特效早结束了，角色还举着武器」。检测到停在末帧后改用 dt 累加。
+      const clipDur = c.rig.current?.getClip?.()?.duration || 0;
+      const stalledAtEnd = holding && at !== null && clipDur > 0 && at >= clipDur - 0.02;
+      if (at === null || stalledAtEnd) c.t += dt;
+      else if (!holding && at + 0.02 < c.t) {
+        this.#endHeroCast(c, c.rig, { releasePose: false, clearFx: true });
+        me.cast = null; return;
+      } // 动作被 reset，旧事件作废；hold 时动画停在末帧，time 不该倒退
+      else c.t = at;
+    }
+    while (c.next < c.beats.length && c.t >= c.beats[c.next].at) {
+      const ev = c.beats[c.next++];
+      if (ev.clip) {
+        // 第 0 刀在 cast() 里已经 play 过了；后面三刀在这里切到各自短动作。
+        if (!c.useAccum || ev.index > 0) c.rig.play(ev.clip, { once: true, fade: 0.04, hold: c.useAccum });
+        c.clip = ev.clip;
+        if (c.playedClips && !c.playedClips.includes(ev.clip)) c.playedClips.push(ev.clip);
+      }
+      try { c.onEvent(ev); }
+      catch (err) { console.warn('[heroCast] 事件执行失败', c.clip, ev, err); }
+      // 三套角色（剑/弓/杖）共用同一份事件账，探针与调试都能按动画时间核对。
+      const p = c.getOrigin?.();
+      this.lastHeroBeat = {
+        id: c.id, clip: c.clip, index: ev.index, at: ev.at, t: c.t,
+        origin: p ? { x: p.x, y: p.y, z: p.z } : null,
+      };
+    }
+    // 统一收势点：事件全部触发后，到 recoverAt 就释放骨骼姿态。
+    // 特效句柄自然到期即可，这里不硬停短爆点；被取消/死亡走上面的 clearFx 分支。
+    if (c.timeline && !c.ended && c.next >= c.beats.length && c.t >= c.timeline.recoverAt) {
+      this.#endHeroCast(c, c.rig, { fade: 0.12, clearFx: false });
+    }
+    if (c.next >= c.beats.length && (me.castLockT || 0) <= 0) {
+      // castLock 与动画时钟存在半帧误差：收势检查可能差最后一帧没跑到。
+      // 这里必须先补一次 releaseCast，绝不能让 hold 动作被直接丢掉——
+      // 否则动画停在末帧，观感就是「圣光裁决一直卡在举手释放的姿势」。
+      if (!c.ended) this.#endHeroCast(c, c.rig, { fade: 0.12, clearFx: false });
+      me.cast = null;
+    }
+  }
+
+  /**
+   * 治疗演出：被治疗者脚底一层传送门式绿色法阵，身上一层绿色圣光光环 + 上升水环。
+   * 全部用 Effekseer（playAttached 支持实例级染色 + 跟随移动），不是 three.js 粒子点。
+   */
+  #playHealAura(p, opts = {}) {
+    const color = opts.color ?? 0x2bd47a;
+    const life = opts.life ?? 2.6;
+    const follow = (lift) => () => {
+      const x = p?.footPos?.x ?? p?.boat?.pos?.x ?? 0;
+      const z = p?.footPos?.z ?? p?.boat?.pos?.z ?? 0;
+      return { x, y: (p?.footY ?? 0) + lift, z };
+    };
+    const seq = ++this.healFxSeq;
+    // 脚底法阵：1 键换成 00GameDevs 疗光法阵（绿符文+十字），其余情况沿用原法阵。
+    if (this.webVfx && opts.style === 'self') {
+      this.webVfx.spawn('healing', {
+        x: follow(0.05)().x, y: follow(0.05)().y, z: follow(0.05)().z,
+        follow: follow(0.05), ttl: 1.0,
+        options: { color: '#6ff0b8', size: 0.8, density: 0.5, speed: 1.1 },
+      });
+    } else {
+      this.fx?.playAttached(`healCircle_${seq}`, 'fxMagicArea', follow(0.08), {
+        life, scale: 0.7, color, loopEvery: 0.7, pool: 2,
+      });
+    }
+    // 身上光环：金色圣光球素材染绿，挂在胸口高度；再叠一层上升的水环。
+    // 素材是 BOSS 级体量：0.4/0.45 会叠成一片白圈，压到 0.18/0.22 才是贴身绿光。
+    this.fx?.playAttached(`healHalo_${seq}`, 'fxBenediction', follow(1.25), {
+      life, scale: 0.18, color, loopEvery: 0.5, pool: 1,
+    });
+    this.fx?.playAttached(`healRing_${seq}`, 'fxMagic1Water', follow(0.55), {
+      life, scale: 0.22, color, loopEvery: 0.6, pool: 1,
+    });
+    // 2026-12-06：用户选定的药师光圈素材继续用在治疗演出上（保持原色）。
+    // 自疗叠护盾六角阵，群疗叠粒子喷泉；它们都是短命跟随实例，life 到期自动回收。
+    if (opts.style === 'self') {
+      this.fx?.playAttached(`healShield_${seq}`, 'charHozyo3', follow(1.05), {
+        life, scale: 0.16, loopEvery: 0.9, pool: 1,
+      });
+    } else if (opts.style === 'party') {
+      // 2 键/大招全队治疗：森光治愈（绿丝带+叶片）替换原 charCureAura4。
+      // 不走官方 render hook，只当普通场景物体，避免绕过 PostFx 合成器。
+      if (this.webVfx) {
+        this.webVfx.spawn('verdant', {
+          x: follow(1.05)().x, y: follow(1.05)().y, z: follow(1.05)().z,
+          follow: follow(1.05), ttl: Math.min(life, 1.1),
+          options: { size: 0.9, speed: 1 },
+        });
+      } else {
+        this.fx?.playAttached(`healCure4_${seq}`, 'charCureAura4', follow(1.05), {
+          life, scale: 0.12, loopEvery: 0.7, pool: 1,
+        });
+      }
+    }
+    const at = follow(1.35)();
+    this.skillFx?.sparks({
+      x: at.x, y: at.y, z: at.z, color, count: 18, up: 5, spread: 2.4,
+    });
+    this.skillFx?.ringBurst('ice', {
+      x: at.x, z: at.z, radius: 3.5, count: 20, up: 4, ring: true, color,
+    });
+    if (opts.party) {
+      this.skillFx?.shockwave?.('ice', {
+        x: at.x, z: at.z, speed: 16, maxRadius: 4.5, band: true,
+      });
+    }
+  }
+
+  /**
+   * 磐盾「守护号令」的单人演出：脚下金色守护符文 + 身上半球护盾 + 金色火星。
+   * 只复用磐盾专属的 charGuardRune / charShieldDome，不借用药师的绿色治疗层。
+   */
+  #playTankGuardAura(p) {
+    const follow = (lift) => () => ({
+      x: p?.footPos?.x ?? p?.boat?.pos?.x ?? 0,
+      y: (p?.footY ?? 0) + lift,
+      z: p?.footPos?.z ?? p?.boat?.pos?.z ?? 0,
+    });
+    const seq = ++this.healFxSeq;
+    this.fx?.playAttached(`tankGuardRune_${seq}`, 'charGuardRune', follow(0.08), {
+      life: 1.4, scale: 0.3, pool: 1, color: 0xffd166,
+    });
+    this.fx?.playAttached(`tankGuardDome_${seq}`, 'charShieldDome', follow(0.9), {
+      life: 1.4, scale: 0.28, pool: 1, color: 0xffd166,
+    });
+    const at = follow(1.2)();
+    this.skillFx?.sparks({
+      x: at.x, y: at.y, z: at.z, color: 0xffd166, count: 16, up: 5, spread: 2.0,
+    });
+  }
+
+  /**
+   * 磐盾「铁壁」：原地举盾格挡。
+   * 不依赖 BOSS 距离、不结算伤害；无敌 + guard 窗口与术士格挡反击共用同一套判定，
+   * 格挡成功由 #damagePlayer → #onHeroGuardSuccess 记录，并解锁大招条件。
+   */
+  #castGuardSkill(skill, me, rig) {
+    if (!me.alive) return;
+    skill.cdLeft = skill.cd * this.#hexHeroMul(this.myId).cd;
+    rig?.play(skill.clip, { once: true, hold: true });
+    // 与其它技能同一条时间轴：动作播完前锁移动，播完由 #updateHeroCast 收势，
+    // 不会出现「盾还举着人已经走」的滑步。
+    const duration = rig?.current?.getClip?.()?.duration || 1.2;
+    const timeline = buildCastTimeline(skill, duration, 'melee');
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    me.cast = this.#newHeroCast(skill, rig, timeline, {
+      getOrigin: () => {
+        const p = new THREE.Vector3();
+        rig?.getShieldCenter?.(p);
+        return p;
+      },
+      onEvent: () => {},
+    });
+    me.invuln = Math.max(me.invuln || 0, Number(skill.invuln) || 0);
+    me.guardT = Math.max(me.guardT || 0, Number(skill.guard) || 0);
+    me.guardSuccess = false;
+    // 举盾音：金属咬合"咔"（0.31s），和盾击/盾砸的撞击音分开，听得出是"防"不是"打"。
+    audio.play('shield_brace', { gap: 120, vol: 0.5 });
+    this.#sendHeroCast(skill, me, rig, { kind: 'shield', style: 'melee' });
+    this.#playShieldGuard(me, rig, skill);
+    this.opts.onToast?.(`🛡 ${skill.name} · 格挡 ${Number(skill.guard) || 0} 秒`);
+  }
+
+  #playShieldGuard(me, rig, skill) {
+    const guardLife = Math.max(0.5, Number(skill.guard) || 0.8) + 0.3;
+    this.fx?.playAttached(`tankGuard_${me.id}`, 'charShieldDome',
+      () => {
+        const p = new THREE.Vector3();
+        rig?.getShieldCenter?.(p);
+        if (!Number.isFinite(p.x) || p.lengthSq() < 1e-8) {
+          return { x: me.footPos.x, y: me.footY + 1.1, z: me.footPos.z };
+        }
+        return { x: p.x, y: p.y, z: p.z };
+      },
+      { life: guardLife, scale: 0.35, color: skill.fxColor || null });
+    this.skillFx?.sparks({
+      x: me.footPos.x, y: me.footY + 1.1, z: me.footPos.z,
+      color: skill.color, count: 18, up: 4, spread: 1.6,
+    });
+  }
+
+  /**
+   * 玲珑治疗：1 键自疗 / 2 键全队。
+   * 2026-12-05 联机口径：血量以房主权威。客机只把「谁要回多少」报给房主，
+   * 房主改完 players 后由 10Hz party 快照下发 —— 旧版客机各自改血会被快照抹回去，
+   * 表现就是「群疗只有自己回血」。bossBeacon 改为只负责远端演出。
+   */
+  #castHealSkill(skill, me, rig) {
+    if (!me.alive) return;
+    const isTank = skill.id === 'tankCommand';
+    skill.cdLeft = skill.cd * this.#hexHeroMul(this.myId).cd;
+    rig?.play(skill.clip, { once: true });
+    // 磐盾的守护号令走剑盾动作，远端按 sword/melee 复现，不播药师法杖。
+    this.#sendHeroCast(skill, me, rig, isTank
+      ? { kind: 'sword', style: 'melee' }
+      : { kind: 'staff', style: 'heal' });
+    const duration = rig?.current?.getClip?.()?.duration || 1.8;
+    const timeline = buildCastTimeline(skill, duration, 'heal');
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    const applyHeal = () => {
+      const amount = skill.heal || 40;
+      const color = skill.fxColor || 0x6ff0b8;
+      const targets = [...this.players.values()]
+        .filter((p) => p?.boat && p.alive && (skill.party || p.id === this.myId));
+      // 究极大招蓄能：群疗救到残血队友开一个 3s 窗口；累计治疗只算自己实际回的血，
+      // 这样单人/联机两端条件一致，不依赖房主快照。
+      const healerUlt = this.heroUlt?.trigger === 'healer' ? this.heroUlt : null;
+      if (healerUlt && skill.id === 'partyHeal'
+        && targets.some((t) => t.hp / (t.maxHp || PLAYER_MAX_HP) <= 0.35)) {
+        me.ultHealWindow = healerUlt.healWindow || 3;
+      }
+      // 自己（任何端）与房主代算的 AI / 真人：本地就是权威，立刻结算 + 出特效
+      for (const p of targets) {
+        if (!this.isHost && p.id !== this.myId) continue;
+        const before = p.hp;
+        const maxHp = p.maxHp || PLAYER_MAX_HP;
+        p.hp = Math.min(maxHp, p.hp + amount);
+        this.#recordHeal(me.id, p.hp - before);
+        if (this.isHost && !isTank) this.realm?.heal(p.id,p.hp-before);
+        if (!isTank && me.id !== p.id && before <= maxHp * 0.35 && p.hp > before) this.#rewardParty('rescue', me.id);
+        // 过量治疗转护盾：满血后溢出的部分挂成绿色护盾（上限 30% 最大生命）。
+        const overheal = Math.max(0, amount - (p.hp - before));
+        if (overheal > 0) this.#grantShield(p, overheal);
+        if (healerUlt && p.id === this.myId && p.hp > before) {
+          me.ultHealTotal = (me.ultHealTotal || 0) + (p.hp - before);
+        }
+        if (p.hp > before) {
+          if (isTank) {
+            this.#playTankGuardAura(p);
+          } else {
+            this.#playHealAura(p, {
+              color: 0x2bd47a, party: !!skill.party,
+              style: skill.party ? 'party' : 'self',
+            });
+          }
+        }
+        this.#playBeaconFx(p.boat);
+      }
+      // 群疗：药师杖尖 → 每个队友的绿色治疗光柱。
+      // 磐盾守护号令不拉绿线，改由每人脚下的金色符文阵表现。
+      if (skill.party && !isTank) this.#spawnHealLinks(this.myId, 0.5);
+      if (!this.isHost && !this.solo) {
+        // 客机：请求房主按名单加血（含自己），房主快照回传后全员生效
+        this.net?.send({
+          t: 'bossHeal', stage:this.stage, id: this.myId, hp: Math.round(me.hp),
+          heal: amount, ids: targets.map((p) => p.id), src: 'heroHeal',
+        });
+      } else if (!this.solo) {
+        // 房主：只让其他真人补一份演出（本地已经改完权威血量）
+        const ids = targets
+          .filter((p) => p && !p.ai && p.id !== this.myId && p.boat)
+          .map((p) => p.id);
+        if (ids.length) {
+          this.net?.send({
+            t: 'bossBeacon', by: this.myId, heal: amount, revive: 0,
+            ids, src: 'healer', fxOnly: 1, health: this.#healedHealth(ids),
+          });
+        }
+      }
+      audio.play('respawn', { gap: 200 });
+      this.opts.onToast?.(isTank
+        ? `🛡 ${skill.name}：全队 +${amount} HP`
+        : (skill.party
+          ? `💚 群体治愈：全队 +${amount} HP`
+          : `💚 回春术：+${amount} HP`));
+      this.lastHeroFx = {
+        id: skill.id, clip: skill.clip, type: 'heal', heal: amount,
+        me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+      };
+    };
+    me.cast = this.#newHeroCast(skill, rig, timeline, {
+      getOrigin: () => {
+        const p = new THREE.Vector3();
+        if (isTank) rig?.getShieldCenter?.(p);
+        else rig?.getStaffTip?.(p);
+        return p;
+      },
+      onEvent: () => applyHeal(),
+    });
+  }
+
+  /** 玲珑大招：杖尖圣光光束直击 BOSS，命中时结算高伤。 */
+  #castStaffBeamSkill(skill, me, rig, boss) {
+    skill.cdLeft = skill.cd * this.#hexHeroMul(this.myId).cd;
+    if (skill.invuln) me.invuln = Math.max(me.invuln || 0, skill.invuln);
+    const aim = Math.atan2(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z);
+    this.#faceBossForAttack(me, rig, boss);
+    // 光束比 clip 长：hold 到 timeline.recoverAt 再统一 releaseCast，
+    // 否则动作 1.08s 就回 base，光束还要飞 0.37s，观感就是「杖自己发光」。
+    rig.play(skill.clip, { once: true, hold: true });
+    rig.root?.updateWorldMatrix(true, true);
+    // 杖系光束起手：木杖挥起的一声（0.31s），后面光束自己还有能量音。
+    audio.play('staff_sweep', { gap: 120, vol: 0.42 });
+    this.#sendHeroCast(skill, me, rig, {
+      kind: 'staff', style: 'beam', dx: Math.sin(aim), dz: Math.cos(aim),
+      dist: Math.hypot(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z),
+      // 圣光裁决的三层附层特效（杖尖祝福 / 命中圣光 / 地面法阵）以前只在
+      // 施法者本机播，远端只看到一根光柱 —— 一起下发按事件帧重建。
+      // 第 4 项是技能自己的命中特效（玲珑大招 = T1_Blow3 金色圣光爆发）。
+      fxExtras: ['fxBenediction', 'fxHoly1', 'fxMagicArea', skill.hitFx || ''],
+    });
+
+    const duration = rig?.current?.getClip?.()?.duration || 1.8;
+    const timeline = buildCastTimeline(skill, duration, 'beam');
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    // 起手先蓄力（杖尖亮 0.35s），蓄满的事件帧才射出光束并结算，跟抬手动作对得上。
+    const chargeAt = new THREE.Vector3();
+    rig.getStaffTip(chargeAt);
+    this.skillFx.charge('holy', { x: chargeAt.x, y: chargeAt.y, z: chargeAt.z, duration: 0.35, radius: 2.2 });
+    const fireBeam = () => {
+      if (!me.alive || boss.dead) return;
+      const origin = new THREE.Vector3();
+      rig.getStaffTip(origin);
+      const hitAt = { x: boss.pos.x, y: 1.8, z: boss.pos.z };
+      // 6 键圣光裁决：日轮辉柱作为光束外层，端点每帧跟杖尖 / BOSS 走。
+      // 原 charHozyo5 杖尖爆点替换；程序化光束本体保留，保证命中读得清。
+      if (this.webVfx) {
+        this.webVfx.spawn('halo', {
+          x: origin.x, y: origin.y, z: origin.z, ttl: 1.1,
+          endpoints: () => {
+            const tip = new THREE.Vector3();
+            rig?.getStaffTip?.(tip);
+            if (tip.lengthSq() < 0.01) tip.copy(origin);
+            return {
+              from: { x: tip.x, y: tip.y, z: tip.z },
+              to: { x: boss.pos.x, y: 1.8, z: boss.pos.z },
+            };
+          },
+          options: { color: '#6ff0b8', size: 1.0, density: 0.5 },
+        });
+      } else {
+        this.#trackCastFx(me.cast, this.fx.play(skill.fx, origin.x, origin.y, origin.z, skill.fxScale ?? 0.5));
+      }
+      // 玲珑大招：杖尖两层圣光 + 命中点地面法阵，和前两位角色的「多段特效」同口径
+      this.#trackCastFx(me.cast, this.fx.play('fxBenediction', origin.x, origin.y, origin.z, 0.7));
+      this.#trackCastFx(me.cast, this.fx.play('fxHoly1', hitAt.x, hitAt.y, hitAt.z, 0.9));
+      this.#trackCastFx(me.cast, this.fx.play('fxMagicArea', hitAt.x, 0.1, hitAt.z, 1.1));
+      if (skill.hitFx) this.#trackCastFx(me.cast, this.fx.play(skill.hitFx, hitAt.x, hitAt.y, hitAt.z, skill.hitFxScale ?? 1.2));
+      this.skillFx.sparks({
+        x: origin.x, y: origin.y, z: origin.z, color: 0x6ff0b8, count: 24, up: 6, spread: 3,
+      });
+      this.arrowFx.beam({
+        from: { x: origin.x, y: origin.y, z: origin.z },
+        to: hitAt,
+        color: skill.beam.color, duration: skill.beam.duration, width: skill.beam.width,
+      });
+      // 圣光裁决：光束命中即挂虚弱（和 3 键同源，时长更长）。
+      if (skill.weaken) {
+        this.bossStatus.vulnerable = Math.max(this.bossStatus.vulnerable || 0, skill.weaken);
+      }
+      this.#dealHeroDamage(skill.dmg, {
+        pos: { x: boss.pos.x, z: boss.pos.z }, owner: this.myId, stagger: 20,
+        // 圣光裁决的虚弱窗口也要走房主权威，否则客机放的裁决只有自己能看到破甲。
+        status: skill.weaken ? { vulnerable: skill.weaken } : null,
+      });
+      // 光束顺带清扫 BOSS 身边的小怪（60% 伤害）
+      this.#damageMinionsAt(boss.pos.x, boss.pos.z, 3.5, skill.dmg * 0.6);
+      // 法杖光束命中帧（不走 #fireMeleeBeat）：圣光裁决是强档冲击。
+      const impact = this.#heroImpact(skill, me);
+      if (impact) {
+        this.hitStop = Math.max(this.hitStop, impact.stop);
+        this.#fireImpact(impact.strength, {
+          x: boss.pos.x, y: (boss.def?.height || 7) * 0.5, z: boss.pos.z,
+        });
+      }
+      this.lastHeroFx = {
+        id: skill.id, clip: skill.clip, type: 'beam',
+        origin: { x: origin.x, y: origin.y, z: origin.z },
+        staffAtCast: { x: origin.x, y: origin.y, z: origin.z },
+        hit: hitAt, invuln: skill.invuln || 0,
+        boss: { x: boss.pos.x, z: boss.pos.z },
+        me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+      };
+    };
+    me.cast = this.#newHeroCast(skill, rig, timeline, {
+      getOrigin: () => { const p = new THREE.Vector3(); rig?.getStaffTip(p); return p; },
+      onEvent: fireBeam,
+    });
+  }
+
+  /** 多段斩的后续刀：延时兑现伤害，避免一瞬间把所有伤害打完。 */
+  #scheduleHeroHit(delay, dmg, boss, me, stagger, staff = false) {
+    if (!this._heroHits) this._heroHits = [];
+    this._heroHits.push({ t: delay, dmg, boss, me, stagger, staff });
+  }
+
+  /** 由 BossMode.update 每帧推进多段命中队列。 */
+  #updateHeroHits(dt) {
+    if (!this._heroHits?.length) return;
+    for (let i = this._heroHits.length - 1; i >= 0; i--) {
+      const h = this._heroHits[i];
+      h.t -= dt;
+      if (h.t > 0) continue;
+      this._heroHits.splice(i, 1);
+      if (h.boss?.dead || !h.me?.alive) continue;
+      this.#dealHeroDamage(h.dmg, { pos: { x: h.boss.pos.x, z: h.boss.pos.z }, owner: this.myId, stagger: h.stagger });
+      // 多段命中同样清扫 BOSS 身边的小怪（60% 伤害）
+      this.#damageMinionsAt(h.boss.pos.x, h.boss.pos.z, 4, h.dmg * 0.6);
+      if (h.staff) {
+        // 玲珑命中：翠绿爆裂 + 圣光粒子 + 冰绿冲击环。
+        this.fx.play('fxHoly1', h.boss.pos.x, 1.8, h.boss.pos.z, 0.55);
+        this.skillFx.sparks({
+          x: h.boss.pos.x, y: 1.8, z: h.boss.pos.z, color: 0x6ff0b8, count: 26, up: 7, spread: 3,
+        });
+        this.skillFx.shockwave('ice', { x: h.boss.pos.x, z: h.boss.pos.z, speed: 24, maxRadius: 6 });
+      } else {
+        this.fx.play('fxIceShards', h.boss.pos.x, 1.8, h.boss.pos.z, 0.3);
+      }
+    }
+  }
+
+  /**
+   * 男角色弓箭技能：先用 Bow Notch 动作把身体拨向 BOSS，再从弓弦取起点，
+   * 生成 ArrowFx 飞行体（或大招光束），箭抵达时才结算伤害与命中特效。
+   * 物理口径：起点=释放瞬间弓弦世界坐标，终点=BOSS 世界坐标，全程直线插值不偏航。
+   */
+  #castBowSkill(skill, me, rig, boss) {
+    // 只有明确带 leap 的招（星陨箭）才起跳；之前六键全跳，用户明确要求取消。
+    if (skill.leap && me.footY <= FOOT_GROUND_Y + 0.02 && me.footJumpCd <= 0) {
+      me.footVy = FOOT_JUMP_VY * this.#hexHeroMul(this.myId).jump;
+      me.footJumpCd = 0.7;
+      audio.play('foot_jump', { gap: 120, vol: 0.4 });
+    }
+    if (skill.invuln) me.invuln = Math.max(me.invuln || 0, skill.invuln);
+
+    // 起手完整正对 BOSS（和剑系/普攻同一口径），再取弓弦世界坐标 —— 箭从弓上射出。
+    const aim = Math.atan2(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z);
+    this.#faceBossForAttack(me, rig, boss);
+    // 星陨箭的光束长于拉弓 clip：hold 到 timeline.recoverAt 再 releaseCast。
+    rig.play(skill.clip, { once: true, hold: !!skill.beam });
+    // 拉弦：木弓受力 + 弦张力（0.44s）。起手就响，听感是"在攒这一箭"。
+    audio.play('bow_draw', { gap: 120, vol: 0.42 });
+    rig.root.updateWorldMatrix(true, true);
+    this.#sendHeroCast(skill, me, rig, {
+      kind: 'bow', style: skill.beam ? 'beam' : 'bow',
+      dx: Math.sin(aim), dz: Math.cos(aim),
+      dist: Math.hypot(boss.pos.x - me.footPos.x, boss.pos.z - me.footPos.z),
+    });
+
+    const duration = rig?.current?.getClip?.()?.duration || 1.8;
+    const timeline = buildCastTimeline(skill, duration, skill.beam ? 'beam' : 'bow');
+    me.castLockT = Math.max(me.castLockT || 0, timeline.moveLock);
+    if (skill.beam || skill.id === 'pierceShot') {
+      const tip = new THREE.Vector3();
+      rig.getBowString(tip);
+      this.skillFx.charge(skill.beam ? 'holy' : 'ice', { ...tip, duration: timeline.beats[0].at, radius: skill.beam ? 2.2 : 1.1 });
+    }
+    // 拉弓动作到位（事件帧）才离弦，箭/光束从「那一刻的弓弦」发出。
+    const shoot = () => {
+    if (!me.alive || boss.dead) return;
+    // 离弦：一声短促的"嘣"（0.18s），和拉弦是同一次动作的两半。
+    audio.play('bow_release', { gap: 90, vol: 0.5 });
+    const origin = new THREE.Vector3();
+    rig.getBowString(origin);
+    const hitAt = { x: boss.pos.x, y: 1.8, z: boss.pos.z };
+    const handAt = new THREE.Vector3();
+    (rig.root.getObjectByName('L_Hand') || rig.root.getObjectByName('mixamorigLeftHand'))?.getWorldPosition(handAt);
+
+    const sourceCast = me.cast;
+    const applyHit = () => {
+      if (boss !== this.boss || boss.dead || boss.airborne || this.prefixInvulnT > 0) return;
+      this.#trackCastFx(sourceCast, this.fx.play(skill.hitFx, hitAt.x, hitAt.y, hitAt.z, skill.hitFxScale ?? 0.45));
+      this.skillFx.sparks({ x: hitAt.x, y: hitAt.y, z: hitAt.z, color: skill.color, count: 18 });
+      // 控制状态必须随伤害一起走 bossHit → 房主权威链，否则客机射出的冰箭/毒箭
+      // 只在自己机器上改了 bossStatus，房主的 10Hz bossState 根本不知道，
+      // 表现就是「射冰箭的人看得到冰封，其他客户端 BOSS 活蹦乱跳」（2026-12-06 反馈）。
+      const hero = this.#hexHeroMul(this.myId);
+      const freezeDur = skill.freeze ? skill.freeze + hero.statusDur : 0;
+      const poisonDur = skill.dotTime ? skill.dotTime + hero.statusDur : 0;
+      const dotDps = (skill.dotDps || 0) * hero.dotDps;
+      const hitStatus = {};
+      if (skill.freeze) {
+        hitStatus.freeze = freezeDur;
+        hitStatus.frozen = freezeDur;
+        hitStatus.root = freezeDur;
+        hitStatus.silence = freezeDur;
+      }
+      if (skill.dotDps) hitStatus.poison = poisonDur;
+      this.#dealHeroDamage(skill.dmg, {
+        pos: { x: boss.pos.x, z: boss.pos.z }, owner: this.myId, stagger: 10,
+        status: Object.keys(hitStatus).length ? hitStatus : null,
+      });
+      // 箭矢/冰箭落点顺带清扫小怪（60% 伤害）
+      this.#damageMinionsAt(boss.pos.x, boss.pos.z, 3, skill.dmg * 0.6);
+      // 弓箭命中帧走独立 applyHit（不经过 #fireMeleeBeat），冲击在这里补上。
+      const impact = this.#heroImpact(skill, me);
+      if (impact) {
+        this.hitStop = Math.max(this.hitStop, impact.stop);
+        this.#fireImpact(impact.strength, {
+          x: boss.pos.x, y: (boss.def?.height || 7) * 0.5, z: boss.pos.z,
+        });
+      }
+      // 冰箭：命中把 BOSS 冻进冰壳。定身/沉默走 bossStatus（每帧下发 Boss.status），
+      // 冰壳由 Boss.freeze 自己管，另加一根 three.js 冰柱强化"被冰封"的读感。
+      if (skill.freeze) {
+        this.boss.freeze(freezeDur);
+        this.bossStatus.root = Math.max(this.bossStatus.root || 0, freezeDur);
+        this.bossStatus.silence = Math.max(this.bossStatus.silence || 0, freezeDur);
+        this.bossStatus.frozen = Math.max(this.bossStatus.frozen || 0, freezeDur);
+        this.skillFx.pillar('ice', {
+          x: boss.pos.x, z: boss.pos.z, radius: 3.2,
+          height: (boss.def?.height || 7) * 1.15, duration: freezeDur,
+        });
+      }
+      // 毒箭：DoT + 毒池 + BOSS 身上附着紫雾（DoT 结算在 #updateFootFx 里逐帧推进）。
+      if (skill.dotDps) {
+        this.dots.push({
+          x: boss.pos.x, z: boss.pos.z,
+          dps: dotDps, left: poisonDur, tick: 0.5,
+        });
+        this.bossStatus.poison = Math.max(this.bossStatus.poison || 0, poisonDur);
+        if (skill.poisonPool) {
+          this.arrowFx.poisonPool({ x: boss.pos.x, z: boss.pos.z, radius: 2.6, duration: poisonDur });
+          // playAttached 的 follow 每帧跟 BOSS 走，避免毒雾留在原地。
+          this.fx.playAttached('bossPoison', 'fxMagicDark',
+            () => ({ x: boss.pos.x, y: 1.6, z: boss.pos.z }),
+            { life: poisonDur, loop: true, scale: 0.42, color: skill.color });
+        }
+      }
+    };
+
+    if (skill.beam) {
+      // 大招：光束瞬发，立刻结算（光束是持续命中演出，不做飞行延迟）。
+      // 不再在弓弦处播 fxSwordSacred「天罚圣剑」—— 它是覆盖半屏的大字亮特效，
+      // 和 ArrowFx 光柱叠加会把整屏刷白、角色和 BOSS 都看不清。
+      // 华丽感交给 ArrowFx 光柱+流动光点+命中冲击；起手只用小规模蓄力粒子。
+      // 星陨箭的 M_Sylph15 以前被旧注释挡掉，远端却会在弓弦播 → 本机也补上，倍率走技能配置。
+      if (skill.fx) this.#trackCastFx(me.cast, this.fx.play(skill.fx, origin.x, origin.y, origin.z, skill.fxScale ?? 0.5));
+      this.arrowFx.beam({
+        from: { x: origin.x, y: origin.y, z: origin.z },
+        to: hitAt,
+        color: skill.beam.color, duration: skill.beam.duration, width: skill.beam.width,
+      });
+      applyHit();
+    } else {
+      // 箭矢：起手特效在弓弦，命中特效与伤害延迟到箭抵达。
+      this.#trackCastFx(me.cast, this.fx.play(skill.fx, origin.x, origin.y, origin.z, skill.fxScale ?? 0.35));
+      this.arrowFx.shoot({
+        from: { x: origin.x, y: origin.y, z: origin.z },
+        to: hitAt,
+        color: skill.arrow.color,
+        variant: skill.arrow.variant,
+        onHit: applyHit,
+      });
+    }
+
+    // 探针核对：origin=释放瞬间弓弦坐标；hit=BOSS 世界坐标；箭矢飞行参数。
+    this.lastHeroFx = {
+      id: skill.id, clip: skill.clip, type: skill.type,
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      bowAtCast: { x: origin.x, y: origin.y, z: origin.z },
+      handAtCast: { x: handAt.x, y: handAt.y, z: handAt.z },
+      hit: hitAt, boss: { x: boss.pos.x, z: boss.pos.z },
+      invuln: skill.invuln || 0, jump: me.footVy > 0,
+      arrow: skill.arrow ? { ...skill.arrow } : null,
+      beam: skill.beam ? { ...skill.beam } : null,
+      dotDps: skill.dotDps || 0,
+      me: { x: me.footPos.x, y: me.footY, z: me.footPos.z, heading: me.footHeading },
+      flight: this.arrowFx.arrows.length,
+    };
+    };
+    me.cast = this.#newHeroCast(skill, rig, timeline, {
+      getOrigin: () => { const p = new THREE.Vector3(); rig?.getBowString(p); return p; },
+      onEvent: shoot,
+    });
+  }
+
   #updateWeapons(dt) {
     const boat = this.localBoat;
     const me = this.players.get(this.myId);
     if (!boat) return;
+    // 下车近战：船体耐久耗尽后主炮停用，人物独立行动。
+    if (me?.onFoot) { this.#updateOnFoot(dt, me); return; }
     // 上船 / 换艇后自动切换专属主炮
     if (this.weapons.def?.id !== boat.def?.id) this.weapons.setBoat(boat.def);
     const alive = !!me?.alive;
@@ -1626,8 +5189,10 @@ export class BossMode {
   #updateFormationZones(dt) {
     const arena = this.arena;
     if (!arena) return;
-    // 海草半隐身：所有客户端都按同一份 kelpZones 平滑透明度（纯表现，不结算伤害）
-    if (arena.kelpZones?.length) {
+    // 海草半隐身：阵型海草 + 主题布景海草都算；所有客户端共用同一份判定区，
+    // 只做表现/减速，不在这里结算伤害。
+    const kelpZones = this.#allKelpZones();
+    if (kelpZones.length) {
       for (const p of this.players.values()) {
         const want = (p.alive && this.#inKelp(p.boat)) ? 1 : 0;
         p.kelpMix = (p.kelpMix ?? 0) + (want - (p.kelpMix ?? 0)) * Math.min(1, dt * 7);
@@ -1638,7 +5203,7 @@ export class BossMode {
     const me = this.players.get(this.myId);
     let terrain = 1;
     if (boat && me?.alive) {
-      for (const z of arena.kelpZones || []) {
+      for (const z of kelpZones) {
         if (Math.hypot(boat.pos.x - z.x, boat.pos.z - z.z) > z.r) continue;
         // 海草拖速：直接阻尼速度，比扣血更温和，也给"躲进草里"留出代价
         const damp = Math.max(0, 1 - 1.35 * dt);
@@ -1656,7 +5221,7 @@ export class BossMode {
       }
     }
     if (this.boss && !this.boss.dead) {
-      for (const z of arena.kelpZones || []) {
+      for (const z of kelpZones) {
         if (Math.hypot(this.boss.pos.x - z.x, this.boss.pos.z - z.z) > z.r * 1.15) continue;
         terrain = Math.min(terrain, 0.75);
       }
@@ -1680,9 +5245,34 @@ export class BossMode {
     if (anchorDown && !this._anchorKeyHeld) this.useTimeAnchor();
     this._anchorKeyHeld = anchorDown;
     for (const p of this.players.values()) {
+      // 艇毁：爆闪盖住消失那一下，远端船也一起收掉（不只本地玩家）。
+      if (p.boatHideT > 0) {
+        p.boatHideT -= dt;
+        if (p.boatHideT <= 0) p.boat.setVisible?.(false);
+      }
       if (p.invuln > 0) p.invuln = Math.max(0, p.invuln - dt);
+      if (p.teamUltPrepT > 0) p.teamUltPrepT = Math.max(0, p.teamUltPrepT - dt);
+      if (p.perfectDodgeT > 0) p.perfectDodgeT = Math.max(0, p.perfectDodgeT - dt);
       if (p.weaponLock > 0) p.weaponLock = Math.max(0, p.weaponLock - dt);
       if (p.spikeCd > 0) p.spikeCd = Math.max(0, p.spikeCd - dt);
+      // 格挡窗口 / 药师护盾计时：护盾 8 秒后按 2 秒线性衰减。
+      if (p.guardT > 0) p.guardT = Math.max(0, p.guardT - dt);
+      if (p.shield > 0) {
+        if (p.shieldT > 0) p.shieldT = Math.max(0, p.shieldT - dt);
+        else {
+          const maxShield = PLAYER_MAX_HP * 0.3;
+          p.shield = Math.max(0, p.shield - (maxShield / 2) * dt);
+        }
+      }
+      // 绿色护盾罩：所有端都按护盾值自动出现/消失（不依赖治疗消息到达时机）。
+      // 角色阵亡/沉船时也收起，避免护罩挂在尸体上。
+      const shieldOn = p.alive && p.shield > 0.5;
+      if (shieldOn !== !!p.shieldAura) {
+        p.shieldAura = shieldOn;
+        if (shieldOn) this.#playShieldAura(p);
+        else this.#stopShieldAura(p);
+      }
+      this.heroShields.get(p.id)?.update(dt);
       // 机制卡 / 流派核心的计时器
       const hb = this.hexBuffs.get(p.id);
       if (hb) {
@@ -1756,6 +5346,72 @@ export class BossMode {
   }
 
   /**
+   * 下车角色的受击演出：只做表现，不扣血。
+   * - 非施法锁定期间播现有 hit 骨骼动作（联机通过 bossFootState.fp 同步给别人）
+   * - 轻微击退 0.35m，不锁移动、不打断技能
+   * - 本机额外给屏幕红闪、抖屏、受击音
+   */
+  #playFootHitReaction(p, { awayFrom = null, knockback = true, amount = 0 } = {}) {
+    const rig = this.charRigs.get(p.id);
+    const casting = (p.castLockT || 0) > 0 || !!p.remoteCast;
+    // 轻伤害（≤12）用 Blender 新做的 hitLight：只后仰偏头，不再每次都全身重击。
+    // fp 状态同步会把 rig.currentKey 带给其他玩家，无需新增网络消息。
+    const hitKey = amount > 0 && amount <= 12 ? 'hitLight' : 'hit';
+    if (rig?.loaded && !casting && rig.currentKey !== hitKey) {
+      rig.play(hitKey, { once: true, fade: 0.06 });
+    }
+    if (knockback && awayFrom && p.footPos) {
+      const dx = p.footPos.x - awayFrom.x;
+      const dz = p.footPos.z - awayFrom.z;
+      const len = Math.hypot(dx, dz) || 1;
+      // 只做视觉退让；下一帧 #updateOnFoot 会按场地边界与障碍重新钳制。
+      p.footPos.x += (dx / len) * 0.35;
+      p.footPos.z += (dz / len) * 0.35;
+    }
+    if (p.id === this.myId) {
+      this.hurtFlash = Math.max(this.hurtFlash, 0.45);
+      this.#shakeCamera(0.26);
+      audio.play('player_hit', { gap: 180 });
+      this.#maybeHurtVoice();
+    }
+  }
+
+  /**
+   * C 版受击语音（只有自己听得到）：12% 概率触发，三档递进。
+   *   2 秒内第 2 次 → 档 2；3 秒内第 3 次及以上 → 档 3；否则档 1（单次被击退）。
+   * 900ms 的 gap 是防刷屏的下限：连续挨打时宁可少喊，也不能变成喘气人声循环。
+   */
+  #maybeHurtVoice() {
+    const now = performance.now();
+    const marks = (this.hurtVoiceMarks || []).filter((t) => now - t < 3000);
+    marks.push(now);
+    this.hurtVoiceMarks = marks;
+    if (now - (this.hurtVoiceAt || 0) < 900) return;
+    if (Math.random() >= 0.12) return;
+    const char = this.charRigs.get(this.myId)?.def?.id || '';
+    if (!VOICE_CHARS.has(char)) return;
+    const within2 = marks.filter((t) => now - t < 2000).length;
+    const tier = marks.length >= 3 ? 3 : within2 >= 2 ? 2 : 1;
+    this.hurtVoiceAt = now;
+    audio.play(`voice_${char}_hurt_${tier}`, { gap: 0, vol: 0.6 });
+  }
+
+  /**
+   * 机制伤害的弱反馈：轻抖 + 低频闷响 + 屏幕边缘脉冲。
+   * 和普通受击的“红闪 + 重音 + 失控”区分开，不锁操作、不打断技能。
+   */
+  #playMechHitFeedback(source = '') {
+    this.mechPulse = Math.max(this.mechPulse || 0, 0.6);
+    this.#shakeCamera(0.14);
+    let sfx = 'boss_control_hit';
+    if (/雷|电/.test(source)) sfx = 'boss_thunder';
+    else if (/血/.test(source)) sfx = 'boss_blood';
+    else if (/火|熔岩|灼|圣阳/.test(source)) sfx = 'boss_fire';
+    else if (/禁言|圣光/.test(source)) sfx = 'boss_magic';
+    audio.play(sfx, { gap: 340, vol: 0.35 });
+  }
+
+  /**
    * 统一扣血入口。
    * @param {object} [opts.source] 伤害来源标签（如「🔥 喷火吐息」「⚡ 落雷」），
    *   用于阵亡界面与结算里的承伤统计；不传就记成“未知来源”。
@@ -1764,10 +5420,61 @@ export class BossMode {
    */
   #damagePlayer(id, amount, {
     awayFrom = null, knockback = true, source = null, hp = false,
-    quiet = false, hitKind = null, exact = false,
+    quiet = false, hitKind = null, exact = false, mech = false,
   } = {}) {
     const p = this.players.get(id);
-    if (!p || !p.alive || p.invuln > 0) return 0;
+    if (!p || !p.alive || p.teamUltPrepT > 0) return 0;
+    if (p.invuln > 0) {
+      // 术士格挡：0.4s 窗口内吃到的真实攻击算格挡成功（DOT/机制 tick 不算）。
+      if (p.guardT > 0 && !p.guardSuccess && !quiet && !mech) {
+        p.guardSuccess = true;
+        this.#onHeroGuardSuccess(p);
+      }
+      return 0;
+    }
+    // 受击打断救援读条：读条期间挨打就前功尽弃
+    if (!quiet && id === this.myId) this.rescueHold = null;
+    // 多人分摊（2026-12-13）：8m 内每多一名存活玩家，这一下每人少挨 18%，
+    // 最低 55%。只对船上结算生效（下车本来就不掉血），单人局完全不受影响。
+    if (!quiet && !mech && amount > 0 && !p.onFoot && p.boat) {
+      let near = 1;
+      for (const q of this.players.values()) {
+        if (q.id === p.id || !q.alive || q.onFoot || !q.boat) continue;
+        const dx = q.boat.pos.x - p.boat.pos.x;
+        const dz = q.boat.pos.z - p.boat.pos.z;
+        if (dx * dx + dz * dz <= 64) near++;
+      }
+      if (near > 1) amount *= Math.max(0.55, 1 - 0.18 * (near - 1));
+    }
+    // 机制伤害的专属反馈：轻抖 + 低频闷响 + 边缘脉冲，不锁操作、不打断技能。
+    // quiet 的机制 tick 也能收到这一层，和普通受击的“红闪 + 重音”区分开。
+    if (mech && id === this.myId) this.#playMechHitFeedback(source);
+    // 分级顿帧：普通命中不停；重击 0.08s；冲锋撞人 / 击倒 0.14s。
+    // 只压世界 dt（Game.#frame 读 hitStop），输入与 UI 不受影响。
+    if (!quiet && id === this.myId) {
+      const heavy = hitKind === 'charge' || hitKind === 'knockdown'
+        || /冲锋|撞|击倒|碾压/.test(source || '');
+      const stop = heavy ? 0.14 : (amount >= 18 ? 0.08 : 0);
+      if (stop > 0) this.hitStop = Math.max(this.hitStop, stop);
+    }
+    // 艇毁下车后的角色战：血条不扣、不会死亡，但保留完整受击演出
+    // （骨骼受击动作 / 轻微击退 / 屏幕红闪 / 抖屏 / 受击音）。
+    // 返回 0 是给调用方的伤害口径：BOSS 吸血、承伤统计、减速等仍按「未造成伤害」处理。
+    if (p.onFoot) {
+      // 药师护盾优先挡受击：盾吸收这一下时不播受击骨骼、不打断大招的 4 秒无伤条件。
+      if (!quiet && amount > 0 && p.shield > 0) {
+        const rest = this.#absorbShield(p, amount);
+        if (rest <= 0) {
+          if (id === this.myId) audio.play('shield_break', { gap: 200 });
+          return 0;
+        }
+        amount = rest;
+      }
+      // 究极大招「4s 未受击」条件：下车不掉血，但受击演出照样算打断。
+      p.ultNoHitT = 0;
+      if (!quiet) this.#playFootHitReaction(p, { awayFrom, knockback, amount });
+      return 0;
+    }
     if (p.boat.shieldTimer > 0) {
       if (id === this.myId) audio.play('shield_break');
       return 0;
@@ -1777,19 +5484,60 @@ export class BossMode {
     const remoteSide = !this.isHost && !this.solo;
     // 海草半隐身：藏进草丛承伤 -12%（和断锁定一起构成"躲草"的收益）
     const hideMul = this.#inKelp(p.boat) ? 0.88 : 1;
-    const dmg = exact ? Math.max(0, amount) : Math.max(0, amount) * this.#hexTakenMul(id) * hideMul;
+    let dmg = exact ? Math.max(0, amount) : Math.max(0, amount) * this.#hexTakenMul(id) * hideMul;
+    // 雷狱磁场的「感电」：雷系伤害 +30%（房主已结算的 exact 值不再二次放大）
+    if (!exact && dmg > 0 && (p.shockT || 0) > 0
+      && (hitKind === 'shock' || /雷|电/.test(source || ''))) {
+      dmg *= 1.3;
+    }
     const hb = this.hexBuffs.get(id);
-    // 铁壁·反伤：把 20% 承伤打回 BOSS（核心效果，全队共享）
-    if (dmg > 0 && !exact && this.hexMods.reflectPct > 0 && this.boss && !this.boss.dead) {
-      this.#dealBossDamage(dmg * this.hexMods.reflectPct, { pos: { x: p.boat.pos.x, z: p.boat.pos.z } });
+    // 战备口粮（已改）：被核心机制伤害 -30%
+    if (mech && dmg > 0 && !exact && hb?.mechTakenMul) dmg *= hb.mechTakenMul;
+    // 药师护盾（若在船上）：优先吸收最终伤害，盾没破就不继续扣船体/血量。
+    if (!exact && dmg > 0 && p.shield > 0) {
+      dmg = this.#absorbShield(p, dmg);
+      if (dmg <= 0) return 0;
+    }
+    // 铁壁·反伤（已改）：每累计受到 5 次伤害，对 BOSS 打一发 150 固定伤害
+    if (dmg > 0 && !exact && this.hexMods.reflectEvery > 0 && hb
+      && this.boss && !this.boss.dead) {
+      hb.reflectHits = (hb.reflectHits || 0) + 1;
+      if (hb.reflectHits >= this.hexMods.reflectEvery) {
+        hb.reflectHits -= this.hexMods.reflectEvery;
+        this.#dealBossDamage(this.hexMods.reflectFlat || 150,
+          { pos: { x: p.boat.pos.x, z: p.boat.pos.z } });
+        if (id === this.myId) this.fx.play('fxArcBolt', p.boat.pos.x, 1.5, p.boat.pos.z, 0.5);
+      }
+    }
+    // 雷击导引（已改）：被核心机制伤害时，向 BOSS 回放一道电弧
+    if (mech && dmg > 0 && !exact && hb?.shockFeedback && this.boss && !this.boss.dead) {
+      this.#dealBossDamage(hb.shockFeedback, { pos: { x: p.boat.pos.x, z: p.boat.pos.z } });
+      if (id === this.myId) this.fx.play('fxArcBolt', p.boat.pos.x, 1.5, p.boat.pos.z, 0.6);
+    }
+    // 血怒（已改）：每受到一次伤害，伤害 +8%，最多 5 层。
+    // 只给本机叠：远端玩家的受击由房主模拟，本机收不到 #damagePlayer，
+    // 改由 #applyPartySnapshot 的血量下降来补（否则客机永远 0 层）。
+    if (dmg > 0 && !exact && hb?.rageStackPct && id === this.myId) {
+      hb.rageStack = Math.min(hb.rageMax || 5, (hb.rageStack || 0) + 1);
     }
     const src = source || '未知来源';
+    // 船体耐久：有角色骨骼时才启用，先掉船体、掉完下车；没有模型时维持原 hp 口径。
+    const rig = this.charRigs.get(id);
+    if (!p.onFoot && rig?.loaded) {
+      p.vehicleHp = Math.max(0, (p.vehicleHp ?? VEHICLE_HP) - dmg);
+      if (p.vehicleHp <= 0) this.#enterFootMode(p);
+    } else if (p.onFoot && rig?.loaded && !quiet) {
+      rig.play('hit', { once: true });
+    }
     p.hp -= dmg;
     // 承伤统计：本关累计 + 按来源分类 + 最后一次挨的打（死亡时另存一份）
     p.taken += dmg;
     p.takenBy.set(src, (p.takenBy.get(src) || 0) + dmg);
     p.lastHit = { source: src, dmg, hp: Math.max(0, p.hp) };
-    if (p.hp <= 0) p.deathHit = p.lastHit;
+    if (p.hp <= 0) {
+      p.deathHit = p.lastHit;
+      if (p.onFoot) this.charRigs.get(id)?.play('death', { once: true, hold: true });
+    }
     // quiet = 缩圈外那种每 tick 持续掉血：只结算数值，**不给任何受击演出**。
     // 旧实现每 tick 都刷 stunTimer 1s + 闪红 + 抖动 + 受击音，玩家等于被锁在圈外开不回来。
     if (!quiet) {
@@ -1896,15 +5644,15 @@ export class BossMode {
       // 挨打的声音只给本地玩家：队友掉血不该在这里响
       if (id === this.myId) audio.play('player_hit', { gap: 180 });
     }
-    // 逆流屏障：本局第一次沉船时原地免死（卡是玩家自己的，不消耗全队时间锚）
+    // 逆流屏障（已改）：本局第一次生命归零时满血复活 + 2 秒无敌
     if (p.hp <= 0 && this.variant === 'hex' && hb?.lastStand > 0 && !hb.lastStandUsed && !remoteSide) {
       hb.lastStandUsed = true;
-      p.hp = Math.max(1, Math.round((p.maxHp || PLAYER_MAX_HP) * hb.lastStand));
-      p.invuln = Math.max(p.invuln || 0, 1.5);
+      p.hp = Math.max(1, Math.round((p.maxHp || PLAYER_MAX_HP) * (hb.lastStand || 1)));
+      p.invuln = Math.max(p.invuln || 0, 2.0);
       p.lastHit = null;
       p.deathHit = null;
       this.fx.play('ring', p.boat.pos.x, 1.6, p.boat.pos.z, 2.4);
-      if (id === this.myId) this.opts.onToast?.('🌀 逆流屏障生效：免死并回复 30% 生命');
+      if (id === this.myId) this.opts.onToast?.('🌀 逆流屏障生效：免死并回满生命（2 秒无敌）');
       return dmg;
     }
     // P4 时间锚：本应沉船时自动消耗 1 次，原地免死并回半血（每 10 层 +1）
@@ -1935,9 +5683,10 @@ export class BossMode {
   #killPlayer(p) {
     p.hp = 0;
     p.alive = false;
-    // 爆破·殉爆：沉船瞬间把伤害打回 BOSS（配合逆流屏障＝炸完还能爬起来）
-    if (this.hexMods.detonate > 0 && this.boss && !this.boss.dead) {
-      this.#dealBossDamage(this.hexMods.detonate, {
+    // 爆破·殉爆（已改）：沉船瞬间对 BOSS 造成其最大生命 1.5%
+    const detonateDmg = Math.round((this.boss?.maxHp || 0) * (this.hexMods.detonatePct || 0));
+    if (detonateDmg > 0 && this.boss && !this.boss.dead) {
+      this.#dealBossDamage(detonateDmg, {
         pos: { x: p.boat.pos.x, z: p.boat.pos.z },
       });
       this.fx.play('explosion', p.boat.pos.x, 1.6, p.boat.pos.z, 1.4);
@@ -2031,6 +5780,7 @@ export class BossMode {
         this.fx.play('ring', x, 1.2, z);
       }
     }
+    this.#exitFootMode(p);
     if (p.id === this.myId) audio.play('respawn');
   }
 
@@ -2085,6 +5835,8 @@ export class BossMode {
    * 外推上限 0.15 秒：再大就会反过来变成"看着没打中却掉血"。
    */
   #hitProbe(boat, id) {
+    const player = this.players.get(id);
+    if (player?.onFoot) return player.footPos || boat.pos;
     const lag = (this.solo || !this.net || id === this.myId)
       ? 0
       : Math.min(0.15, (Number(this.net.rtt) || 0) / 2000);
@@ -2104,7 +5856,7 @@ export class BossMode {
   #skillHits(skill, info, boat, id) {
     // 判定必须带上船体半径：以前只判船心，火焰扫到船头/船尾时船心还在外面，
     // 就会看到"明明烧到了却不掉血"。这里统一扩到船体支撑半径。
-    const hull = Math.max(2.5, boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+    const hull = bossHitRadius(this.players.get(id), 0.12);
     const probe = this.#hitProbe(boat, id);
     if (skill.kind === 'cone') {
       // 喷吐从嘴部喷出（BossMode 的特效原点也是 radius*0.78），判定原点必须一致，
@@ -2151,13 +5903,19 @@ export class BossMode {
   }
 
   /** 腾空时免疫贴地技能（弹射器阵专属玩法钩子） */
-  #airDodges(boat, kind) {
-    return !!boat?.airborne && AIR_DODGE_KINDS.has(kind);
+  #airDodges(player, kind) {
+    return !player.onFoot && !!player.boat?.airborne && AIR_DODGE_KINDS.has(kind);
   }
 
-  /** 船是否躲在海草里（海草镇断 BOSS 单体锁定） */
+  /** 全部海草判定区：阵型海草堆 + 主题布景海草（sea_kelp.glb 替换后别再丢隐身） */
+  #allKelpZones() {
+    return [...(this.arena?.kelpZones || []), ...(this.arena?.decorKelpZones || [])];
+  }
+
+  /** 船是否躲在海草里（海草镇 / 主题海草都断 BOSS 单体锁定） */
   #inKelp(boat) {
-    for (const z of this.arena?.kelpZones || []) {
+    if (!boat?.pos) return false;
+    for (const z of this.#allKelpZones()) {
       if (Math.hypot(boat.pos.x - z.x, boat.pos.z - z.z) <= z.r) return true;
     }
     return false;
@@ -2182,17 +5940,21 @@ export class BossMode {
   #applySkillTick(skill, info, dmgScale, hitCd) {
     const hits = [];
     for (const p of this.players.values()) {
-      if (!p.alive || p.invuln > 0) continue;
+      if (!p.alive || (p.invuln > 0 && !(p.guardT > 0 && !p.guardSuccess))) continue;
+      // 下车角色跃起：只有裂地雷锤 / 双拳砸海 / 裂隙喷发（skill.jumpSafe）能靠起跳躲，
+      // 喷火、剑斩、冲锋、暗影区等一律照常命中（2026-12-12 用户口径）。
+      if (p.onFoot && p.footY > FOOT_GROUND_Y + 0.55 && skill.jumpSafe) continue;
       // 弹射器腾空：震地/水墙/棋盘/裂谷打不到空中的船（激光与追踪弹照常命中）
-      if (this.#airDodges(p.boat, skill.kind)) continue;
+      if (this.#airDodges(p, skill.kind)) continue;
       // 海草镇：躲进海草能断掉吸取 / 瞬影 / 影刺这类单体锁定
       if ((skill.kind === 'pull' || skill.kind === 'blink' || skill.kind === 'zone')
         && this.#inKelp(p.boat)) continue;
       if (hitCd && (hitCd.get(p.id) || 0) > 0) continue;
       if (!this.#skillHits(skill, info, p.boat, p.id)) continue;
       // 浮岩掩体：扇形吐息和直线冲锋会被岩石挡住，绕掩体是正经的走位解法
+      const probe = this.#comboPos(p);
       if ((skill.kind === 'cone' || skill.kind === 'path')
-        && this.arena?.blocksLine?.(info.x, info.z, p.boat.pos.x, p.boat.pos.z, 0.6)) {
+        && this.arena?.blocksLine?.(info.x, info.z, probe.x, probe.z, 0.6)) {
         continue;
       }
       // 按招式给受击姿态分类：横扫打转、跳劈抛飞、吸取拖拽、冲锋掀翻、
@@ -2203,18 +5965,26 @@ export class BossMode {
         : skill.kind === 'slam' ? 'launched'
           : skill.kind === 'pull' ? 'vortex'
             : (skill.visual === 'fire' ? 'burn' : (skill.slowSpeed ? 'frost' : null)));
+      const counter = this.storm?.final === 'impact' && info.lastCharge
+        && p.guardT > 0 && p.invuln > 0 && !p.guardSuccess;
       const dealt = this.#damagePlayer(p.id, skill.damage * this.boss.damageScale * dmgScale, {
         awayFrom: { x: info.x, z: info.z },
         source: skillSource(skill),
         hitKind,
       });
+      if (counter && p.guardSuccess) {
+        this.storm.final = 'counter';
+        this.#rewardParty('objective');
+        if (this.boss.beginStagger(5)) this.#onBossStagger();
+        break;
+      }
+      if (hitCd && (dealt > 0 || p.onFoot)) hitCd.set(p.id, SKILL_HIT_CD);
       if (dealt <= 0) continue;
       // 霜雪吐息：命中挂减速 debuff（和喷火的区分点）
       if (skill.slowSpeed) this.#applySlow(p, skill.slowSpeed, skill.slowTime, skill.slowLabel || '❄ 被霜雪冻住');
       // 焚风灼膛：命中即缴械。前面 dealt<=0 已经 continue，
       // 所以护盾 / 复活无敌挡下来的命中不会挂锁。
       if (skill.lockWeapon) this.#lockWeapon(p, skill.lockWeapon);
-      if (hitCd) hitCd.set(p.id, SKILL_HIT_CD);
       hits.push({
         id: p.id, dmg: dealt,
         src: skillSource(skill),
@@ -2327,6 +6097,7 @@ export class BossMode {
       this.#beginBrands(skill, info, this.isHost);
     } else if (skill.kind === 'cone' || skill.kind === 'path') {
       // 命中后 0.95 秒的持续判定窗口：判定和粒子流同步持续
+      if (this.storm?.final === 'casting' && info.lastCharge) this.storm.final = 'impact';
       if (this.isHost) this.hazards.push({ skill, info, t: 0, next: 0, hitCd: new Map() });
       this.#playSkillVisual(skill, info, 'hit');
     } else {
@@ -2427,8 +6198,10 @@ export class BossMode {
     const hits = [];
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
-      if (this.#airDodges(p.boat, 'rift')) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+      if (this.#airDodges(p, 'rift')) continue;
+      // 下车角色起跳可躲：裂隙喷发是贴地水柱，跳起来就压不到
+      if (p.onFoot && p.footY > FOOT_GROUND_Y + 0.55) continue;
+      const hull = bossHitRadius(p);
       const near = spots.find((s) => Math.hypot(p.boat.pos.x - s.x, p.boat.pos.z - s.z) <= r + hull);
       if (!near) continue;
       const dealt = this.#damagePlayer(p.id, skill.damage * (this.boss?.damageScale || 1), {
@@ -2494,56 +6267,109 @@ export class BossMode {
     this.opts.onToast?.('🔥 深渊召唤门！先清门里钻出来的小怪');
   }
 
-  /** 立起一道火门：亮橙色大圆环 + 旋涡门面 + 竖直光幕，始终正对镜头 */
+  /**
+   * 深渊召唤门（2026-12-12 重做）：混元3D 石拱门实体 + 门洞内的 three.js 黑色漩涡。
+   * 旧的火环 / 旋涡贴图面片 / 光幕已删除——它们和石拱门重叠、读成两套门。
+   * 漩涡用 ShaderMaterial 画旋转红色漩涡：亮红中心核 + 深红旋臂 + 亮红光子环，
+   * 无黑色核心/暗角（用户 2026-12-12 定稿）；尺寸照旧、不铺满，圆角矩形 alpha 蒙版
+  <arg_value:6124c78e>   * 按实测门洞比例（3.55m × 6.7m）贴合、四周留缝隙，整组始终正对镜头。
+   * 海克斯第 5 层起的 gate 技能走同一入口，自动共用本套门。
+   */
   #openGateVisual(x, z, skill) {
     const group = new THREE.Group();
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(5.4, 0.42, 10, 48),
-      new THREE.MeshBasicMaterial({
-        color: 0xffa03a, transparent: true, opacity: 0.95,
-        blending: THREE.AdditiveBlending, depthWrite: false,
-      }),
-    );
-    ring.position.y = 5.2;
-    group.add(ring);
-    // 内圈白边：远处也能一眼认出这是“门”，不再是一根细红线
-    const rim = new THREE.Mesh(
-      new THREE.TorusGeometry(4.95, 0.14, 8, 48),
-      new THREE.MeshBasicMaterial({
-        color: 0xfff2d6, transparent: true, opacity: 0.9,
-        blending: THREE.AdditiveBlending, depthWrite: false,
-      }),
-    );
-    rim.position.y = 5.2;
-    group.add(rim);
-    const face = new THREE.Mesh(
-      new THREE.CircleGeometry(5.05, 48),
-      new THREE.MeshBasicMaterial({
-        map: gateTexture(), transparent: true, opacity: 0.85,
-        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    face.position.y = 5.2;
-    group.add(face);
-    // 竖直光幕：任何角度都能看到一根立起来的火柱，而不只是贴水的圆环
-    const column = new THREE.Mesh(
-      new THREE.CylinderGeometry(5.15, 5.15, 13, 32, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xff8a3a, transparent: true, opacity: 0.16,
-        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    column.position.y = 6.5;
-    group.add(column);
     group.position.set(x, 0, z);
     group.renderOrder = 4;
     this.scene.add(group);
-    this.gateVisuals.push({
-      group, ring, rim, face, column,
+
+    // 门洞漩涡：实测门洞世界宽约 3.67 / 高约 6.93（模型 x[-0.17,0.14] z[0,0.60] × 缩放 11.6），
+    // 留边取 3.55 × 6.7；蒙版圆角让它落在门框内，不溢到石头上。
+    const vortexMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: { value: 0 }, uOpacity: { value: 1 } },
+      vertexShader: `
+        varying vec2 vUv;
+        void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+      `,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform float uTime;
+        uniform float uOpacity;
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float noise(vec2 p){
+          vec2 i = floor(p), f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(hash(i), hash(i+vec2(1.,0.)), f.x),
+                     mix(hash(i+vec2(0.,1.)), hash(i+vec2(1.,1.)), f.x), f.y);
+        }
+        float fbm(vec2 p){
+          float v = 0.0, a = 0.5;
+          for(int i=0;i<5;i++){ v += a*noise(p); p *= 2.03; a *= 0.5; }
+          return v;
+        }
+        float sdRoundBox(vec2 p, vec2 b, float r){
+          vec2 d = abs(p) - b + r;
+          return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+        }
+        void main(){
+          vec2 uv = vUv * 2.0 - 1.0;                    // [-1,1]²；plane 3.55×6.7 比门洞小一圈，四周天然留缝
+          // 2026-12-12 用户定稿：漩涡要完整显示，左右两缘绝不能切。
+          // 圆角矩形蒙版只削四个边角（避免红色溢到拱门石头），四边中点 mask=1。
+          // 旧 roundedBox 半宽==plane 半宽→左右两缘 mask=0；径向椭圆又会吃掉左右 14%，均弃用。
+          float dBox = sdRoundBox(uv, vec2(1.0), 0.32);
+          float mask = 1.0 - smoothstep(0.0, 0.07, dBox);
+          if(mask <= 0.001) discard;
+          vec2 q = uv;                                  // 极坐标域
+          float r = length(q);
+          float a = atan(q.y, q.x);
+          float spin = uTime * 0.42;
+          float swirl = a + spin + r * 4.2 - uTime * 0.75 / (r + 0.28);
+          float n1 = fbm(vec2(swirl * 0.9, r * 3.0 - uTime * 0.32));
+          float n2 = fbm(vec2(swirl * 2.0 + 5.0, r * 6.0 + uTime * 0.22));
+          float arms = smoothstep(0.30, 0.76, n1 * 0.72 + n2 * 0.28);
+          // 2026-12-12 用户定稿：只去掉黑色（中心事件视界 + 四角暗角），就剩红色漩涡；
+          // plane 尺寸照旧、不放大、不铺满门洞；蒙版只削四角，不裁漩涡左右主体。
+          vec3 col = mix(vec3(0.24, 0.035, 0.08), vec3(0.80, 0.17, 0.12), arms);
+          float hot = exp(-pow(r / 0.30, 2.0));                 // 中心亮红核（不是黑）
+          col += vec3(0.45, 0.10, 0.08) * hot;
+          float photon = exp(-pow((r - 0.205) / 0.035, 2.0));   // 亮红光子环
+          col += vec3(0.95, 0.38, 0.22) * photon * 0.5;
+          gl_FragColor = vec4(col, mask * uOpacity);
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const vortex = new THREE.Mesh(new THREE.PlaneGeometry(3.55, 6.7), vortexMat);
+    vortex.position.set(-0.16, 3.47, 0.3);
+    vortex.renderOrder = 5;
+    group.add(vortex);
+
+    const visual = {
+      group, vortex, vortexMat, arch: null, archMats: [],
       t: 0,
       // 原来只亮 2.3s，玩家回头看一眼门就没了；延长到约 3.5s，看清位置
       life: (skill.openDelay ?? 1.1) + 2.4,
-    });
+    };
+    this.gateVisuals.push(visual);
+    // 2026-12-12 深渊召唤门：叠一具混元3D 石拱门实体，替代纯程序化火环的“空气门”。
+    // 火焰/旋涡仍由代码叠加（不画进模型），拱门材质逐实例 clone 以便随门淡出。
+    cloneProp('/models/props/abyss_arch.glb', 11, { by: 'max' }).then((obj) => {
+      if (!group.parent) return; // 门已淡出清理
+      obj.traverse((o) => {
+        if (!o.isMesh) return;
+        o.userData.sharedAsset = true; // 几何共享，清理时只回收 clone 出的材质
+        const paint = (m) => {
+          const c = m.clone();
+          c.transparent = true;
+          visual.archMats.push(c);
+          return c;
+        };
+        o.material = Array.isArray(o.material) ? o.material.map(paint) : paint(o.material);
+      });
+      group.add(obj);
+      visual.arch = obj;
+    }).catch(() => {});
     // 门面本身是程序化暖色旋涡 + 圆环，这里只补一层上升气流；
     // fxFireBurst / fxFireRune 偶发贴图上传异常，不再使用。
     this.fx?.play('fxUpdraft', x, 0.4, z, 1.4);
@@ -2554,7 +6380,7 @@ export class BossMode {
       this.scene.remove(v.group);
       v.group.traverse((o) => {
         if (!o.isMesh) return;
-        o.geometry.dispose();
+        if (!o.userData.sharedAsset) o.geometry.dispose(); // 石拱门几何与缓存共享，禁 dispose
         o.material.dispose();
       });
     }
@@ -2568,10 +6394,9 @@ export class BossMode {
       v.t += dt;
       const k = Math.min(1, v.t / Math.max(0.001, v.life));
       const fade = k < 0.7 ? 1 : 1 - (k - 0.7) / 0.3;
-      v.ring.material.opacity = 0.95 * Math.max(0, fade);
-      v.rim.material.opacity = 0.9 * Math.max(0, fade);
-      v.face.material.opacity = 0.85 * Math.max(0, fade);
-      v.column.material.opacity = 0.16 * Math.max(0, fade);
+      v.vortexMat.uniforms.uOpacity.value = Math.max(0, fade);
+      v.vortexMat.uniforms.uTime.value += dt; // 吸积盘旋转
+      for (const m of v.archMats || []) m.opacity = Math.max(0, fade);
       // 只让门自己“转”，整扇门始终正对镜头：以前绕 Y 轴整圈自转，
       // 转到侧面就成了一条线，玩家才会完全找不到门。
       const cam = this.camera;
@@ -2581,13 +6406,11 @@ export class BossMode {
           cam.position.z - v.group.position.z,
         );
       }
-      v.face.rotation.z += dt * 1.1;
-      v.ring.rotation.z -= dt * 0.5;
       if (k < 1) continue;
       this.scene.remove(v.group);
       v.group.traverse((o) => {
         if (!o.isMesh) return;
-        o.geometry.dispose();
+        if (!o.userData.sharedAsset) o.geometry.dispose(); // 石拱门几何共享
         o.material.dispose();
       });
       this.gateVisuals.splice(i, 1);
@@ -2600,6 +6423,7 @@ export class BossMode {
       this.gateQueue.splice(i, 1);
       // 客机不自己刷怪：等主机的 bossSummon 广播
       if (!this.isHost) continue;
+      for (const e of g.entries) if (e.id == null) e.id = this.#allocMinionNetId();
       this.#spawnMinions(g.entries);
       this.net?.send({ t: 'bossSummon', entries: g.entries });
     }
@@ -2789,7 +6613,7 @@ export class BossMode {
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
       // 雷霆棋盘是贴地雷区：弹射腾空时可以从棋盘上飞过去
-      if (this.#airDodges(p.boat, 'grid')) continue;
+      if (this.#airDodges(p, 'grid')) continue;
       const cx = Math.floor((p.boat.pos.x + g.span / 2) / g.cellX);
       const cy = Math.floor((p.boat.pos.z + g.span / 2) / g.cellZ);
       if (cx < 0 || cy < 0 || cx >= g.cols || cy >= g.rows) continue;
@@ -2938,7 +6762,7 @@ export class BossMode {
       const dz = p.boat.pos.z - b.pos.z;
       const along = dx * hx + dz * hz;
       const lateral = Math.abs(dx * hz - dz * hx);
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+      const hull = bossHitRadius(p);
       if (along <= 2 || along >= ls.reach || lateral > ls.halfW + hull) continue;
       // 掩体遮挡：石头/沉船挡在 BOSS 与船之间时光束打不到，绕到掩体背后是正解
       if (this.arena?.blocksLine?.(b.pos.x, b.pos.z, p.boat.pos.x, p.boat.pos.z, 0.35)) continue;
@@ -3154,8 +6978,8 @@ export class BossMode {
     const step = 13;
     const maxR = (this.arena?.radius || 92) + 2;
     for (let r = step; r <= maxR; r += step) {
-      const mesh = new THREE.Mesh(
-        new THREE.RingGeometry(r - 1.1, r + 1.1, 96),
+      const mesh = runeBand(
+        bandGeometry(r - 1.1, r + 1.1, 96),
         new THREE.MeshBasicMaterial({
           color: 0xff3040, transparent: true, opacity: 0,
           side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -3191,7 +7015,7 @@ export class BossMode {
       for (const p of this.players.values()) {
         if (!p.alive || p.invuln > 0) continue;
         // 弹射器腾空：水墙从海面推过来，空中的船直接跨过去
-        if (this.#airDodges(p.boat, 'geyser')) continue;
+        if (this.#airDodges(p, 'geyser')) continue;
         if (gw.hit.has(p.id)) continue;
         const d = Math.hypot(p.boat.pos.x - gw.x, p.boat.pos.z - gw.z);
         if (d > gw.radius) continue;
@@ -3321,7 +7145,7 @@ export class BossMode {
         for (const p of this.players.values()) {
           if (!p.alive || p.invuln > 0 || w.hit.has(p.id)) continue;
           // 弹射器腾空：火墙贴着海面推，腾空即可跨过
-          if (this.#airDodges(p.boat, 'wave')) continue;
+          if (this.#airDodges(p, 'wave')) continue;
           const rx = p.boat.pos.x - fx;
           const rz = p.boat.pos.z - fz;
           // 横向（墙宽方向）与纵向（推进方向）分别在带内才算被拍中
@@ -3359,14 +7183,7 @@ export class BossMode {
     };
     // 触手圈边缘留一圈暗红地标：预警结束后判定还在，玩家必须一直看得见范围
     const radius = skill.radius || 13;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(Math.max(1, radius - 1.4), radius, 64),
-      new THREE.MeshBasicMaterial({
-        color: 0xff2a4a, transparent: true, opacity: 0.45,
-        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    ring.rotation.x = -Math.PI / 2;
+    const ring = decal(radius, 'omen', 0xff2a4a, 0.7);
     ring.position.set(x, 0.35, z);
     this.scene.add(ring);
     this.shadowZone.ring = ring;
@@ -3513,9 +7330,9 @@ export class BossMode {
 
   // ==================== 第六关 · 圣翼裁决者的 7 个新机制 ====================
 
-  /** 圣痕点名：主机随机挑 markCount 个存活玩家（不够就全点） */
+  /** 圣痕点名：主机随机挑 markCount 个存活玩家（不够就全点）；草里的人不点名 */
   #pickBrandTargets(skill) {
-    const alive = [...this.players.values()].filter((p) => p.alive);
+    const alive = this.#stealthTargets();
     const pool = alive.slice();
     const ids = [];
     const n = Math.min(skill.markCount || 2, pool.length);
@@ -3555,7 +7372,7 @@ export class BossMode {
     if (!b) return;
     const rad = skill.radius || 9;
     const h = Math.max(3, b.def.height || 8);
-    const hullOf = (p) => Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+
     this.fx?.play('fxHoly1', b.pos.x, h * 0.6, b.pos.z, 1.8);
     this.skillFx.ringBurst('holy', {
       x: b.pos.x, z: b.pos.z, radius: rad + 2, count: 54, up: 7,
@@ -3563,7 +7380,9 @@ export class BossMode {
     let grabbed = 0;
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
-      if (Math.hypot(p.boat.pos.x - b.pos.x, p.boat.pos.z - b.pos.z) > rad + hullOf(p)) continue;
+      // 海草断锁定：抓船是点名单体技，草里的人不该被 BOSS 摸到。
+      if (this.#inKelp(p.boat)) continue;
+      if (Math.hypot(p.boat.pos.x - b.pos.x, p.boat.pos.z - b.pos.z) > rad + bossHitRadius(p)) continue;
       // 护盾 / 氮气 / 日冕护符：直接挣脱，只给一圈金色碎光，不抬船
       const corona = p.id === this.myId && this.coronaT > 0;
       if (corona || (p.boat.shieldTimer || 0) > 0 || (p.boat.boostTimer || 0) > 0) {
@@ -3628,7 +7447,7 @@ export class BossMode {
     const hits = [];
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      const hull = bossHitRadius(p, 0.12);
       if (Math.hypot(p.boat.pos.x - x, p.boat.pos.z - z) > 9 + hull) continue;
       const full = d.playerId == null || p.id === d.playerId;
       const dealt = this.#damagePlayer(
@@ -3732,7 +7551,7 @@ export class BossMode {
   }
 
   #updateSeraphOrbs(dt) {
-    const alive = [...this.players.values()].filter((p) => p.alive);
+    const alive = this.#stealthTargets();
     for (let i = this.seraphOrbs.length - 1; i >= 0; i--) {
       const o = this.seraphOrbs[i];
       o.t += dt;
@@ -3751,7 +7570,7 @@ export class BossMode {
           const hits = [];
           for (const p of alive) {
             if (p.invuln > 0) continue;
-            const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+            const hull = bossHitRadius(p, 0.12);
             if (Math.hypot(p.boat.pos.x - o.x, p.boat.pos.z - o.z) > r + hull) continue;
             const dealt = this.#damagePlayer(p.id, o.damage * (this.boss?.damageScale || 1), {
               awayFrom: { x: o.x, z: o.z }, source: skillSource(o.skill), hitKind: 'burn',
@@ -3786,7 +7605,7 @@ export class BossMode {
           o.z += (dz / d) * step;
         }
         // 贴到船身：光球自爆（会消失，所以不会无限叠伤害）
-        const hull = Math.max(2.5, target.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+        const hull = bossHitRadius(target, 0.12);
         if (d <= (o.skill?.orbRadius || 2.2) + hull) {
           this.fx?.play('fxHoly1', o.x, 1.6, o.z, 0.7);
           if (this.isHost && target.invuln <= 0) {
@@ -3911,7 +7730,7 @@ export class BossMode {
         const hits = [];
         for (const p of this.players.values()) {
           if (!p.alive || p.invuln > 0) continue;
-          const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+          const hull = bossHitRadius(p, 0.12);
           const hit = centers.some((p2) => Math.hypot(p.boat.pos.x - p2.x, p.boat.pos.z - p2.z) <= r + hull);
           if (!hit) continue;
           const dealt = this.#damagePlayer(p.id, (c.skill.damage || 18) * (this.boss?.damageScale || 1), {
@@ -3964,14 +7783,14 @@ export class BossMode {
     const duration = skill.duration || 4.2;
     const spins = skill.spins || [0.55, -0.45];
     radii.forEach((r, i) => {
-      const geo = new THREE.RingGeometry(Math.max(0.5, r - band), r + band, 128, 1, 0, Math.PI * 2 - gap);
+      const geo = bandGeometry(Math.max(0.5, r - band), r + band, 128, 1, 0, Math.PI * 2 - gap);
       geo.rotateX(-Math.PI / 2);
       const mat = new THREE.MeshBasicMaterial({
         color: i % 2 === 0 ? 0xffd76a : 0xfff0bc,
         transparent: true, opacity: 0.5, side: THREE.DoubleSide,
         depthWrite: false, blending: THREE.AdditiveBlending,
       });
-      const mesh = new THREE.Mesh(geo, mat);
+      const mesh = runeBand(geo, mat);
       mesh.position.set(b.pos.x, 1.15, b.pos.z);
       mesh.rotation.y = Math.random() * Math.PI * 2;
       mesh.renderOrder = 3;
@@ -4020,7 +7839,7 @@ export class BossMode {
           const dx = p.boat.pos.x - b.pos.x;
           const dz = p.boat.pos.z - b.pos.z;
           const dist = Math.hypot(dx, dz);
-          const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46;
+          const hull = bossHitRadius(p);
           if (Math.abs(dist - ring.r) > ring.band + hull * 0.3) continue;
           // RingGeometry 的 theta 从 +X 起、rotateX 后落到 -Z；网格绕 Y 转 rot 后：
           // 世界角 φ = -θ - rot，反解 θ 判断是否落在缺口里。
@@ -4096,7 +7915,7 @@ export class BossMode {
     const hits = [];
     for (const q of this.players.values()) {
       if (!q.alive || q.invuln > 0) continue;
-      const hull = Math.max(2.5, q.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      const hull = bossHitRadius(q, 0.12);
       if (Math.hypot(q.boat.pos.x - x, q.boat.pos.z - z) > (skill.radius || 10) + hull) continue;
       const base = q.id === brand.id ? (skill.damage || 34) : (skill.splitDamage || 16);
       const dealt = this.#damagePlayer(q.id, base * damageScale * (this.boss?.damageScale || 1), {
@@ -4224,8 +8043,10 @@ export class BossMode {
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
       // 弹射器腾空：跳劈震地打不到空中的船（这是弹射器阵的核心收益）
-      if (this.#airDodges(p.boat, 'slam')) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      if (this.#airDodges(p, 'slam')) continue;
+      // 下车角色起跳可躲：裂地雷锤 / 双拳砸海是贴地三段冲击（中心/外圈/余波都按空中跳过）
+      if (p.onFoot && p.footY > FOOT_GROUND_Y + 0.55) continue;
+      const hull = bossHitRadius(p, 0.12);
       const d = Math.hypot(p.boat.pos.x - info.x, p.boat.pos.z - info.z);
       let dmg = 0;
       // 中心 42 / 外圈 30：同一帧按距离只取一档，不叠加
@@ -4297,7 +8118,7 @@ export class BossMode {
       if (!p.alive || p.invuln > 0) continue;
       // 同一轮骤雨里每个玩家 0.4 秒内只吃一次：落点密集，不然一次连中三四片直接沉船
       if ((this.rainHitCd.get(p.id) || 0) > 0) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      const hull = bossHitRadius(p, 0.12);
       if (Math.hypot(p.boat.pos.x - d.x, p.boat.pos.z - d.z) > radius + hull) continue;
       const dealt = this.#damagePlayer(
         p.id,
@@ -4347,8 +8168,10 @@ export class BossMode {
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
       // 弹射器腾空：跳劈余波同样贴地扩散，空中不结算
-      if (this.#airDodges(p.boat, 'slam')) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      if (this.#airDodges(p, 'slam')) continue;
+      // 下车角色起跳同样能躲过余波
+      if (p.onFoot && p.footY > FOOT_GROUND_Y + 0.55) continue;
+      const hull = bossHitRadius(p, 0.12);
       if (Math.hypot(p.boat.pos.x - d.x, p.boat.pos.z - d.z) > radius + hull) continue;
       const dealt = this.#damagePlayer(
         p.id,
@@ -4424,7 +8247,7 @@ export class BossMode {
       const hits = [];
       for (const p of this.players.values()) {
         if (!p.alive || p.invuln > 0) continue;
-        if (this.#airDodges(p.boat, 'wave')) continue;
+        if (this.#airDodges(p, 'wave')) continue;
         const cd = s.hitCd.get(p.id) || 0;
         if (s.t < cd) continue;
         const rx = p.boat.pos.x - ox;
@@ -4493,8 +8316,8 @@ export class BossMode {
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
       // 弹射器腾空可以躲开贴地冲击
-      if (this.#airDodges(p.boat, 'slam')) continue;
-      const hull = Math.max(2.5, p.boat.def?.hull?.length || 4.5) * 0.46 + 0.12;
+      if (this.#airDodges(p, 'slam')) continue;
+      const hull = bossHitRadius(p, 0.12);
       if (Math.hypot(p.boat.pos.x - d.x, p.boat.pos.z - d.z) > radius + hull) continue;
       const dealt = this.#damagePlayer(p.id, d.damage * (this.boss?.damageScale || 1), {
         awayFrom: { x: d.x, z: d.z }, source: skillSource(skill),
@@ -4524,11 +8347,11 @@ export class BossMode {
       color: 0xbdf6ff, transparent: true, opacity: 0.8,
       side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
     });
-    const ringA = new THREE.Mesh(new THREE.RingGeometry(radius - 0.7, radius, 64), ringMat);
+    const ringA = runeBand(bandGeometry(radius - 0.7, radius, 64), ringMat);
     ringA.rotation.x = -Math.PI / 2;
     ringA.position.y = 0.35;
     group.add(ringA);
-    const ringB = new THREE.Mesh(new THREE.RingGeometry(radius * 0.36, radius * 0.46, 48), ringMat.clone());
+    const ringB = runeBand(bandGeometry(radius * 0.36, radius * 0.46, 48), ringMat.clone());
     ringB.rotation.x = -Math.PI / 2;
     ringB.position.y = 1.1;
     group.add(ringB);
@@ -4583,7 +8406,7 @@ export class BossMode {
         hz.next += SKILL_DPS_INTERVAL;
         this.#applySkillTick(hz.skill, hz.info, SKILL_DPS_TICK, hz.hitCd);
       }
-      if (hz.t >= SKILL_DPS_WINDOW) this.hazards.splice(i, 1);
+      if (hz.t >= SKILL_DPS_WINDOW || (this.storm?.final === 'counter' && hz.info.lastCharge)) this.hazards.splice(i, 1);
     }
   }
 
@@ -4608,6 +8431,8 @@ export class BossMode {
 
   #updateThunder(dt) {
     if (this.phase !== 'fight') return;
+    if (this.realm?.active && !this.thunderWarn) return;
+    if (this.storm && (this.storm.phase === 1 || this.storm.phase === 4 || this.mech) && !this.thunderWarn) return;
     if ((this.ruleStage >= BOSS_THUNDER.fromStage || this.#hexHas('thunder')) && this.isHost) {
       this.thunderT -= dt;
       if (this.thunderT <= 0) {
@@ -4623,8 +8448,8 @@ export class BossMode {
     if (!warn) return;
     warn.t += dt;
     const k = Math.min(1, warn.t / warn.dur);
-    warn.ring.material.opacity = 0.2 + k * 0.7;
-    warn.ring.scale.setScalar(0.92 + k * 0.08);
+    warn.ring.material.opacity = 0.58 + k * 0.42;
+    warn.ring.rotation.z = k * 0.65;
     if (warn.t >= warn.dur) {
       const { x, z } = warn;
       this.#clearThunder();
@@ -4637,14 +8462,7 @@ export class BossMode {
     this.#clearThunder();
     const r = BOSS_THUNDER.radius;
     const dur = Math.max(0.45, BOSS_THUNDER.telegraph * (this.boss?.telegraphScale || 1));
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(r * 0.86, r, 64),
-      new THREE.MeshBasicMaterial({
-        color: 0xff2a1a, transparent: true, opacity: 0.3,
-        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    ring.rotation.x = -Math.PI / 2;
+    const ring = decal(r, 'omen', 0xff2a1a, 0.7);
     ring.position.set(x, 0.1, z);
     ring.frustumCulled = false;
     this.scene.add(ring);
@@ -4759,6 +8577,7 @@ export class BossMode {
   }
 
   #updateVortexChase(dt) {
+    if (this.realm?.active) return;
     // 不在战斗阶段（结算/暂停/退出）就别留着龙卷在场上飘
     if (this.phase !== 'fight') {
       if (this.vortex) this.#clearVortex();
@@ -4881,8 +8700,8 @@ export class BossMode {
     bar1.position.z = 0.97;
     bar2.position.z = 0.97;
     group.add(bar1, bar2);
-    const halo = new THREE.Mesh(
-      new THREE.RingGeometry(1.9, 2.7, 40),
+    const halo = runeBand(
+      bandGeometry(1.9, 2.7, 40),
       new THREE.MeshBasicMaterial({
         color: 0x6bffae, transparent: true, opacity: 0.5,
         side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -4967,7 +8786,9 @@ export class BossMode {
       if (!me || !me.alive) continue;
       if (Math.hypot(me.boat.pos.x - pk.x, me.boat.pos.z - pk.z) > BOSS_HEAL_PACK.pickupRadius) continue;
       // 自己吃：本地结算 + 广播让别人的场上也消失
+      const hpBefore = me.hp;
       me.hp = Math.min(PLAYER_MAX_HP, me.hp + BOSS_HEAL_PACK.heal);
+      this.#recordHeal(me.id, me.hp - hpBefore);
       this.#removeHealPack(i);
       this.fx.play('ring', pk.x, 1.2, pk.z, 2.4);
       this.opts.onToast?.('💚 拾取医疗包 +' + BOSS_HEAL_PACK.heal + ' HP');
@@ -5003,25 +8824,10 @@ export class BossMode {
 
   #makeFireCore(x, z) {
     const group = new THREE.Group();
-    // 金色八面体炉芯：一眼就能和蓝框问号道具箱区分开
-    const core = new THREE.Mesh(
-      new THREE.OctahedronGeometry(1.25, 0),
-      new THREE.MeshStandardMaterial({
-        color: 0xffb02e, emissive: 0xff6a12, emissiveIntensity: 1.6,
-        roughness: 0.32, metalness: 0.45,
-      }),
-    );
-    // 内焰：加色混合的白热球，套在八面体里，看起来像烧红的炉芯
-    const hot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.62, 12, 10),
-      new THREE.MeshBasicMaterial({
-        color: 0xfff0b8, transparent: true, opacity: 0.95,
-        blending: THREE.AdditiveBlending, depthWrite: false,
-      }),
-    );
+    const core = crystal(3.2, 'solar');
     // 水面熔金光环：远处也能看到刷新了什么
-    const halo = new THREE.Mesh(
-      new THREE.RingGeometry(1.9, 2.9, 40),
+    const halo = runeBand(
+      bandGeometry(1.9, 2.9, 40),
       new THREE.MeshBasicMaterial({
         color: 0xffc24a, transparent: true, opacity: 0.5,
         side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -5047,7 +8853,7 @@ export class BossMode {
       }),
     );
     beamCore.position.y = beam.position.y;
-    group.add(core, hot, halo, beam, beamCore);
+    group.add(core, halo, beam, beamCore);
     group.position.set(x, 2.1, z);
     this.scene.add(group);
 
@@ -5076,14 +8882,14 @@ export class BossMode {
       spikes.add(spike);
     }
     // 危险提示环：升起时亮橙，落下时几乎不可见
-    const dangerRim = new THREE.Mesh(
-      new THREE.TorusGeometry(S.radius, 0.05, 6, 64),
+    const dangerRim = runeBand(
+      bandGeometry(S.radius - S.hitBand, S.radius + S.hitBand, 96),
       new THREE.MeshBasicMaterial({
         color: 0xff5a18, transparent: true, opacity: 0.15,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }),
     );
-    dangerRim.rotation.x = Math.PI / 2;
+    dangerRim.rotation.x = -Math.PI / 2;
     dangerRim.position.y = 0.04;
     spikes.add(dangerRim);
     spikes.position.set(x, -S.sink, z);
@@ -5223,47 +9029,12 @@ export class BossMode {
       blending: THREE.NormalBlending, depthWrite: false,
       side: THREE.DoubleSide, fog: false,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.985, 1.0, 160), ringMat);
+    const ring = runeBand(bandGeometry(0.985, 1.0, 160), ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(0, 0.36, 0);
     ring.frustumCulled = false;
     this.scene.add(ring);
-    // 低机位追尾视角下，平铺贴图几乎被压成一条线，光靠它判断“圈在哪”不够。
-    // 边界再加一道向上渐隐的青色光墙：墙上直接画一圈符文，圈的大小和收缩一眼可辨，
-    // 远看也仍然是“符文阵”，而不是一条普通的水面亮线。
-    const wallCanvas = document.createElement('canvas');
-    wallCanvas.width = 512; wallCanvas.height = 64;
-    const wc = wallCanvas.getContext('2d');
-    const grad = wc.createLinearGradient(0, 0, 0, 64);
-    grad.addColorStop(0, 'rgba(150,220,255,0)');
-    grad.addColorStop(0.55, 'rgba(160,228,255,0.26)');
-    grad.addColorStop(1, 'rgba(220,248,255,0.72)');
-    wc.fillStyle = grad;
-    wc.fillRect(0, 0, 512, 64);
-    // 16 个符文一组，贴到圆柱上会沿圆周重复
-    const glyphs = [
-      [[0, -10, 0, 10], [-7, -3, 7, 3]],
-      [[-7, -9, 0, 0], [0, 0, 7, -9], [0, 0, 0, 10]],
-      [[0, -9, 0, 9], [-6, -9, 6, -9]],
-      [[-7, 0, 0, -9], [0, -9, 7, 0], [-5, 6, 5, 6]],
-      [[-6, -6, 6, 6], [6, -6, -6, 6]],
-      [[0, -9, 0, 4], [-6, 4, 0, 9], [0, 9, 6, 4]],
-    ];
-    wc.strokeStyle = 'rgba(215,246,255,0.92)';
-    wc.lineWidth = 2;
-    wc.lineCap = 'round';
-    for (let i = 0; i < 16; i++) {
-      const cx = i * 32 + 16;
-      const cy = 34;
-      const g = glyphs[i % glyphs.length];
-      for (const [x1, y1, x2, y2] of g) {
-        wc.beginPath();
-        wc.moveTo(cx + x1, cy + y1);
-        wc.lineTo(cx + x2, cy + y2);
-        wc.stroke();
-      }
-    }
-    const wallTex = new THREE.CanvasTexture(wallCanvas);
+    const wallTex = new THREE.TextureLoader().load('/textures/astral/script.webp');
     wallTex.colorSpace = THREE.SRGBColorSpace;
     wallTex.wrapS = THREE.RepeatWrapping;
     const wallMat = new THREE.MeshBasicMaterial({
@@ -5512,7 +9283,7 @@ export class BossMode {
       color: 0xff5a6a, transparent: true, opacity: 0.85,
       side: THREE.DoubleSide, depthWrite: false, fog: false,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(R * 0.985, R, 96), ringMat);
+    const ring = runeBand(bandGeometry(R * 0.985, R, 96), ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.44;
     group.add(ring);
@@ -5521,7 +9292,7 @@ export class BossMode {
       color: 0xffd2d8, transparent: true, opacity: 0.7,
       side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
     });
-    const prog = new THREE.Mesh(new THREE.RingGeometry(R * 0.86, R * 0.97, 96), progMat);
+    const prog = runeBand(bandGeometry(R * 0.86, R * 0.97, 96), progMat);
     prog.rotation.x = -Math.PI / 2;
     prog.position.y = 0.46;
     prog.visible = false;
@@ -5539,6 +9310,7 @@ export class BossMode {
   }
 
   #updateBloodAltar(dt) {
+    if (this.realm && (this.realm.active || this.realm.pending(this.boss)) && !this.bloodAltar) return;
     const A = BOSS_BLOOD_ALTAR;
     if (this.ruleStage !== A.stage) {
       if (this.bloodAltar) this.#clearBloodAltar();
@@ -5610,6 +9382,7 @@ export class BossMode {
     // 主机结算 BOSS 血量并带上伤害值广播；客机只上报"谁完成的"，由主机补算
     if (this.isHost) {
       this.#dealBossDamage(dmg, { owner: p.id, pos: { x: a.x, z: a.z } });
+      this.#rewardParty('objective');
       this.bloodAltarT = BOSS_BLOOD_ALTAR.interval;
       this.net?.send({ t: 'bossAltarDone', by: p.id, dmg });
     } else {
@@ -5694,11 +9467,23 @@ export class BossMode {
     return null;
   }
 
-  #damageCore(i, dmg) {
+  #damageCore(i, dmg, from = this.myId) {
     const w = this.coreWave;
     if (!w) return;
     const core = w.cores.find((c) => c.i === i);
     if (!core || core.hp <= 0) return;
+    // 协同破盾（2026-12-13）：2 秒内换另一名玩家打同一枚核心 → 这次伤害 ×1.5，
+    // 触发后该核心 2 秒内不再叠加，避免多人围殴时无限翻倍。
+    const now = Date.now() / 1000;
+    const rec = this.coopCores.get(i);
+    if (rec && rec.from !== from && now - rec.t <= 2) {
+      dmg = Math.round(dmg * 1.5);
+      this.coopCores.set(i, { from, t: now + 2 });
+      this.opts.onToast?.('🤝 协同破盾！核心伤害 +50%');
+      this.skillFx?.ringBurst?.('water', { x: core.x, z: core.z, radius: 3.2, count: 18 });
+    } else {
+      this.coopCores.set(i, { from, t: now });
+    }
     core.hp = Math.max(0, core.hp - dmg);
     this.#spawnDamageText(dmg, core.x, 2.6, core.z, { crit: dmg >= 40 });
     if (core.hp > 0) return;
@@ -5722,7 +9507,160 @@ export class BossMode {
     this.net?.send({ t: 'bossCoreWin', dur: W.weaknessTime });
   }
 
+  #realmMobility() {
+    return this.phase==='fight' && this.realm?.mode==='link' && !this.realm.solo
+      && this.realm.target===this.myId ? .38 : 1;
+  }
+
+  #updateRealm(dt) {
+    const trial = this.realm;
+    const boss = this.boss;
+    if (!this.isHost) return;
+    trial.advance(boss);
+    const pending = trial.pending(boss);
+    const cinematic = !!(this.teamUltCast || this.teamUltPending);
+    boss.trialRest = cinematic || pending || trial.active || !!this.mech || this.mechTimer <= 0;
+    if (cinematic) return;
+    if (pending && !trial.active && this.bloodAltar) this.#clearBloodAltar();
+    if (pending && !trial.active && boss.ready && !boss.airborne && !boss.staggerTimer
+      && !this.mech && !this.bloodAltar && boss.state !== 'telegraph' && !this.seraphFlight && !this.seraphBrands.length) {
+      trial.start(this.players);
+      if (trial.active) {
+        this.#clearThunder();
+        this.#clearVortex();
+        this.#clearSeraphSkills();
+        boss.playOnce(trial.spec.cast,2.5);
+      }
+    }
+    const result = trial.tick(dt,this.players);
+    if (!result) return;
+    this.mechTimer = result === 'won' ? 9 : 1;
+    if (result === 'won') {
+      this.#rewardParty('objective');
+      if (boss.beginStagger(5)) this.#onBossStagger();
+      if (trial.spec.kind === 'sun' && trial.round === 3) {
+        this.#fillCombo(6);
+        this.net?.send({t:'bossComboFill', from:this.myId, dur:6, stage:this.stage});
+      }
+    } else if (trial.spec.kind === 'blood') {
+      boss.hp = Math.min(boss.maxHp,boss.hp+boss.maxHp*.04);
+    } else if (trial.spec.kind === 'lava' && trial.lock) {
+      for (const p of this.players.values()) {
+        const pos=this.#comboPos(p);
+        if (pos && p.alive && Math.hypot(pos.x-trial.lock[0],pos.z-trial.lock[1])<=5) {
+          this.#damagePlayer(p.id,12,{source:'龙焰坠击',mech:true,hitKind:'burn'});
+        }
+      }
+    }
+  }
+
+  #updateStorm(dt) {
+    const storm = this.storm;
+    const boss = this.boss;
+    storm.flash = Math.max(0, storm.flash - dt);
+    if (!this.isHost) return;
+    const cinematic = this.teamUltCast || this.teamUltPending;
+    if (storm.advance(boss)) {
+      if (storm.phase === 1 || storm.phase === 4) {
+        this.#clearMechanic(true);
+        this.#clearThunder();
+      }
+      if (storm.phase === 3) this.mechTimer = 1;
+    }
+    boss.trialRest = !!cinematic || !!this.mech || storm.state === 'mark'
+      || (storm.phase === 1 && storm.state === 'waiting')
+      || (!storm.sealed && storm.phase < 4 && this.mechTimer <= 0);
+    if (cinematic) return;
+    if (storm.phase === 1 && storm.state === 'waiting' && boss.state !== 'telegraph' && !boss.staggerTimer) {
+      storm.start(this.players);
+      boss.trialRest = true;
+      boss.playOnce('gridCast', 5.6);
+    }
+    if (storm.state === 'mark') {
+      const strike = storm.tick(dt, this.players);
+      if (strike && !strike.success) {
+        for (const player of this.players.values()) {
+          const pos = this.#comboPos(player);
+          if (pos && player.alive && Math.hypot(pos.x-strike.x, pos.z-strike.z) <= 5.5) {
+            this.#damagePlayer(player.id, 12, { source: '引雷过载', hitKind: 'shock', mech: true });
+          }
+        }
+      }
+      if (storm.state === 'won') {
+        this.#rewardParty('objective');
+        this.mechTimer = 10;
+        if (boss.beginStagger(5)) this.#onBossStagger();
+      } else if (storm.state === 'failed') {
+        this.mechTimer = 1;
+        this.opts.onToast?.('引雷过载 · 雷狱磁场提前展开');
+      }
+    }
+    if (storm.phase === 4) {
+      if (storm.final === 'waiting' && !boss.staggerTimer && boss.ready) {
+        const target = [...this.players.values()].find(player => player.alive && this.#comboPos(player));
+        if (target) {
+          boss.interruptCast();
+          boss.startLastCharge(this.#comboPos(target), target.id);
+          storm.final = 'casting';
+        }
+      } else if ((storm.final === 'casting' && !boss.telegraph?.info?.lastCharge)
+        || (storm.final === 'impact' && !this.hazards.some(hazard => hazard.skill.id === 'charge'))) {
+        storm.final = 'spent';
+      }
+      boss.trialRest = storm.final !== 'spent' && storm.final !== 'counter';
+    }
+  }
+
+  #updateInferno(dt) {
+    const trial = this.trial;
+    const boss = this.boss;
+    if (this.isHost && trial.advance(boss)) {
+      if (trial.phase > 0) {
+        this.fx?.play('fxFireRune', boss.pos.x, 0.25, boss.pos.z, 1.9);
+      }
+      if (trial.phase === 4) {
+        this.#clearMechanic(true);
+        boss.interruptCast();
+        if (boss.beginStagger(4)) this.#onBossStagger();
+        this.#fillCombo(6);
+        this.net?.send({ t: 'bossComboFill', from: this.myId, dur: 6 });
+      }
+    }
+    const cinematic = !!(this.teamUltPending || this.teamUltCast);
+    if (!cinematic && !boss.airborne) this.weakT = Math.max(0, this.weakT - dt);
+    if (this.isHost && trial.result === 'waiting' && trial.phase >= 1 && !this.mech
+      && !boss.airborne && boss.state !== 'telegraph' && !cinematic) {
+      trial.start(this.players);
+    }
+    if (trial.result === 'active' && this.isHost && !cinematic) {
+      for (const core of trial.tick(dt, this.players)) {
+        this.skillFx.ringBurst('water', { x: core.x, z: core.z, radius: 4, count: 22, up: 4 });
+        audio.play('weak_crit', { gap: 120 });
+      }
+      if (trial.result === 'won') {
+        this.#rewardParty('objective');
+        this.weakT = BOSS_CORE_WAVE.weaknessTime;
+        this.mechTimer = 12;
+        boss.interruptCast();
+        this.#infernoBreak();
+      } else if (trial.result === 'failed') {
+        this.mechTimer = 1;
+        this.opts.onToast?.('热浪提前 · 未完成侧的冷却区缩小');
+      }
+    }
+    const pendingHeat = this.isHost && trial.phase < 4 && trial.result !== 'active' && this.mechTimer <= 0;
+    boss.trialRest = this.weakT > 0 || !!this.mech || cinematic || pendingHeat;
+    boss.anchor = trial.sealed || boss.trialRest;
+  }
+
+  #infernoBreak() {
+    audio.play('cores_break');
+    this.boss.playOnce?.('heavyWound', 1.4);
+    this.fx?.play('fxMagic2Holy', this.boss.pos.x, 0.4, this.boss.pos.z, 2.2);
+  }
+
   #updateCoreWave(dt) {
+    if (this.trial) return;
     if (this.weakT > 0) this.weakT = Math.max(0, this.weakT - dt);
     const w = this.coreWave;
     if (!w) {
@@ -5768,6 +9706,25 @@ export class BossMode {
     this.fx.play('fxBoltStorm', b.pos.x, Math.max(3, (b.def.height || 6) * 0.85), b.pos.z, 1.1);
     this.#shakeCamera(0.75);
     this.hitStop = Math.max(this.hitStop, 0.06);
+    // 过场慢镜：破韧跪地是整场最值得放慢的瞬间之一
+    this.opts.onSlowMo?.(0.35, 0.8);
+    // 冲击波做前景压暗 + 径向模糊，把「破韧」从普通命中里区分出来
+    this.#fireImpact(0.8, {
+      x: b.pos.x, y: Math.max(3, (b.def.height || 6) * 0.6), z: b.pos.z,
+    }, 0.4);
+    // 战地急救：破韧/击倒时全队回血（血量仍只由房主改，客机靠快照）
+    const firstAid = this.#mutTier('mutFirstAid');
+    if (firstAid > 0) {
+      for (const p of this.players.values()) {
+        if (!p.alive) continue;
+        if (this.isHost || this.solo) {
+          const maxHp = p.maxHp || PLAYER_MAX_HP;
+          p.hp = Math.min(maxHp, p.hp + maxHp * firstAid);
+        }
+        this.#playHealAura(p, { color: 0xffb15a, party: true, style: 'party' });
+      }
+      this.opts.onToast?.(`✚ 战地急救：全队回复 ${Math.round(firstAid * 100)}% 生命`);
+    }
     if (this.isHost) this.net?.send({ t: 'bossStagger', dur });
   }
 
@@ -5782,7 +9739,8 @@ export class BossMode {
     // 写在能通到的地方必然漏掉几种技能（表现为"有的技能没声音"）。
     // cast = 预警的短促高音（让玩家耳朵先知道该闪了），hit = 按元素落地。
     if (when === 'cast') audio.play(bossEventSfx(this.bossDef?.id, 'warn', 'bossWarn'), { gap: 300 });
-    else audio.play(skill.sfx || bossSkillSfx(skill.visual), { gap: 120 });
+    // 2026-12-15：专属命中音清单（<char>_<skill>_hit.mp3）到位就播；没到位仍走通用元素音
+    else audio.play(skill.sfx || skillHitSfx(skill.id) || bossSkillSfx(skill.visual), { gap: 120 });
     const b = this.boss;
     const radius = b.def?.radius || 5;
     const h = Math.max(2.6, (b.def?.height || 7) * 0.62);
@@ -5800,9 +9758,7 @@ export class BossMode {
     const mx = b.pos.x + dx * radius * 0.78;
     const mz = b.pos.z + dz * radius * 0.78;
     // 全屏大招的预警不能被关卡的 telegraphScale 压短，单独取原始时长
-    const tele = skill.kind === 'screen'
-      ? Math.max(3.0, skill.telegraph || 0)
-      : (skill.telegraph || 1.5) * (this.boss.telegraphScale || 1);
+    const tele = bossTelegraphSeconds(skill, this.boss.telegraphScale);
 
     if (when === 'cast') {
       const castDur = Math.max(0.5, tele * 0.7);
@@ -6110,6 +10066,7 @@ export class BossMode {
     if (this.phase !== 'fight') return;
     // 死亡瞬间先收掉光球 / 分身 / 回廊，避免结算演出和残留机制叠在一起
     this.#clearSeraphSkills();
+    this.#clearMechanic(true);
     // 每关悬赏：达成奖励一个时间锚（福利感，不额外加数值倍率）
     if (this.variant === 'hex' && this.hexBounty) {
       const meB = this.players.get(this.myId);
@@ -6132,6 +10089,30 @@ export class BossMode {
       grade: this.stageClearGrade,
     });
     this.phase = 'clear';
+    // F 协同演出可能还没收尾就把 BOSS 打死了：还没开场的排程直接取消，
+    // 已经开场的交给结算阶段的 #updateTeamUltTimeline 继续推进到自然收势，
+    // 避免骨骼 hold 永远停在施法动作上（联机时远端会一直循环 F 大招动作）。
+    this.teamUltDelayed = [];
+    if (this.teamUltPending) {
+      this.teamUltPending = null;
+      this.#clearTeamUltLock();
+    }
+    // 终结一击演出（2026-12-11 用户选「分段电影档」）：
+    // 0.3s 纯顿帧 → 0.22× 慢镜 1.8s → 0.6× 回升 0.5s，主观约 4~5s。
+    // 只压世界 dt；输入/HUD/网络不受影响，远端靠已有 heroCast 节奏同步。
+    this.hitStop = Math.max(this.hitStop, 0.3);
+    if (this.opts.onSlowMoSteps) {
+      this.opts.onSlowMoSteps([
+        { scale: 0.22, duration: 1.8 },
+        { scale: 0.6, duration: 0.5 },
+      ]);
+    } else {
+      this.opts.onSlowMo?.(0.22, 2.3);
+    }
+    // 终结冲击拉满：1.25 档、1.0s，压住死亡爆裂特效。
+    this.#fireImpact(1.25, {
+      x: this.boss.pos.x, y: (this.boss.def?.height || 7) * 0.5, z: this.boss.pos.z,
+    }, 1.0);
     // 第 5 关是"圣咏崩塌 + 沉海"，单独一条；其余关继续用通用 boss_death
     audio.play(bossEventSfx(this.bossDef?.id, 'death', 'boss_death'));
     // 死亡演出播完再结算（用户 2026-11-24 指定）：
@@ -6160,6 +10141,8 @@ export class BossMode {
     // 死亡演出：白色大爆裂 + 碎片（体量按关卡递增，终章最大）
     this.fx.play('fxBossDeath', this.boss.pos.x, 3.4, this.boss.pos.z, 1.2 + this.stage * 0.16);
     this.fx.play('explosion', this.boss.pos.x, 2.4, this.boss.pos.z);
+    // 阶段转换闪光：用户选定的 P1_PhantasmMeteorSingle，给过关一个短促爆闪。
+    this.fx.play('charPhantasmMeteorSingle', this.boss.pos.x, 3.2, this.boss.pos.z, 1.4);
     // 全屏 3D 光圈：地面冲击环 + 竖立环 + 铺满视野的色闪，颜色按 BOSS 主题
     if (!this.deathBurst) this.deathBurst = new DeathBurst(this.scene, () => this.camera);
     const burst = getBossAura(this.bossDef?.id)?.death || {};
@@ -6186,6 +10169,20 @@ export class BossMode {
         me: p.id === this.myId,
       })),
       takenBy: this.#takenTotals(),
+      // 治疗 / 救援 / MVP（2026-12-13）：U8 结算面板与输出、承伤同屏展示
+      heal: [...this.players.values()].map((p) => ({
+        id: p.id,
+        name: this.order.find((e) => e.id === p.id)?.name || p.id,
+        heal: Math.round(this.healByPlayer.get(p.id) || 0),
+        me: p.id === this.myId,
+      })),
+      rescue: [...this.players.values()].map((p) => ({
+        id: p.id,
+        name: this.order.find((e) => e.id === p.id)?.name || p.id,
+        rescue: this.rescueByPlayer.get(p.id) || 0,
+        me: p.id === this.myId,
+      })),
+      mvp: this.#stageMvp(),
     };
     // 评分板：死亡演出满 5 秒才弹（不再 1.3/2.5 秒抢在特效前面），
     // 展示 5 秒后收起，再空 1.5 秒才发三选一 / 升传送门。
@@ -6288,9 +10285,12 @@ export class BossMode {
    * 玩家自己开进去才执行。这样两边的选择都有同一个"准备/进门"的可读节奏。
    * 联机只认房主；续层时按同一 seed 延长计划并广播，客机随之进入同一层。
    */
-  chooseEndless(cont) {
+  chooseEndless(cont, risk = false) {
     if (this.phase !== 'endless') return;
     if (!this.isHost && !this.solo) return;
+    // 风险奖励：只有继续挑战才能选强敌变体（领奖直接结束）
+    this.riskNextStage = !!cont && !!risk;
+    this.hexRiskCardPending = !!cont && !!risk;
     this.endlessPending = false;
     this.opts.onHexEndless?.(null);
     if (!cont) {
@@ -6330,6 +10330,13 @@ export class BossMode {
    */
   #finishVictory(exit = false) {
     this.phase = 'victory';
+    // 终局彩带：T1_Light4 彩色烟花在本地玩家头顶放一发，庆祝通关。
+    {
+      const me = this.players.get(this.myId);
+      const px = me?.boat?.pos?.x ?? 0;
+      const pz = me?.boat?.pos?.z ?? 0;
+      this.fx?.play('charLight4', px, 6.5, pz, 1.3);
+    }
     const total = this.stageResults.reduce((s, r) => s + r.elapsed, 0);
     const best = this.stageResults.reduce((bestG, r) => {
       const rank = { S: 4, A: 3, B: 2, C: 1 };
@@ -6464,7 +10471,7 @@ export class BossMode {
       blending: THREE.NormalBlending, depthWrite: false,
       side: THREE.DoubleSide, fog: false,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.93, 1.0, 96), ringMat);
+    const ring = runeBand(bandGeometry(0.93, 1.0, 96), ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(x, 0.36, z);
     ring.scale.set(BOSS_PORTAL.radius, BOSS_PORTAL.radius, 1);
@@ -6476,7 +10483,7 @@ export class BossMode {
     door.position.set(x, BOSS_PORTAL.y + 5.4, z);
     door.lookAt(0, BOSS_PORTAL.y + 5.4, 0);
     this.scene.add(door);
-    const swirlTex = makePortalSwirlTexture();
+    const swirlTex = astralMap('crest');
     const swirlMat = new THREE.MeshBasicMaterial({
       map: swirlTex, color: 0xd8bcff, transparent: true, opacity: 0.9,
       blending: THREE.NormalBlending, depthWrite: false,
@@ -6491,8 +10498,8 @@ export class BossMode {
       color: 0x9d6bff, transparent: true, opacity: 0.95,
       blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
     });
-    const frame = new THREE.Mesh(
-      new THREE.TorusGeometry(1, 0.06, 10, 80), frameMat,
+    const frame = runeBand(
+      bandGeometry(0.85, 1.06, 96), frameMat,
     );
     frame.scale.set(BOSS_PORTAL.doorRadius, BOSS_PORTAL.doorRadius, 1);
     frame.frustumCulled = false;
@@ -6501,8 +10508,8 @@ export class BossMode {
       color: 0xe6d4ff, transparent: true, opacity: 0.8,
       blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
     });
-    const inner = new THREE.Mesh(
-      new THREE.TorusGeometry(1, 0.022, 8, 80), innerMat,
+    const inner = runeBand(
+      bandGeometry(0.9, 1.02, 96), innerMat,
     );
     inner.scale.set(BOSS_PORTAL.doorRadius * 0.9, BOSS_PORTAL.doorRadius * 0.9, 1);
     inner.frustumCulled = false;
@@ -6543,7 +10550,6 @@ export class BossMode {
     pm.mat.dispose();
     pm.ringMat.dispose();
     pm.swirlMat.dispose();
-    pm.swirlTex.dispose();
     pm.frameMat.dispose();
     pm.innerMat.dispose();
     pm.labelMat.dispose();
@@ -6640,8 +10646,13 @@ export class BossMode {
   }
 
   #checkStageEvents() {
+    if (this.realm && (this.realm.active || this.realm.pending(this.boss) || this.boss.staggerTimer>0)) return;
+    if (this.storm && (this.storm.sealed || this.storm.phase === 4 || this.boss?.staggerTimer > 0)) return;
     if (!this.boss || this.boss.dead) return;
+    // 客机不跑刷怪计划：只等房主的 bossSummon 广播，否则两端各刷一波会翻倍
+    if (!this.isHost) return;
     // 血量阈值召唤
+    if (this.trial && (this.trial.sealed || this.trial.phase === 4 || this.weakT > 0 || this.mech)) return;
     for (const wave of this.summonWaves || []) {
       if (wave.fired || this.boss.hpRatio > wave.at) continue;
       if (this.stageElapsed - this.lastSummonAt < MINION_WAVE_INTERVAL * this.summonIntervalScale) continue;
@@ -6661,7 +10672,7 @@ export class BossMode {
           const r = this.arena.radius - 22;
           const x = Math.cos(a) * r;
           const z = Math.sin(a) * r;
-          entries.push({ type: group.id, x, z });
+          entries.push({ type: group.id, x, z, id: this.#allocMinionNetId() });
           idx += 1;
         }
       }
@@ -6674,6 +10685,12 @@ export class BossMode {
     for (const key of Object.keys(this.bossStatus)) {
       this.bossStatus[key] = Math.max(0, this.bossStatus[key] - dt);
     }
+    // 玩家侧状态：「感电」/「灼热」/「禁言」按秒衰减
+    for (const p of this.players.values()) {
+      if (p.shockT > 0) p.shockT = Math.max(0, p.shockT - dt);
+      if (p.mechBurnT > 0) p.mechBurnT = Math.max(0, p.mechBurnT - dt);
+      if (p.silenceT > 0) p.silenceT = Math.max(0, p.silenceT - dt);
+    }
     if (!this.boss) return;
     this.boss.speedScale = (this.bossBaseSpeed || 1)
       * (this.bossStatus.slow > 0 ? 0.4 : 1)
@@ -6683,6 +10700,8 @@ export class BossMode {
     this.boss.status.root = this.bossStatus.root;
     this.boss.status.confuse = this.bossStatus.confuse;
     this.boss.status.silence = this.bossStatus.silence;
+    this.boss.status.heavyWound = this.bossStatus.heavyWound;
+    this.boss.status.launch = this.bossStatus.launch;
     this.boss.status.reverse = this.bossStatus.reverse;
     // dive / confuseCast 已在上面统一递减，这里只负责下发，不能再减一次
     // 沉水状态跳变时补入水/出水演出：压下去时水柱炸起，时效结束破水而出时再来一次
@@ -6854,6 +10873,12 @@ export class BossMode {
     }
   }
 
+  /** 房主分配小怪网络 id（跨关只增不减，避免客机把旧 id 认成新怪） */
+  #allocMinionNetId() {
+    this.minionNetId = (this.minionNetId || 0) + 1;
+    return this.minionNetId;
+  }
+
   #spawnMinions(entries) {
     if (entries.length) audio.play('boss_minion_spawn', { gap: 120 });
     for (const entry of entries) {
@@ -6867,6 +10892,7 @@ export class BossMode {
         def, mesh, pos: new THREE.Vector3(entry.x, 0, entry.z),
         hp: def.hp, maxHp: def.hp, t: Math.random() * 6,
         hitCd: 0, castCd: 0, alive: true, dying: 0, heading: 0, swing: 0,
+        netId: Number(entry.id) || this.#allocMinionNetId(),
         bar: this.#makeMinionHpBar(),
       };
       this.#loadMinionRig(minion);
@@ -6880,7 +10906,7 @@ export class BossMode {
   #loadMinionRig(minion) {
     const def = minion.def;
     const loaded = []; // [url, 该文件的 clip 数]，调试用
-    loadMinionModel(def.model).then(async (gltf) => {
+    const build = async (gltf) => {
       const clips = [...(gltf.animations || [])];
       loaded.push([def.model, (gltf.animations || []).length]);
       if (def.clipModels?.length) {
@@ -6915,6 +10941,9 @@ export class BossMode {
       const atk = named('attack') || match(/attack|atk|bite|claw/i);
       const cast = named('cast') || match(/skill|cast|spell/i);
       const die = named('die') || match(/death|die|dead/i);
+      // 待机 / 格挡：给有这两段动作的小怪用（巨鲸鲨 idle、巨蟹 block）
+      const idle = named('idle') || null;
+      const block = named('block') || null;
 
       minion.mixer = new THREE.AnimationMixer(root);
       if (walk) {
@@ -6937,24 +10966,53 @@ export class BossMode {
         minion.dieAction.setLoop(THREE.LoopOnce, 1);
         minion.dieAction.clampWhenFinished = true;
       }
+      if (idle) {
+        minion.idleAction = minion.mixer.clipAction(idle);
+        minion.idleAction.setLoop(THREE.LoopRepeat, Infinity);
+      }
+      if (block) {
+        minion.blockAction = minion.mixer.clipAction(block);
+        minion.blockAction.setLoop(THREE.LoopOnce, 1);
+        minion.blockAction.clampWhenFinished = true;
+      }
       minion.walkSpeed = walk ? Math.max(0.1, walk.duration || 1) : 1;
-    }).catch(() => {
+    };
+    loadMinionModel(def.model).then(build).catch(async (err) => {
+      // 2026-12-13：一次重试。第二关同时召唤蟹 + 水母时，低配机会在解码阶段
+      // 偶发失败；以前失败直接生成一个 radius 大小的红球，看起来像模型损坏。
+      console.warn('[minion] 模型加载失败，重试一次:', def.id, def.model, err?.message || err);
+      try {
+        await new Promise((r) => setTimeout(r, 600));
+        await build(await loadMinionModel(def.model));
+        return;
+      } catch (err2) {
+        console.error('[minion] 模型加载最终失败，使用占位体:', def.id, def.model, err2?.message || err2);
+      }
+      // 兜底占位体：按 fitHeight 缩小，别再出现「比 BOSS 还大的红球」
+      const r = Math.max(0.6, Math.min(def.radius, (def.fitHeight || def.radius * 2) * 0.45));
       const fallback = new THREE.Mesh(
-        new THREE.SphereGeometry(def.radius, 8, 6),
-        new THREE.MeshStandardMaterial({ color: 0x661122, emissive: 0x330811 }),
+        new THREE.SphereGeometry(r, 12, 10),
+        new THREE.MeshStandardMaterial({ color: 0x661122, emissive: 0x220610, roughness: 0.9 }),
       );
-      fallback.position.y = def.radius;
+      fallback.position.y = r;
       fallback.userData.ownGeometry = true; // 这个几何体是就地新建的，回收时可以释放
       minion.mesh.add(fallback);
     });
   }
 
   #updateMinions(dt) {
-    const alive = [...this.players.values()].filter((p) => p.alive);
+    // 小怪也跟随 BOSS 的锁定口径：草里的人不被点名，草外有人就先追草外的。
+    const alive = this.#stealthTargets();
     for (const m of this.minions) {
       if (!m.alive) continue;
       m.t += dt;
       m.mixer?.update(dt);
+      // 客机：位置向房主快照软对齐（AI 仍本地跑，只负责打自己这端的玩家）
+      if (!this.isHost && m.netX != null) {
+        const k = 1 - Math.exp(-6 * dt);
+        m.pos.x += (m.netX - m.pos.x) * k;
+        m.pos.z += (m.netZ - m.pos.z) * k;
+      }
       // 死亡动作播完再移除，比瞬间消失有打击感
       if (m.dying) {
         m.dying -= dt;
@@ -6963,6 +11021,7 @@ export class BossMode {
       }
       m.hitCd = Math.max(0, m.hitCd - dt);
       m.castCd = Math.max(0, (m.castCd || 0) - dt);
+      m.blockCd = Math.max(0, (m.blockCd || 0) - dt);
       if (!alive.length) continue;
       let target = alive[0];
       let best = Infinity;
@@ -6981,6 +11040,7 @@ export class BossMode {
         // 近战：爪击（原地大弯月，命中即时结算）
         if (m.hitCd <= 0) {
           m.hitCd = m.def.attackCooldown || 1.4;
+          m.idleAction?.stop();
           if (m.attackAction) {
             m.attackAction.reset();
             m.attackAction.play();
@@ -7000,6 +11060,7 @@ export class BossMode {
         // 远程（只有血魔）：停在原地抬手施法，掷出闪电弯刀
         // 伤害在读条飞到之后再结算（见 #updateArcs），视觉和掉血对得上
         m.castCd = m.def.rangedCooldown || 3.4;
+        m.idleAction?.stop();
         if (m.castAction) {
           m.castAction.reset();
           m.castAction.play();
@@ -7011,6 +11072,7 @@ export class BossMode {
         // 巨鲸鲨吐泡泡：停下来鼓鳃张嘴，泡泡延迟 0.32s 才从嘴里出来
         // （对应吐泡泡动作第 8~9 帧的开颌时刻，不然动作还没张嘴泡泡就先飞了）
         m.castCd = m.def.bubbleCooldown || 9;
+        m.idleAction?.stop();
         if (m.castAction) {
           m.castAction.reset();
           m.castAction.play();
@@ -7022,19 +11084,30 @@ export class BossMode {
           minion: m, targetId: target.id,
         });
       } else {
-        // 追到近战距离 / 远程射程内。
-        // 巨鲸鲨是远程炮台：进了泡泡射程后保持在射程外沿，
-        // 冷却期间也往回游，不再一路冲到船脸上只剩咬人。
-        let dir = 1;
-        if (bubbleRange > 0 && d < bubbleRange * 0.62) dir = -1;
-        const step = Math.min(m.def.speed, 14) * dt * dir;
-        m.pos.x += (dx / d) * step;
-        m.pos.z += (dz / d) * step;
-        // 走路动画的播放速度跟着实际移速走，避免“滑步”
-        if (m.walkAction) {
-          m.walkAction.setEffectiveTimeScale(
-            THREE.MathUtils.clamp((m.def.speed || 8) / 6, 0.6, 1.8),
-          );
+        // 巨鲸鲨：进了泡泡射程、吐完一轮还在冷却、且没贴脸时原地待机鼓鳃，
+        // 不再无脑复用 swim 循环；只有太近才往回游，其余情况继续追。
+        const resting = bubbleRange > 0 && d <= bubbleRange && m.castCd > 0
+          && d >= bubbleRange * 0.62;
+        if (resting && m.idleAction) {
+          if (m.walkAction?.isRunning()) m.walkAction.stop();
+          if (!m.idleAction.isRunning()) m.idleAction.play();
+        } else {
+          // 追到近战距离 / 远程射程内。
+          // 巨鲸鲨是远程炮台：进了泡泡射程后保持在射程外沿，
+          // 冷却期间也往回游，不再一路冲到船脸上只剩咬人。
+          let dir = 1;
+          if (bubbleRange > 0 && d < bubbleRange * 0.62) dir = -1;
+          const step = Math.min(m.def.speed, 14) * dt * dir;
+          m.pos.x += (dx / d) * step;
+          m.pos.z += (dz / d) * step;
+          if (m.idleAction?.isRunning()) m.idleAction.stop();
+          // 走路动画的播放速度跟着实际移速走，避免“滑步”
+          if (m.walkAction) {
+            if (!m.walkAction.isRunning()) m.walkAction.play();
+            m.walkAction.setEffectiveTimeScale(
+              THREE.MathUtils.clamp((m.def.speed || 8) / 6, 0.6, 1.8),
+            );
+          }
         }
       }
       m.swing = Math.max(0, m.swing - dt);
@@ -7053,37 +11126,100 @@ export class BossMode {
         me.vel.multiplyScalar(0.86);
       }
     }
+    // 客机把攒下来的小怪伤害 10Hz 批量上报房主，由房主权威扣血/判死
+    if (!this.isHost && this.pendingMinionHits.size) {
+      this.minionHitTimer -= dt;
+      if (this.minionHitTimer <= 0) {
+        this.minionHitTimer = 0.1;
+        this.net?.send({ t: 'bossMinionHit', hits: [...this.pendingMinionHits.values()] });
+        this.pendingMinionHits.clear();
+      }
+    }
     // 血条的坐标/尺寸跟随后处理：上面的循环里有 continue 分支，
     // 放在循环外层才不会漏掉正在死亡动画里的小怪
     this.#syncMinionBars();
   }
 
-  /** 统一的扣血入口：炮弹 / 激光 / 陷阱 / 撞击都走这里 */
+  /** 距最近存活小怪的水平距离（没有小怪返回 Infinity） */
+  #nearestMinionDist(x, z) {
+    let best = Infinity;
+    for (const m of this.minions) {
+      if (!m.alive || m.dying) continue;
+      const d = Math.hypot(m.pos.x - x, m.pos.z - z) - (m.def?.radius || 1);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  /** BOSS 不在脸上时，K 重击转向最近的小怪 */
+  #faceNearestMinion(me) {
+    let best = null;
+    let bd = Infinity;
+    for (const m of this.minions) {
+      if (!m.alive || m.dying) continue;
+      const d = Math.hypot(m.pos.x - me.footPos.x, m.pos.z - me.footPos.z);
+      if (d < bd) { bd = d; best = m; }
+    }
+    if (best) {
+      me.footHeading = Math.atan2(best.pos.x - me.footPos.x, best.pos.z - me.footPos.z);
+    }
+  }
+
+  /**
+   * 下车技能对小怪的范围结算（2026-12-12 用户口径：只给技能加小怪判定，
+   * 小怪吃 60% 伤害；普攻 J 仍然只打 BOSS）。
+   */
+  #damageMinionsAt(x, z, radius, dmg) {
+    if (!(dmg > 0) || !this.minions.length) return;
+    for (const m of this.minions) {
+      if (!m.alive || m.dying) continue;
+      if (Math.hypot(m.pos.x - x, m.pos.z - z) <= radius + (m.def?.radius || 1)) {
+        this.#damageMinion(m, dmg);
+      }
+    }
+  }
+
+  /** 统一的扣血入口：炮弹 / 激光 / 陷阱 / 撞击 / 角色技能都走这里 */
   #damageMinion(m, dmg) {
-    if (!m || !m.alive || m.dying) return 0;
+    if (!m || !m.alive || m.dying || !Number.isFinite(dmg) || dmg <= 0) return 0;
+    // 客机：小怪血量与死亡由房主权威结算。本机只做受击表现，
+    // 伤害攒 0.1s 批量上报房主（#updateMinions 末尾），避免两端血条/死活不一致。
+    if (!this.isHost && !this.solo) {
+      this.#minionHitFeedback(m, dmg);
+      const q = this.pendingMinionHits.get(m.netId);
+      if (q) q.dmg += dmg;
+      else this.pendingMinionHits.set(m.netId, { id: m.netId, dmg });
+      return Math.min(m.hp, dmg);
+    }
     const dealt = Math.min(m.hp, dmg);
-    m.hp -= dmg;
+    m.hp -= dealt;
+    this.#minionHitFeedback(m, dmg, dealt);
+    if (m.hp <= 0) this.#killMinion(m);
+    return dealt;
+  }
+
+  /** 小怪受击表现：举盾格挡、金色碎裂、飘字（客机也播，数值仍以房主为准） */
+  #minionHitFeedback(m, dmg, dealt = Math.min(m.hp, dmg)) {
+    // 巨蟹举盾：命中但没打死时短暂格挡，冷却 1.4s 避免连发子弹把动作刷烂
+    if (m.blockAction && m.hp > 0 && (m.blockCd || 0) <= 0) {
+      m.blockCd = 1.4;
+      m.blockAction.reset();
+      m.blockAction.play();
+    }
     this.#spawnBurst(m.pos.x, 1.6, m.pos.z, 0xffcf6a, 0.5);
     // 小怪也跳同一个字表，尺寸比 BOSS 小一号（0.75）
     this.#spawnDamageText(dealt, m.pos.x, (m.def.fitHeight || 3) * 0.75, m.pos.z, {
       crit: dealt >= 40,
       scale: 0.75,
     });
-    if (m.hp <= 0) this.#killMinion(m);
-    return dealt;
   }
 
   #killMinion(m) {
     if (m.dying) return;
-    m.dying = m.dieAction ? Math.max(0.8, m.dieAction.getClip().duration * 0.9) : 0.4;
-    m.walkAction?.stop();
-    if (m.attackAction) m.attackAction.stop();
-    if (m.dieAction) {
-      m.dieAction.reset();
-      m.dieAction.play();
-    }
-    this.fx.play('explosion', m.pos.x, 1.0, m.pos.z);
+    this.#startMinionDeath(m);
     this.opts.onToast?.(`💥 击破 ${m.def.name}`);
+    // 客机不权威：补箱子/广播死亡都只由房主做，客机等 bossMinionDead
+    if (!this.isHost && !this.solo) return;
     // 场上箱子太少时，小怪倒下补一个箱子
     if (this.itemBoxes.filter((b) => b.active).length < MINION_DROP_BOX_MIN) {
       const inactive = this.itemBoxes.find((b) => !b.active);
@@ -7094,6 +11230,21 @@ export class BossMode {
         inactive.z = m.pos.z;
       }
     }
+    if (this.isHost) this.net?.send({ t: 'bossMinionDead', id: m.netId });
+  }
+
+  /** 倒地演出：两端共用（房主判死 / 客机收广播） */
+  #startMinionDeath(m) {
+    m.dying = m.dieAction ? Math.max(0.8, m.dieAction.getClip().duration * 0.9) : 0.4;
+    m.walkAction?.stop();
+    m.idleAction?.stop();
+    m.blockAction?.stop();
+    if (m.attackAction) m.attackAction.stop();
+    if (m.dieAction) {
+      m.dieAction.reset();
+      m.dieAction.play();
+    }
+    this.fx.play('explosion', m.pos.x, 1.0, m.pos.z);
   }
 
   #removeMinion(m) {
@@ -7148,13 +11299,27 @@ export class BossMode {
   }
 
   #resetItemBoxes() {
-    for (const b of this.itemBoxes) {
+    const offsets = this.bossDef.id === 'knight_thunder' ? [[32,-6],[0,35],[-32,6],[0,-35]] : [];
+    for (const [index,b] of this.itemBoxes.entries()) {
+      const spot = ARENA_ITEM_SPOTS[index];
+      [b.x,b.z] = offsets[index] || [spot.x,spot.z];
       b.active = true;
       b.timer = 0;
     }
   }
 
   #updateItemBoxes(dt) {
+    // 下车角色战（怪物模式 / 海克斯共用这套流程）：场地只留 BOSS 与角色，
+    // 道具箱整体收起并停用拾取 —— 人已经站在地面上，踩着箱子开道具既不合理，
+    // 2.4m 的大箱子在贴脸近战镜头里还会挡住 BOSS 的抬手动作。
+    // 只切 visible + 提前 return：箱子的 active/timer 一律原样保留，
+    // 复活回到驾驶座后自动恢复，不需要重建 boxField。
+    const onFoot = !!this.players.get(this.myId)?.onFoot;
+    if (onFoot !== this._boxesHiddenFoot) {
+      this._boxesHiddenFoot = onFoot;
+      this.boxField?.setVisible?.(!onFoot);
+    }
+    if (onFoot) return;
     for (const box of this.itemBoxes) {
       if (!box.active) {
         box.timer -= dt;
@@ -7209,10 +11374,15 @@ export class BossMode {
 
   #bindInput() {
     if (!this.input) return;
-    // 怪物模式保留 W/↑ 油门，道具槽改用 Q/E/1
+    // 怪物模式保留 W/↑ 油门，道具槽改用 Q/E/1。
+    // skillMode 必须显式归位：input 是全局单例，若上一局是在下车状态结束的，
+    // 它会残留 true，把这一局的 Q/E/1 全吞掉。
     this.input.bossItemMode = true;
+    this.input.skillMode = false;
     this.input.onItem = (slot) => {
       if (this.phase !== 'fight') return;
+      // 下线战斗阶段 1 键让给角色技能，道具槽只认船内状态（双保险）
+      if (this.players.get(this.myId)?.onFoot) return;
       const item = this.myItems[slot];
       if (!item) return;
       this.myItems[slot] = null;
@@ -7230,42 +11400,49 @@ export class BossMode {
   }
 
   // 对 BOSS 造成伤害：本地记账 + 客机上报主机
-  #dealBossDamage(dmg, { crit = false, pos = null, owner = null, status = null, stagger = 0 } = {}) {
+  #dealBossDamage(dmg, { crit = false, pos = null, owner = null, status = null, stagger = 0, contributors = null, weak = false, hero = false } = {}) {
     // 破甲标枪的虚弱窗口：受伤 ×1.6，同时攻击累积的韧性 ×2
     if ((this.bossStatus.vulnerable || 0) > 0) {
       dmg *= 1.6;
       stagger *= 2;
     }
+    // 重伤窗口：比虚弱弱一档的奖励，和虚弱叠乘但不额外翻倍破韧
+    if ((this.bossStatus.heavyWound || 0) > 0) dmg *= 1.35;
     // 被深水炸弹压在水里时是奖励窗口：挨打 +25%
     if ((this.bossStatus.dive || 0) > 0) dmg *= 1.25;
     // 第二关：四核全破后的弱点窗口
     if (this.weakT > 0) dmg *= BOSS_CORE_WAVE.weaknessMul;
     // 破韧跪地：前三关的破防窗口，全场伤害 ×damageMul
     if (this.boss?.staggerTimer > 0) dmg *= BOSS_STAGGER.damageMul;
-    if (!this.boss || this.boss.dead || dmg <= 0) return 0;
+    if (!this.boss || this.boss.dead || !Number.isFinite(dmg) || dmg <= 0) return 0;
     // 腐朽的（精英前缀）：护壳窗口内完全免疫，不跳伤害数字也不计输出
     if (this.prefixInvulnT > 0) return 0;
     // 腾空到高空时不可命中：不跳伤害数字、不记输出统计、不叠韧性，
     // 否则血条不动却满屏“-120”，玩家会以为打中了但没生效。
     if (this.boss.airborne) return 0;
     const byId = owner || this.myId;
-    this.totalDamage += dmg;
-    this.damageByPlayer.set(byId, (this.damageByPlayer.get(byId) || 0) + dmg);
-    this.#addAggro(byId, dmg);
     const b = this.boss;
+    const requested = dmg;
+    dmg = this.#applyBossHit(contributors || [byId], requested);
+    if (!dmg) return 0;
+    if (hero) weak = this.#heroFlank(byId);
+    if (this.isHost) this.#rewardBossHit(byId, weak, status);
     const x = pos?.x ?? b.pos.x;
     const z = pos?.z ?? b.pos.z;
     this.#spawnDamageText(
       dmg, x, Math.max(2.4, (b.def.height || 6) * 0.55), z,
-      { crit: crit || dmg >= 40 },
+      { crit: crit || dmg >= 40, weak: weak || this.weakT > 0 },
     );
-    this.boss.applyDamage(dmg);
-    // 天使分身：打到真身就破幻并破韧 1.5 秒（分身本身不参与伤害判定）
-    if (this.seraphClones) this.#breakSeraphClones();
     // 自己的伤害才有金属闷响（队友/AI 的命中不播，否则就是一路嘟嘟嘟）
     // 弱点窗口内换成更"脆"的暴击音
     if (byId === this.myId) {
-      audio.play(this.weakT > 0 ? 'weak_crit' : 'boss_damage_ranged', { gap: 90 });
+      audio.play(weak || crit || this.weakT > 0 ? 'weak_crit' : 'boss_damage_ranged', { gap: 120 });
+      if ((weak || crit) && this.stageElapsed >= (this.nextImpact || 0)) {
+        this.nextImpact = this.stageElapsed + 0.28;
+        this.hitStop = Math.max(this.hitStop, crit ? 0.045 : 0.025);
+        this.#shakeCamera(crit ? 0.32 : 0.16);
+        if (weak) this.skillFx.sparks({ x, y: 2.5, z, color: 0x67eaff, count: 10, up: 3, spread: 1.5 });
+      }
     }
     // 韧性只在主机结算：客机把自己的增量塞进 bossHit 一起上报，
     // 否则三端各自破韧会出现“我这边跪了你那边还站着”。
@@ -7274,10 +11451,12 @@ export class BossMode {
     }
     if (!this.isHost) {
       // 顺带把控制状态送上去：BOSS 的 AI 只在主机跑，客机的 debuff 不送等于没放
-      const hit = { id: 'boss', dmg };
+      const hit = { id: 'boss', dmg: requested };
+      if (hero) hit.hero = true;
+      else if (weak) hit.weak = true;
       if (status) hit.status = status;
       if (stagger > 0) hit.stagger = stagger;
-      this.net?.send({ t: 'bossHit', from: this.myId, hits: [hit] });
+      this.net?.send({ t: 'bossHit', stage:this.stage, from: this.myId, hits: [hit] });
     }
     return dmg;
   }
@@ -7316,6 +11495,8 @@ export class BossMode {
       this.#spawnBurst(x, 2.4, z, 0xffb15a, 0.9);
       this.#damageCore(core.i, coreDmg);
       this.net?.send({ t: 'bossCoreHit', i: core.i, dmg: coreDmg, from: this.myId });
+      // 核心爆点同步：飘字已由 bossCoreHit 让各端 #damageCore 自己播，这里只补火星。
+      this.#broadcastHitFx({ x, y: 2.4, z, bursts: [{ color: 0xffb15a, scale: 0.9 }] });
       return;
     }
     const mul = this.#weaknessMul(x, z, extra?.owner);
@@ -7325,20 +11506,105 @@ export class BossMode {
     const weak = mul >= 1.2;
     let stagger = dmg * (weak ? BOSS_STAGGER.gainWeak : BOSS_STAGGER.gainOther);
     if (b.state === 'telegraph') stagger += dmg * BOSS_STAGGER.gainTelegraph;
-    this.#dealBossDamage(dmg, { crit: mul >= 2, pos: { x, z }, owner: extra?.owner, stagger });
+    const dealt = this.#dealBossDamage(dmg, { crit: !!extra?.crit || mul >= 2, weak, pos: { x, z }, owner: extra?.owner, stagger });
     // 潮汐·连击：连续命中叠层，2 秒不中就清零（在 #updatePlayers 里递减）
     const hb = this.hexBuffs.get(extra?.owner || this.myId);
     if (hb && this.hexMods.comboStackPct) {
       hb.comboStack = Math.min(10, (hb.comboStack || 0) + 1);
       hb.comboT = 2;
     }
-    this.#spawnBurst(x, 1.5, z, def.color || 0xffd28a, weak ? 1.2 : 0.72);
+    const mainColor = def.color || 0xffd28a;
+    const mainScale = weak ? 1.2 : 0.72;
+    this.#spawnBurst(x, 1.5, z, mainColor, mainScale);
     if (weak) this.#spawnBurst(x, 2.4, z, 0xff6a30, 1.0);
+    // 主炮爆点与伤害飘字同步：房主自己开火也发，客机才看得到打中反馈。
+    // 主炮原本不震屏，这里也不加，保持本机手感不变。
+    this.#broadcastHitFx({
+      x, y: 1.5, z,
+      bursts: [
+        { color: mainColor, scale: mainScale },
+        ...(weak ? [{ dy: 0.9, color: 0xff6a30, scale: 1 }] : []),
+      ],
+      dmg: dealt, crit: mul >= 2,
+      dmgY: Math.max(2.4, (b.def.height || 6) * 0.55),
+    });
+  }
+
+  #applyBossHit(contributors, amount) {
+    if (!this.boss || this.prefixInvulnT > 0) return 0;
+    if (this.trial?.sealed) {
+      const floor = this.boss.maxHp * 0.5;
+      const protection = this.trial.result === 'active' ? 0.25 : 1;
+      amount = Math.min(amount * protection, Math.max(0, this.boss.hp - floor));
+    }
+    if (this.storm) amount = this.storm.cap(this.boss.hp, this.boss.maxHp, amount);
+    if (this.realm) amount = this.realm.cap(this.boss.hp, this.boss.maxHp, amount);
+    const dealt = this.boss.applyDamage(amount);
+    if (!(dealt > 0)) return 0;
+    this.totalDamage += dealt;
+    const share = dealt / contributors.length;
+    for (const owner of contributors) {
+      this.damageByPlayer.set(owner, (this.damageByPlayer.get(owner) || 0) + share);
+      this.#addAggro(owner, share);
+    }
+    if (this.seraphClones && !this.boss.dead) this.#breakSeraphClones();
+    return dealt;
   }
 
   #addAggro(id, dmg) {
     if (!id) return;
     this.aggro.set(id, (this.aggro.get(id) || 0) + dmg);
+  }
+
+  #applyBeacon(target, msg, heal, ratio) {
+    if (!target.alive) {
+      this.#respawnPlayer(target, { consumeRevive: false, hpRatio: ratio });
+      return;
+    }
+    const before = target.hp;
+    const maxHp = target.maxHp || PLAYER_MAX_HP;
+    target.hp = msg.src === 'heroUltRevive'
+      ? Math.max(before, Math.round(maxHp * ratio))
+      : Math.min(maxHp, before + heal);
+    this.#recordHeal(msg.by || msg.id, target.hp - before);
+  }
+
+  #healedHealth(ids) {
+    return Object.fromEntries(ids.map((id) => [id, this.players.get(id)?.hp]));
+  }
+
+  /** 结算统计：按治疗者累计治疗量（只记真正加上去的血，过量治疗不算） */
+  #recordHeal(id, amount) {
+    if (!id || !(amount > 0)) return;
+    this.healByPlayer.set(id, (this.healByPlayer.get(id) || 0) + amount);
+  }
+
+  /** 结算统计：救援次数（把队友从沉船状态拉起来才 +1） */
+  #recordRescue(id) {
+    if (!id) return;
+    this.rescueByPlayer.set(id, (this.rescueByPlayer.get(id) || 0) + 1);
+  }
+
+  /** 阶段 MVP：输出 1.0 / 治疗 0.7 / 救援 150 / 承伤 -0.25 的粗排，只用于展示 */
+  #stageMvp() {
+    let best = null;
+    let bestScore = 0;
+    for (const p of this.players.values()) {
+      const score = (this.damageByPlayer.get(p.id) || 0)
+        + (this.healByPlayer.get(p.id) || 0) * 0.7
+        + (this.rescueByPlayer.get(p.id) || 0) * 150
+        - (p.taken || 0) * 0.25;
+      if (score > bestScore) {
+        bestScore = score;
+        best = {
+          id: p.id,
+          name: this.order.find((e) => e.id === p.id)?.name || p.id,
+          score: Math.round(score),
+          me: p.id === this.myId,
+        };
+      }
+    }
+    return best;
   }
 
   /** 当前被 BOSS 盯上的人（最近输出最高） */
@@ -7360,15 +11626,73 @@ export class BossMode {
     }
   }
 
-  // ---------- 双人协同：靠近充能 → 两人同时按 F 才是合击 ----------
+  // ---------- 协同：靠近充能 → 双人同时按 F（赛艇阶段）/ 全员 1 秒内按 F（下车角色挑战）----------
+  // 参赛者位置：下车后用 footPos，否则用 boat.pos。协同累积与合击距离都读这个，
+  // 否则下车后船停在原地，两个角色明明站一起却判成"离队友太远"。
+  #comboPos(p) {
+    return (p?.onFoot && p.footPos) ? p.footPos : p?.boat?.pos;
+  }
+
+  /**
+   * 全队协同就绪：每个真人参赛者（非 AI、非自己）的 charge 都必须 ≥100。
+   * AI 陪练不单独攒协同（它们由房主自动带），视为就绪。
+   * comboPeers 4Hz 广播、2s 过期，正常联机下每 0.25s 刷新一次；掉线者过期后不算阻塞。
+   */
+  #allTeammatesComboReady() {
+    if (this.solo) return true;
+    for (const entry of this.order || []) {
+      if (entry.ai || entry.id === this.myId) continue;
+      const v = this.comboPeers.get(entry.id);
+      // 还没上报过的真人 = 没就绪（第一次上报前 HUD 会显示未就绪，符合预期）
+      if (!v || v.charge < 100) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 房主最终闸门（2026-12-05 用户要求）：本机 + 每个真人队友的 charge 必须都 ≥100，
+   * 且队友进度必须是 2 秒内的新鲜数据。客机只能用这个结果决定放行/拒绝，
+   * 绝不允许「客机自己满了就 fire」——房主没满时任何端都不能释放。
+   */
+  #hostTeamComboReady() {
+    if (this.comboCharge < 100) return false;
+    if (this.solo) return true;
+    for (const entry of this.order || []) {
+      if (entry.ai || entry.id === this.myId) continue;
+      const v = this.comboPeers.get(entry.id);
+      if (!v || v.t <= 0 || v.charge < 100) return false;
+    }
+    return true;
+  }
+
+  #heroFlank(id) {
+    const player = this.players.get(id);
+    return !!player?.onFoot && !!player.footPos && this.#weaknessMul(player.footPos.x, player.footPos.z, id) >= 1.2;
+  }
+
+  #rewardBossHit(id, weak, status) {
+    if (status?.silence > 0 && !this.boss.dead && this.boss.interruptCast()) this.#rewardParty('interrupt', id);
+    if (weak) this.#rewardParty('flank', id);
+  }
+
+  #rewardParty(kind, id = null) {
+    if (!this.isHost || this.phase !== 'fight' || (id != null && this.players.get(id)?.ai)) return;
+    const bonus = this.partyCharge.award(kind, id, this.stageElapsed);
+    if (!bonus) return;
+    this.comboCharge = this.partyCharge.receive(bonus, this.comboCharge, this.stageElapsed);
+    this.net?.send({ t: 'bossComboState', from: this.myId, stage: this.stage, bonus, c: Math.floor(this.comboCharge) });
+  }
+
   #updateCombo(dt, me) {
     this.comboCd = Math.max(0, this.comboCd - dt);
+    this.teamUltCd = Math.max(0, this.teamUltCd - dt);
     // 队友进度 2 秒没更新就当过期，避免 HUD 一直挂着旧数字
     for (const [id, v] of this.comboPeers) {
       v.t -= dt;
       if (v.t <= 0) this.comboPeers.delete(id);
     }
-    if (!this.localBoat) return;
+    const myPos = this.#comboPos(me);
+    if (!myPos) return;
 
     const mates = [...this.players.values()].filter(
       (p) => p.alive && p.id !== this.myId && me?.alive,
@@ -7376,10 +11700,9 @@ export class BossMode {
     let near = null;
     let nearD = Infinity;
     for (const p of mates) {
-      const d = Math.hypot(
-        p.boat.pos.x - this.localBoat.pos.x,
-        p.boat.pos.z - this.localBoat.pos.z,
-      );
+      const pp = this.#comboPos(p);
+      if (!pp) continue;
+      const d = Math.hypot(pp.x - myPos.x, pp.z - myPos.z);
       if (d < nearD) { nearD = d; near = p; }
     }
     this.comboMateId = near?.id || null;
@@ -7390,10 +11713,20 @@ export class BossMode {
     } else if (near && nearD < 24 && this.phase === 'fight') {
       // 两个人靠在一起才能攒协同：分开躲技能就会掉
       this.comboCharge = Math.min(100, this.comboCharge + dt * 16);
+    } else if (this.solo && this.phase === 'fight' && me?.onFoot) {
+      // 单人挑战：只有自己一个参赛者，没有"队友靠近"可言；
+      // 下车角色战中改为缓慢自攒，否则协同永远为 0，全员大招在单人模式根本放不出来。
+      // 速率压到联机的一半（8/s ≈ 12.5s 攒满），保持大招的珍贵感。
+      this.comboCharge = Math.min(100, this.comboCharge + dt * 8);
     } else {
-      this.comboCharge = Math.max(0, this.comboCharge - dt * 12);
+      if (this.stageElapsed >= this.partyCharge.until) this.comboCharge = Math.max(0, this.comboCharge - dt * 12);
     }
-    this.comboReady = this.comboCharge >= 100 && this.comboCd <= 0;
+    // 全队门槛（2026-12-05 用户要求）：所有真人参赛者的协同都必须满，不能各自满了各自放。
+    // comboPeers 由 bossComboState 广播同步，每台端拿到的全队进度一致；AI 陪练自动满足。
+    const teamReady = this.#allTeammatesComboReady();
+    // 用户口径：F 大招无次数/冷却限制，只要协同值集满就能放；
+    // 释放后 comboCharge 归零，重新攒满本身就是间隔，不再叠加 teamUltCd 闸门。
+    this.comboReady = this.comboCharge >= 100 && teamReady && this.comboCd <= 0;
     if (this.comboReady && !this.comboReadyPrev) audio.play('synergy');
     this.comboReadyPrev = this.comboReady;
 
@@ -7401,10 +11734,36 @@ export class BossMode {
     this.comboSyncT -= dt;
     if (this.comboSyncT <= 0) {
       this.comboSyncT = 0.25;
-      this.net?.send({ t: 'bossComboState', from: this.myId, c: Math.round(this.comboCharge) });
+      this.net?.send({ t: 'bossComboState', from: this.myId, c: Math.floor(this.comboCharge) });
     }
 
-    // 预备窗口：1.2 秒内两边都按下 F 才算“同时”
+    // ---- 全员团队大招窗口：1.5 秒内所有存活真人必须一起按 F ----
+    if (this.teamUltArmed) {
+      this.teamUltArmT = Math.max(0, this.teamUltArmT - dt);
+      if (this.teamUltArmT <= 0) {
+        this.teamUltArmed = false;
+        // 结算权只归房主/单人：客机收到 arm 后只走演出时钟，不能自行 fire。
+        // 窗口结束时再校验一次：全队协同必须满，且每个存活真人都按过 F。
+        if (!this.teamUltFired && (this.isHost || this.solo)) {
+          if (!this.#hostTeamComboReady()) {
+            this.teamUltPeers.clear();
+            this.#clearTeamUltLock();
+            this.opts.onToast?.('协同中断：全队协同值不足');
+            if (!this.solo) this.net?.send({ t: 'bossTeamUlt', op: 'reject', to: '*', by: this.myId, why: 'combo' });
+          } else if (!this.#teamUltAllPressed()) {
+            this.teamUltPeers.clear();
+            this.#clearTeamUltLock();
+            this.opts.onToast?.('协同没接上：全队要在 1 秒内一起按 F');
+            if (!this.solo) this.net?.send({ t: 'bossTeamUlt', op: 'reject', to: '*', by: this.myId, why: 'press' });
+          } else {
+            this.opts.onToast?.('⚡ 协同终焉 · 全员裁决！');
+            this.#fireTeamUlt();
+          }
+        }
+      }
+    }
+
+    // ---- 双人合击预备窗口（赛艇阶段，保留原逻辑）----
     if (this.comboArmed) {
       this.comboArmT = Math.max(0, this.comboArmT - dt);
       if (this.comboArmT <= 0 && this.comboArmed) {
@@ -7412,14 +11771,19 @@ export class BossMode {
         this.opts.onToast?.('协同没接上：需要队友在同一时间按 F');
       }
     }
-    // 单人陪练：按下 F 后 AI 隔 0.35s“跟着按”，模拟双人合击
     if (this.comboAiArmT > 0) {
       this.comboAiArmT -= dt;
       if (this.comboAiArmT <= 0) this.#fireCombo(this.comboAiMate);
     }
 
     const held = !!this.input?.combo;
-    if (held && !this.comboHeld) this.#armCombo(near);
+    if (held && !this.comboHeld) {
+      // 团队大招窗口开着时，所有人的 F 都算补按（包括还在船上的队友）；
+      // 窗口没开才按原逻辑分角色 / 赛艇合击。
+      if (this.teamUltArmed && !this.teamUltFired) this.#teamUltPressSelf();
+      else if (me?.onFoot) this.#armTeamUlt();
+      else this.#armCombo(near);
+    }
     this.comboHeld = held;
   }
 
@@ -7485,6 +11849,546 @@ export class BossMode {
     });
   }
 
+  // ---------- 全员团队大招（角色挑战 BOSS）----------
+  /**
+   * 任一下车参赛者按 F：只是「请求」。
+   * 房主/单人本机直接开窗口；客机必须把请求送给房主，由房主复核全队协同后统一广播。
+   */
+  #armTeamUlt() {
+    const me = this.players.get(this.myId);
+    if (!me?.onFoot || !me.alive) return;
+    // 已经开了窗口：这次按下算“补按”，只登记名单，不重置窗口。
+    if (this.teamUltArmed) { this.#teamUltPressSelf(); return; }
+    if (!this.comboReady) {
+      this.opts.onToast?.('协同未满：需要全队协同值都攒满');
+      return;
+    }
+    // 用户口径：从按下 F 到特效结束全程无敌，预备窗口也一起算进去。
+    me.teamUltPrepT = 1.6;
+    // 按下 F 当帧就锁住走位/闪避/攻击，预备窗口内也不许乱跑；fire 后由演出时长续锁。
+    // 1.6s = 1.0s 窗口 + 最多 ~0.5s 的网络到达差，保证收到 fire 前不会提前解锁。
+    me.teamUltLockT = Math.max(me.teamUltLockT || 0, 1.6);
+    if (this.isHost || this.solo) {
+      this.#hostStartTeamUlt(this.myId);
+      return;
+    }
+    // 客机先进入本地预备态，等房主统一广播 arm；房主没放行前不会自己放。
+    this.net?.send({ t: 'bossTeamUlt', op: 'request', by: this.myId });
+    this.opts.onToast?.('⚡ 协同终焉已请求 · 等房主确认全队状态');
+  }
+
+  /** 窗口内按 F：所有人（包括还在船上的队友）都能补按，只登记不重置窗口 */
+  #teamUltPressSelf() {
+    const me = this.players.get(this.myId);
+    if (!me?.alive || !this.teamUltArmed || this.teamUltFired) return;
+    if (!this.comboReady) {
+      this.opts.onToast?.('协同未满：需要全队协同值都攒满');
+      return;
+    }
+    me.teamUltPrepT = 1.6;
+    me.teamUltLockT = Math.max(me.teamUltLockT || 0, 1.6);
+    if (this.isHost || this.solo) this.#hostTeamUltPress(this.myId);
+    else this.net?.send({ t: 'bossTeamUlt', op: 'request', by: this.myId });
+  }
+
+  /** 房主：登记窗口内某位真人补按 F（不重置窗口） */
+  #hostTeamUltPress(by) {
+    if (!this.isHost && !this.solo) return;
+    if (!this.teamUltArmed || this.teamUltFired) return;
+    const p = this.players.get(by);
+    if (!p?.alive) return;
+    if (this.teamUltPeers.has(by)) return;
+    p.teamUltPrepT = this.teamUltArmT;
+    this.teamUltPeers.add(by);
+    const name = this.order?.find((o) => o.id === by)?.name || '队友';
+    this.opts.onToast?.(`⚡ ${name} 已按下 F`);
+    this.net?.send({ t: 'bossTeamUlt', op: 'arm', by, peers: [by] });
+  }
+
+  /** 窗口结束时：所有存活真人玩家（无论下车/船上）都必须在窗口内按过 F */
+  #teamUltAllPressed() {
+    const need = [];
+    for (const p of this.players.values()) {
+      if (!p || p.ai || !p.alive) continue;
+      need.push(p.id);
+    }
+    return need.length > 0 && need.every((id) => this.teamUltPeers.has(id));
+  }
+
+  /**
+   * 统一的协同演出排程：房主广播 fire 后，所有客户端都再等 startIn 才开场。
+   * 这样卡片的出现、骨骼起手、收势落在同一时间点附近，不会各家各播各的。
+   */
+  #scheduleTeamUltShow(data) {
+    const lead = Math.max(0, Number(data.startIn) || 0);
+    this.teamUltPending = { ...data, t: lead };
+    // 从开场前就锁住参战者：预备窗口结束到卡片出现之间也不许走动/放技能。
+    for (const e of data.participants || []) {
+      const q = this.players.get(e.id);
+      if (q) q.teamUltLockT = Math.max(q.teamUltLockT || 0, lead + TEAM_ULT_SHOW_LOCK);
+    }
+  }
+
+  /** 排程倒计时：到点后再播过场卡片与整段特效时间轴。 */
+  #updateTeamUltPending(dt) {
+    const pend = this.teamUltPending;
+    if (!pend) return;
+    pend.t -= dt;
+    if (pend.t > 0) return;
+    this.teamUltPending = null;
+    this.teamUltCutsceneT = 3.0;
+    this.#showTeamUltCutscene(pend.names || [], pend.cards);
+    // B 版协同语音：和卡片同一帧起，全端都播（房主/客机走的是同一个入口）
+    this.#playTeamUltVoices(pend.cards);
+    this.#playTeamUltFx(pend.participants || [], pend.bx || 0, pend.bz || 0, pend.onImpact);
+  }
+
+  /**
+   * B 版协同语音：所有人听得到全部参赛角色的台词。
+   * 不新增网络消息 —— cards 是 fire 载荷里已有的字段，每张卡自带 characterId。
+   * 同一个角色重复出现只喊一句（5 个相同角色叠 5 遍只会变成噪音）。
+   */
+  #playTeamUltVoices(cards) {
+    const mine = this.charRigs?.get(this.myId)?.def?.id || '';
+    const ids = [];
+    for (const card of cards || []) {
+      const id = card?.characterId;
+      if (!id || !VOICE_CHARS.has(id) || ids.includes(id)) continue;
+      ids.push(id);
+    }
+    ids.slice(0, 5).forEach((id, i) => {
+      audio.play(`voice_${id}_ult_team`, {
+        gap: 0,
+        vol: 0.8,
+        at: i * TEAM_ULT_VOICE_STEP,
+        // 别人的声音是"隔着距离"来的：低通削掉高频嘶鸣，错峰后才不像五个人贴脸喊
+        lowpass: id === mine ? 0 : 2200,
+      });
+    });
+  }
+
+  /** 窗口失败/被拒绝：解除本机真人的协同移动锁，别把人一直定在原地。 */
+  #clearTeamUltLock() {
+    for (const p of this.players.values()) {
+      if (p && !p.ai) {
+        p.teamUltLockT = 0;
+        p.teamUltPrepT = 0;
+      }
+    }
+  }
+
+  /** 只有房主能开窗口；任何真人未满都发送 reject，窗口不启动。 */
+  #hostStartTeamUlt(by) {
+    if (!this.isHost) return;
+    // 窗口已经开着：这次请求就是“补按”，只登记，不重置倒计时。
+    if (this.teamUltArmed && !this.teamUltFired) {
+      this.#hostTeamUltPress(by);
+      return;
+    }
+    if (!this.#hostTeamComboReady()) {
+      if (by === this.myId) this.#clearTeamUltLock();
+      if (by === this.myId) this.opts.onToast?.('协同未满：需要全队协同值都攒满');
+      if (by !== this.myId) {
+        this.net?.send({ t: 'bossTeamUlt', op: 'reject', to: by, by: this.myId });
+      }
+      return;
+    }
+    const p = this.players.get(by);
+    if (!p || !p.alive || !p.onFoot) {
+      if (by !== this.myId) {
+        this.net?.send({ t: 'bossTeamUlt', op: 'reject', to: by, by: this.myId, why: 'foot' });
+      }
+      return;
+    }
+    this.teamUltArmed = true;
+    // 联机给 1.0 秒让所有真人补按 F；单人没有“同时按”的需求，保持短窗口。
+    this.teamUltArmT = this.solo ? 0.35 : 1.0;
+    this.teamUltFired = false;
+    this.teamUltPeers.clear();
+    this.teamUltPeers.add(by);
+    // 发起者从按下 F 起就无敌（预备窗口 + 整段演出），房主权威副本同样生效。
+    p.teamUltPrepT = 1.6;
+    p.teamUltLockT = Math.max(p.teamUltLockT || 0, 1.6);
+    this.net?.send({ t: 'bossTeamUlt', op: 'arm', by, peers: [by] });
+    this.opts.onToast?.(this.solo
+      ? '⚡ 协同终焉已预备 · 全员裁决即将发动！'
+      : '⚡ 协同终焉已预备 · 全队 1 秒内按 F！');
+    // AI 陪练自动在 0.2~0.7s 内跟着按，保证每个 AI 都成为一条光束
+    let delay = 0.2;
+    for (const q of this.players.values()) {
+      if (!q.ai || !q.alive) continue;
+      this.#scheduleAiTeamUlt(q, delay);
+      delay += 0.12;
+    }
+  }
+
+  /** AI 陪练在窗口内自动加入（用现成的 delayed-hit 队列推进，避免额外定时器） */
+  #scheduleAiTeamUlt(p, delay) {
+    if (!this.teamUltDelayed) this.teamUltDelayed = [];
+    this.teamUltDelayed.push({ id: p.id, t: delay });
+  }
+
+  #updateTeamUltDelayed(dt) {
+    const list = this.teamUltDelayed;
+    if (!list?.length) return;
+    for (const item of list) item.t -= dt;
+    this.teamUltDelayed = list.filter((item) => {
+      if (item.t > 0) return true;
+      if (this.teamUltArmed && !this.teamUltFired) {
+        this.teamUltPeers.add(item.id);
+        this.net?.send({ t: 'bossTeamUlt', op: 'arm', by: item.id, peers: [item.id] });
+      }
+      return false;
+    });
+  }
+
+  /**
+   * 结算：只有房主/单人能进这里；全队每个存活参赛者都有一条光束，
+   * 伤害由房主算一次并广播，客机只按 fire 消息重建演出。
+   */
+  #fireTeamUlt() {
+    const b = this.boss;
+    if (!b || b.dead || this.teamUltFired) return;
+    if (!this.isHost && !this.solo) return;
+    // 联机里即使 solo 标记异常为 true，客机也绝不允许自行结算/自行播过场。
+    // 释放权只归房主；客机只能等 op:'fire' 广播。
+    if (!this.isHost && this.net) return;
+    this.teamUltFired = true;
+    this.teamUltFiredAt = performance.now();
+    this.comboCharge = 0;
+    this.comboReady = false;
+    this.teamUltCd = 0;
+    this.teamUltArmed = false;
+
+    // 全员参与：真人 + AI 都从各自的 footPos/boat.pos 打一条光向 BOSS。
+    // teamUltPeers 只记「谁按了 F」，不决定光束数量，避免漏按的人没有演出。
+    const participants = [];
+    for (const p of this.players.values()) {
+      if (!p || !p.alive) continue;
+      const pos = this.#comboPos(p);
+      if (pos) participants.push({ id: p.id, x: +pos.x.toFixed(2), z: +pos.z.toFixed(2), ai: !!p.ai });
+    }
+    if (!participants.length) {
+      const me = this.players.get(this.myId);
+      const pos = this.#comboPos(me);
+      if (pos) participants.push({ id: this.myId, x: +pos.x.toFixed(2), z: +pos.z.toFixed(2), ai: false });
+    }
+    const bx = b.pos.x;
+    const bz = b.pos.z;
+
+    // 全员裁决期间所有参战者无敌：从出招到光束/爆点特效结束都不掉血、不播受击骨骼。
+    for (const e of participants) {
+      const q = this.players.get(e.id);
+      if (q) q.invuln = Math.max(q.invuln || 0, TEAM_ULT_INVULN);
+    }
+
+    // 伤害：每段光束 220，全员叠加（含 AI），房主权威结算一次
+    const dmg = 220 * Math.max(1, participants.length);
+    const names = participants.map((e) => this.order?.find((o) => o.id === e.id)?.name || (e.ai ? 'AI' : '队友'));
+    // 过场卡片：每位参与者带角色 ID（取该玩家 rig 的 def.id），几人就几张卡；随广播同步给客机。
+    const cards = participants.map((e, i) => ({
+      name: names[i],
+      characterId: this.charRigs?.get(e.id)?.def?.id || '',
+    }));
+    // 0s：通过统一排程在 TEAM_ULT_START_LEAD 后插入过场卡片；
+    // 骨骼起手/伤害仍由时间轴 beat 控制，做出「先动画再骨骼再特效」的层次。
+    // 破防 + 韧性 + 击退：在光束出射帧（impact beat）由房主权威结算，客机靠 bossState 同步。
+    const onImpact = () => {
+      if (this.boss !== b || b.dead) return;
+      const dealt = this.#dealBossDamage(dmg, {
+        crit: true, pos: { x: bx, z: bz }, status: { root: 3.6 },
+        stagger: dmg * BOSS_STAGGER.gainWeak,
+        contributors: participants.map((participant) => participant.id),
+      });
+      if (!dealt) return;
+      this.bossStatus.root = Math.max(this.bossStatus.root || 0, 3.6);
+      this.#applyTeamUltKnockdown(participants);
+      this.#shakeCamera(1.1);
+      this.hitStop = Math.max(this.hitStop, 0.1);
+    };
+    this.#scheduleTeamUltShow({
+      participants, bx, bz, names, cards, onImpact,
+      startIn: TEAM_ULT_START_LEAD,
+    });
+    this.net?.send({
+      t: 'bossTeamUlt', op: 'fire', by: this.myId, dmg,
+      participants, bx, bz, names, cards, startIn: TEAM_ULT_START_LEAD,
+    });
+  }
+
+  /** 大招命中：BOSS 被 participants 从各方向打退；两条龙只后仰击退，其余倒地再起身 */
+  #applyTeamUltKnockdown(participants) {
+    const b = this.boss;
+    if (!b || b.dead) return;
+    const id = b.def?.id || '';
+    const isDragon = /dragon_(deep|inferno)/.test(id);
+    // 击退方向 = BOSS 背离参与者质心的方向；没有参与者就朝 BOSS 正面退
+    let mx = 0;
+    let mz = 0;
+    for (const e of participants || []) { mx += e.x; mz += e.z; }
+    const n = Math.max(1, (participants || []).length);
+    let dx = (b.pos.x - mx / n);
+    let dz = (b.pos.z - mz / n);
+    if (Math.hypot(dx, dz) < 0.01) { dx = Math.sin(b.heading); dz = Math.cos(b.heading); }
+    b.teamUltKnockdown(dx, dz, !isDragon);
+  }
+
+  /** F 协同的施法动作：五职业协同终结（Blender 定制 2.8s 同步合击）。 */
+  #teamUltCastClip(rig) {
+    // 2026-12-14：五个职业都补了同一段协同终结动作，起手 / 出力 / 收势落在同一条
+    // 时间轴上（0~1.0s 蓄势 → 第 1.0s 出力 → 2.8s 回待机），正好和下面的
+    // CAST_AT(3.0s) / IMPACT_AT(4.0s) / recoverAt(5.8s) 对齐，五个角色同帧出光。
+    // 老素材没有这段槽位时退回各自的起手动作，演出不中断。
+    if (rig?.actions?.get?.('teamFinish')) return 'teamFinish';
+    const id = rig?.def?.id;
+    if (id === 'boy01') return 'attack';
+    if (id === 'tank01') return 'attackSword';
+    if (id === 'yaoshi01') return 'staffSmite';   // 玲珑：抬杖指向 BOSS
+    if (id === 'shushi01') return 'curseField';   // 术士：长吟唱抬杖指向 BOSS
+    return 'slashDash';                           // 樱桃：大剑指向 BOSS 的突刺
+  }
+
+  /** 光束起点：优先取真实武器出射点，模型没挂好才退回脚位上方。 */
+  #teamUltMuzzle(e) {
+    const rig = this.charRigs?.get(e.id);
+    const out = new THREE.Vector3();
+    if (rig?.loaded) {
+      const id = rig.def?.id;
+      // getter 本身有手部兜底：武器异步没挂好时也会从手发出，不退回脚位。
+      if (id === 'boy01') rig.getBowString(out);
+      else if (id === 'yaoshi01' || id === 'shushi01') rig.getStaffTip(out);
+      else rig.getSwordTip(out);
+      if (Number.isFinite(out.x) && out.lengthSq() > 1e-6) return out;
+    }
+    return out.set(e.x, 1.6, e.z);
+  }
+
+  #playTeamUltCast(participants, cast = null) {
+    if (!this.teamUltLastClips) this.teamUltLastClips = [];
+    for (const e of participants) {
+      const rig = this.charRigs?.get(e.id);
+      if (!rig?.loaded) {
+        this.teamUltLastClips.push({ id: e.id, loaded: false, hasRig: !!rig });
+        continue;
+      }
+      // rig 晚加载的参与者只补一次，别每帧 reset 起手动作。
+      if (cast?.rigPlayedIds?.has(e.id)) continue;
+      const clip = this.#teamUltCastClip(rig);
+      const rec = { id: e.id, clip, has: !!rig.actions?.get(clip), before: rig.currentKey };
+      // hold 住到过场结束，避免下车基础姿态把「指向 BOSS」的起手动作立刻顶掉。
+      rig.play(clip, { once: true, hold: true, fade: 0.08 });
+      rec.after = rig.currentKey;
+      this.teamUltLastClips.push(rec);
+      cast?.rigPlayedIds?.add(e.id);
+    }
+  }
+
+  /**
+   * 团队大招演出：蓄力（P2_CosmicMist 染金收缩 + P2_Benediction 染青收束）→
+   * 每人一束光（T2_Light3 染金主束 + N_MagicThunder 染青电弧）→
+   * BOSS 处汇聚爆点（hit_hanmado_0409 金 + ToonHit + Tktk/Light）。
+   * three.js 只补少量火星，不做光圈/光束几何体。
+   */
+  #playTeamUltFx(participants, bx, bz, onImpact = null) {
+    const GOLD = 0xffd166;
+    const CYAN = 0x6ff0b8;
+    // 2026-12-11 用户口径：卡片过场保持 3.0s，但退场那一帧就要起手，不留空档。
+    //   0s 过场卡片（#showTeamUltCutscene，dur 3.0s）→ 3.0s 卡片淡出结束同帧骨骼起手
+    //   → 4.0s 抬起武器后出光束/结算伤害 → 爆点。
+    const CUTSCENE_DUR = 3.0;          // 与 #showTeamUltCutscene 的 dur、teamUltCutsceneT 一致
+    const CAST_AT = CUTSCENE_DUR;      // 卡片淡出完成的同一帧起手，不再额外等 0.1s
+    const IMPACT_AT = CAST_AT + 1.0;    // 骨骼抬起武器后再出光束/结算伤害
+    const BEAM_LIFE = 1.6;
+    if (this.teamUltCast) this.#endTeamUltCast(this.teamUltCast, { releasePose: false, clearFx: true });
+    const timeline = buildCastTimeline(
+      { id: 'teamUlt', castAt: IMPACT_AT, beam: { duration: BEAM_LIFE }, endPolicy: 'auto' },
+      IMPACT_AT + BEAM_LIFE + 0.2, 'beam');
+    // 过场卡片出现的同一帧就先把全员掰向 BOSS：
+    // 起手动作、武器尖端蓄力光球、光束方向从第一帧起就是一致的。
+    this.#faceTeamUltTargets(participants);
+    const cast = this.teamUltCast = {
+      id: 'teamUlt', timeline, beats: timeline.beats,
+      next: 0, t: 0, ended: false,
+      fxHandles: [], fxKeys: [], participants, bx, bz,
+      windupAt: CAST_AT, rigPlayedIds: new Set(),
+    };
+    // 第一段（CAST_AT）：卡片插进来之后才播施法骨骼 + 武器尖端的蓄力光球。
+    const windup = () => {
+      this.#playTeamUltCast(participants, cast);
+      for (const e of participants) {
+        const muzzle = this.#teamUltMuzzle(e);
+        this.fx?.playAttached(`teamUltCharge_${e.id}`, 'fxCosmicMist', () => ({
+          x: muzzle.x, y: muzzle.y, z: muzzle.z,
+        }), { life: 1.0, scale: 0.46, color: GOLD, shrink: true, shrinkFrom: 1.5, shrinkTo: 0.12 });
+        cast.fxKeys.push(`teamUltCharge_${e.id}`);
+        this.fx?.playAttached(`teamUltAura_${e.id}`, 'fxBenediction', () => ({
+          x: muzzle.x, y: muzzle.y + 0.35, z: muzzle.z,
+        }), { life: 1.0, scale: 0.26, color: CYAN, shrink: true, shrinkFrom: 1.4, shrinkTo: 0.1 });
+        cast.fxKeys.push(`teamUltAura_${e.id}`);
+      }
+    };
+    // 注意：buildCastTimeline 的 beats 已按时间升序（beam@IMPACT_AT），
+    // 起手事件必须 unshift 到最前面，否则时间轴按数组顺序推进会把起手拖到
+    // 光束帧（4.0s）才触发，卡片退场后出现 1 秒空档 —— 用户反馈「起手太慢」的根因。
+    timeline.beats.unshift({ at: CAST_AT, kind: 'windup', fn: windup });
+    this.teamUltLastOrigins = [];
+    // 第二段（IMPACT_AT）：光束出射 + 伤害结算，沿「武器尖端 → BOSS 胸口」连线。
+    const shoot = () => {
+      onImpact?.();
+      const by = (this.boss?.def?.height || 6) * 0.5;
+      for (const e of participants) {
+        const from = this.#teamUltMuzzle(e);
+        const ox = from.x, oy = from.y, oz = from.z;
+        this.teamUltLastOrigins.push({ id: e.id, x: +ox.toFixed(2), y: +oy.toFixed(2), z: +oz.toFixed(2) });
+        const dx = bx - ox;
+        const dz = bz - oz;
+        const dy = by - oy;
+        // T2_Light3 竖线沿 +Y，绕 X 倾 90° 后指向 +Z，再绕 Y 转到 (dx,dz)
+        const yaw = Math.atan2(dx, dz);
+        const steps = 6;
+        for (let i = 1; i <= steps; i++) {
+          const t = i / (steps + 1);
+          const x = ox + dx * t;
+          const y = oy + dy * t;
+          const z = oz + dz * t;
+          this.fx?.playAttached(`teamUltBeam_${e.id}_${i}`, 'fxTrackBeam', () => ({ x, y, z }), {
+            life: 1.8, scale: 0.7 + t * 0.5, color: GOLD,
+            rot: () => ({ x: Math.PI / 2, y: yaw, z: 0 }),
+          });
+          cast.fxKeys.push(`teamUltBeam_${e.id}_${i}`);
+        }
+        // 2026-12-06：M_Undine5 水柱旋转 90° 沿射击方向，做包住金束的粗光柱。
+        const jetSteps = 3;
+        for (let i = 1; i <= jetSteps; i++) {
+          const t = i / (jetSteps + 1);
+          const x = ox + dx * t;
+          const y = oy + dy * t;
+          const z = oz + dz * t;
+          this.fx?.playAttached(`teamUltJet_${e.id}_${i}`, 'charUndine5', () => ({ x, y, z }), {
+            life: 1.5, scale: 0.5, color: 0x9ad8ff,
+            rot: () => ({ x: Math.PI / 2, y: yaw, z: 0 }),
+          });
+          cast.fxKeys.push(`teamUltJet_${e.id}_${i}`);
+        }
+        // 电弧层叠在主束上（青色）
+        this.fx?.playAttached(`teamUltArc_${e.id}`, 'fxMagicThunder', () => ({
+          x: ox + dx * 0.6, y: oy + dy * 0.6, z: oz + dz * 0.6,
+        }), { life: 1.6, scale: 0.55, color: CYAN,
+          rot: () => ({ x: Math.PI / 2, y: yaw, z: 0 }) });
+        cast.fxKeys.push(`teamUltArc_${e.id}`);
+        // 武器尖端出射闪光：让「从武器发出」一眼可见
+        this.#trackCastFx(cast, this.fx?.play('muzzleLight', ox, oy, oz, 1.5));
+      }
+    };
+    // 汇聚爆点：1.5s 三层齐爆，2.2s 再补一层收尾爆，拉开整段节奏
+    const burst1 = () => {
+      const h = (this.boss?.def?.height || 6) * 0.5;
+      this.#trackCastFx(cast, this.fx?.play('hanmadoHit', bx, h, bz, 2.8));
+      this.#trackCastFx(cast, this.fx?.play('toonHit', bx, h * 0.9, bz, 3.0));
+      this.#trackCastFx(cast, this.fx?.play('muzzleLight', bx, h * 1.1, bz, 2.8));
+      // 2026-12-06：用户指定的 T1_Blow15 放在汇聚点，给全队大招一个最重的收尾爆点。
+      this.#trackCastFx(cast, this.fx?.play('charBlow15', bx, h, bz, 1.2));
+      this.#spawnBurst(bx, h, bz, GOLD, 2.6);            // three.js 辅助火星，不画光圈
+      this.shake = Math.max(this.shake, 1.0);
+      // F 协同大招命中瞬间慢镜
+      this.opts.onSlowMo?.(0.35, 0.8);
+    };
+    const burst2 = () => {
+      const h = (this.boss?.def?.height || 6) * 0.5;
+      this.#trackCastFx(cast, this.fx?.play('toonHit', bx, h * 0.7, bz, 2.2));
+      this.#spawnBurst(bx, h * 0.8, bz, CYAN, 1.8);
+    };
+    // 出射/爆点都挂同一条 beats，不再是独立 setTimeout 队列。
+    // buildCastTimeline 已按 castAt=IMPACT_AT 生成 beam 事件，这里只补 fn，不能重复插一条。
+    const beamBeat = timeline.beats.find((b) => b.kind === 'beam');
+    if (beamBeat) beamBeat.fn = shoot;
+    timeline.beats.push(
+      { at: IMPACT_AT + 0.18, kind: 'burst', fn: burst1 },
+      { at: IMPACT_AT + 0.8, kind: 'burst', fn: burst2 },
+    );
+    timeline.beats.sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * F 协同强制面向 BOSS。
+   * 释放瞬间到整段演出期间每帧都把参与者（含远端）的视觉朝向掰向 BOSS，
+   * 避免出现「角色侧着/背对 BOSS，光束却从武器尖飞向 BOSS」的违和。
+   * 只改视觉朝向（footHeading / rig），不改移动与碰撞。
+   */
+  #faceTeamUltTargets(participants) {
+    const b = this.boss;
+    if (!b || b.dead) return;
+    for (const e of participants || []) {
+      const p = this.players.get(e.id);
+      if (!p?.alive || !p.onFoot || !p.footPos) continue;
+      const dx = b.pos.x - p.footPos.x;
+      const dz = b.pos.z - p.footPos.z;
+      if (Math.hypot(dx, dz) < 0.01) continue;
+      const h = Math.atan2(dx, dz);
+      p.footHeading = h;
+      if (p.footNetTarget) p.footNetTarget.h = h;
+      const rig = this.charRigs?.get(e.id);
+      if (rig?.loaded) rig.follow(p.footPos.x, p.footY ?? 0, p.footPos.z, h);
+    }
+  }
+
+  /** F 协同时间轴推进：与 1~6 技能同口径，只是用游戏 dt 而非骨骼 time。 */
+  #updateTeamUltTimeline(dt) {
+    const c = this.teamUltCast;
+    if (!c) return;
+    // 演出期间持续锁定面向：玩家中途转镜头/移动也不会把角色带偏
+    this.#faceTeamUltTargets(c.participants);
+    c.t += dt;
+    while (c.next < c.beats.length && c.t >= c.beats[c.next].at) {
+      const ev = c.beats[c.next++];
+      try { ev.fn?.(); }
+      catch (err) { console.warn('[teamUlt] 时间轴事件失败', ev.kind, err); }
+    }
+    if (!c.ended && c.t >= c.timeline.recoverAt) {
+      this.#endTeamUltCast(c, { releasePose: true, clearFx: false });
+    }
+  }
+
+  /** 统一回收：取消/死亡时清句柄；正常收势只释放姿态，让短爆点自然淡出。 */
+  #endTeamUltCast(c, { releasePose = false, clearFx = true } = {}) {
+    if (!c || c.ended) return;
+    c.ended = true;
+    // 收势同一帧解除所有参战者的协同移动锁，但留 0.55s 收尾：
+    // 爆点特效（hanmadoHit/toonHit/charBlow15）比骨骼晚约半秒淡出，
+    // 如果收势立刻解锁，会出现「人已经能跑、最后那层爆点还在原地炸」的割裂感。
+    for (const e of c.participants || []) {
+      const q = this.players.get(e.id);
+      if (q) q.teamUltLockT = 0.55;
+    }
+    if (clearFx) {
+      for (const h of c.fxHandles || []) { try { h.stop?.(); } catch { /* 已结束 */ } }
+      for (const key of c.fxKeys || []) this.fx?.stopAttached?.(key);
+      if (c.fxHandles) c.fxHandles.length = 0;
+      if (c.fxKeys) c.fxKeys.length = 0;
+    }
+    if (releasePose) {
+      for (const e of c.participants || []) {
+        const rig = this.charRigs?.get(e.id);
+        if (rig?.loaded) rig.releaseCast(rig.basePose || 'standStill', 0.12);
+      }
+    }
+    if (this.teamUltCast === c) this.teamUltCast = null;
+  }
+
+  /** 居中觉醒卡片过场：每位参与者一张角色卡，背景轻微模糊，不下黑边、不挡骨骼动作与光束。 */
+  #showTeamUltCutscene(names, cards) {
+    // 客机走 fire 消息时也要能显示：没带 cards 就按 names 退化成无角色卡（兼容旧包）。
+    let list = Array.isArray(cards) ? cards : null;
+    if (!list) {
+      list = (names || []).map((name) => {
+        const found = this.order?.find((o) => o.name === name);
+        return { name, characterId: (found && this.charRigs?.get(found.id)?.def?.id) || '' };
+      });
+    }
+    try { this.opts.onTeamUltCutscene?.({ names: names || [], cards: list, dur: 3.0 }); } catch { /* UI 未接时静默 */ }
+    audio.play('synergy', { gap: 0 });
+  }
+
   /**
    * 双人合击的表现：整体交给 Effekseer。
    * 船头金色蓄能 → 沿「船 → BOSS」铺一串电流柱 → BOSS 身上爆白色冲击环 + 金色能量核，
@@ -7521,9 +12425,20 @@ export class BossMode {
           this.localBoat.pos.x - p.boat.pos.x,
           this.localBoat.pos.z - p.boat.pos.z,
         );
+        // 救援读条（2026-12-13）：站进 5m 连续 0.8s 才拉起；离开或挨打（#damagePlayer 清空）就重来
         if (d < 5) {
-          this.#rescuePlayer(p);
-          this.net?.send({ t: 'bossRescue', id: p.id });
+          const t = ((this.rescueHold?.id === p.id ? this.rescueHold.t : 0) + dt);
+          this.rescueHold = { id: p.id, t };
+          if (t >= 0.8) {
+            this.rescueHold = null;
+            this.#rescuePlayer(p);
+            this.#recordRescue(this.myId);
+            this.net?.send({ t: 'bossRescue', id: p.id, from: this.myId });
+          } else if (t <= dt + 0.001) {
+            this.opts.onToast?.('🛟 救援中…保持靠近 0.8 秒（受击会中断）');
+          }
+        } else if (this.rescueHold?.id === p.id) {
+          this.rescueHold = null;
         }
       }
       if (p.rescueT <= 0) this.#clearRescueMarker(p);
@@ -7547,8 +12462,8 @@ export class BossMode {
 
   #spawnRescueMarker(p) {
     const group = new THREE.Group();
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(2.6, 0.22, 8, 28),
+    const ring = runeBand(
+      bandGeometry(2.1, 2.8, 64),
       new THREE.MeshBasicMaterial({
         color: 0x7cf7c0, transparent: true, opacity: 0.85,
         blending: THREE.AdditiveBlending, depthWrite: false,
@@ -7627,19 +12542,20 @@ export class BossMode {
         const healed = [];
         for (const p of this.players.values()) {
           if (!p.boat) continue;
-          // 本地能直接结算的只有：自己 + 主机代算的 AI
-          if (p.id !== this.myId && (!p.ai || !this.isHost)) continue;
+          if (!this.isHost && p.id !== this.myId) continue;
           if (!p.alive) {
             this.#respawnPlayer(p, { consumeRevive: false, hpRatio: ratio });
             revived.push(p.id);
           } else {
+            const hpBefore = p.hp;
             p.hp = Math.min(p.maxHp || PLAYER_MAX_HP, p.hp + heal);
+            this.#recordHeal(this.myId, p.hp - hpBefore);
             healed.push(p.id);
           }
           this.#playBeaconFx(p.boat);
         }
         const remote = [...this.players.values()]
-          .filter((p) => p.id !== this.myId && !p.ai)
+          .filter((p) => p.id !== this.myId)
           .map((p) => p.id);
         if (remote.length) {
           this.net?.send({ t: 'bossBeacon', by: this.myId, heal, revive: ratio, ids: remote });
@@ -7818,8 +12734,8 @@ export class BossMode {
     // 陷阱本体视觉：水雷挂暗红警戒环，黏性水泡挂青蓝光球
     if (item === 'mine') this.fx.play('fxThunderRing', x, 0.35, z, 1.6);
     else if (item === 'bubble') this.fx.play('fxCosmicMist', x, 1.3, z, 1.0);
-    const halo = new THREE.Mesh(
-      new THREE.RingGeometry(def.radius * 0.85, def.radius * 1.05, 40),
+    const halo = runeBand(
+      bandGeometry(def.radius * 0.85, def.radius * 1.05, 40),
       new THREE.MeshBasicMaterial({
         color: 0xfff2b0, transparent: true, opacity: 0.8,
         side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -7879,7 +12795,7 @@ export class BossMode {
       // 用 bossStatus 覆盖，直接写 boss.status.root 只会生效一帧
       this.bossStatus.root = Math.max(this.bossStatus.root || 0, def.root);
       if (!this.isHost) {
-        this.net?.send({ t: 'bossHit', from: this.myId, hits: [{ id: 'boss', dmg: 0, status: { root: def.root } }] });
+        this.net?.send({ t: 'bossHit', stage:this.stage, from: this.myId, hits: [{ id: 'boss', dmg: 0, status: { root: def.root } }] });
       }
       this.opts.onToast?.(`💧 ${this.bossDef.name} 被困住了 ${def.root}s！`);
     }
@@ -7938,21 +12854,18 @@ export class BossMode {
       obelisk.position.y = 6.5;
       obelisk.rotation.y = Math.PI / 4;
       holder.add(obelisk);
-      const gem = new THREE.Mesh(
-        new THREE.OctahedronGeometry(1.5, 0),
-        new THREE.MeshBasicMaterial({ color: 0xfff2c0 }),
-      );
+      const gem = crystal(3.6, 'solar');
       gem.position.y = 14;
       holder.add(gem);
       for (let i = 0; i < 2; i++) {
-        const rune = new THREE.Mesh(
-          new THREE.TorusGeometry(2.6 - i * 0.7, 0.12, 6, 36),
+        const rune = runeBand(
+          bandGeometry(2.1 - i * 0.7, 2.6 - i * 0.7, 64),
           new THREE.MeshBasicMaterial({
             color: 0xffe6a0, transparent: true, opacity: 0.8,
             blending: THREE.AdditiveBlending, depthWrite: false,
           }),
         );
-        rune.rotation.x = Math.PI / 2;
+        rune.rotation.x = -Math.PI / 2;
         rune.position.y = 9 + i * 2.4;
         holder.add(rune);
         spinner.push({ mesh: rune, speed: (i % 2 ? -1 : 1) * (0.8 + i * 0.5) });
@@ -7984,8 +12897,8 @@ export class BossMode {
         holder.add(rock);
       }
       const ember = new THREE.Mesh(
-        new THREE.CircleGeometry(2.2, 24),
-        new THREE.MeshBasicMaterial({
+        new THREE.CircleGeometry(2.2, 48),
+        new THREE.MeshBasicMaterial({ map: astralMap('fracture'),
           color: 0xffd04a, transparent: true, opacity: 0.65,
           blending: THREE.AdditiveBlending, depthWrite: false,
         }),
@@ -7995,8 +12908,8 @@ export class BossMode {
       holder.add(ember);
       spinner.push({ mesh: ember, speed: 0.4, pulse: true });
     }
-    const baseRing = new THREE.Mesh(
-      new THREE.RingGeometry(3.1, 4.3, 36),
+    const baseRing = runeBand(
+      bandGeometry(3.1, 4.3, 36),
       new THREE.MeshBasicMaterial({
         color: 0xffe6a0, transparent: true, opacity: 0.55,
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
@@ -8020,18 +12933,12 @@ export class BossMode {
     if (!b) return;
     const x = b.pos.x;
     const z = b.pos.z;
-    const mesh = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(2.0, 0),
-      new THREE.MeshStandardMaterial({
-        color: 0xffb020, metalness: 0.8, roughness: 0.22,
-        emissive: 0x8a4a00, emissiveIntensity: 0.9, flatShading: true,
-      }),
-    );
+    const mesh = crystal(4.6, 'solar');
     mesh.position.set(x, 78, z);
     this.scene.add(mesh);
     // 落点警戒圈：和陨金同步收缩，给 0.55 秒读条
-    const warn = new THREE.Mesh(
-      new THREE.RingGeometry(3.4, 4.6, 40),
+    const warn = runeBand(
+      bandGeometry(3.4, 4.6, 40),
       new THREE.MeshBasicMaterial({
         color: 0xffe08a, transparent: true, opacity: 0.75,
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
@@ -8052,14 +12959,14 @@ export class BossMode {
     this.#clearCompassMarker();
     const g = new THREE.Group();
     g.name = 'compass-marker';
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(7, 0.3, 8, 48),
+    const ring = runeBand(
+      bandGeometry(5.7, 7, 80),
       new THREE.MeshBasicMaterial({
         color: 0xffe6a0, transparent: true, opacity: 0.8,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }),
     );
-    ring.rotation.x = Math.PI / 2;
+    ring.rotation.x = -Math.PI / 2;
     ring.position.y = 1.2;
     const beam = new THREE.Mesh(
       new THREE.CylinderGeometry(1.6, 4.2, 90, 16, 1, true),
@@ -8069,10 +12976,7 @@ export class BossMode {
       }),
     );
     beam.position.y = 45;
-    const top = new THREE.Mesh(
-      new THREE.OctahedronGeometry(2.2, 0),
-      new THREE.MeshBasicMaterial({ color: 0xfff2c0 }),
-    );
+    const top = crystal(5, 'solar');
     top.position.y = 16;
     g.add(ring, beam, top);
     this.scene.add(g);
@@ -8197,8 +13101,10 @@ export class BossMode {
     const fz = Math.cos(boat.heading);
     // 天气偏航：按角度决定「这一发会不会打偏」，偏了就朝 BOSS 侧旁 2~4m 的
     // 瞄准点飞过去（角度只影响打偏概率，命中判定仍只看 BOSS 本体）。
+    // 天气偏航：按角度决定「这一发会不会打偏」。
+    // 2026-12-13：系数 0.05→0.03、上限 0.5→0.3，偏航变成「偶尔打偏」而不是看脸
     const spreadDeg = this.hexWeatherFx?.aimSpreadDeg || 0;
-    const missChance = Math.min(0.5, spreadDeg * 0.05);
+    const missChance = Math.min(0.3, spreadDeg * 0.03);
     const volley = Math.max(1, Math.min(5, behavior.shots || 1));
     const speedStep = behavior.shots > 1 ? (behavior.gap || 2) : 0;
     for (let n = 0; n < volley; n++) {
@@ -8294,9 +13200,10 @@ export class BossMode {
     const bx = boss.pos.x;
     const bz = boss.pos.z;
     const by = Math.max(1.4, (boss.def.height || 6) * 0.38);
+    let dealt = 0;
     if (behavior.damage) {
       // 引雷针带 stagger：破韧只在主机结算，非主机端 #dealBossDamage 内部会跳过
-      this.#dealBossDamage(behavior.damage, { stagger: behavior.stagger || 0 });
+      dealt = this.#dealBossDamage(behavior.damage, { stagger: behavior.stagger || 0 });
     }
     // 控制类道具的实际 debuff 集合。本地照旧写上，客机还要整包上报主机——
     // BOSS 的 AI 只在主机跑，不送过去的话客机丢的道具对 BOSS 完全无效。
@@ -8377,11 +13284,12 @@ export class BossMode {
       // 这两件没有独立音效资源，借用炸弹那一下（gap 保证三连弹不会三重播）
       audio.play('boss_bomb', { gap: 150 });
     }
+    if (this.isHost && interrupted) this.#rewardParty('interrupt', this.myId);
     if (!this.isHost && (Object.keys(status).length || interrupted)) {
       // 客机：状态与主机取最大值叠加；同时让主机把 dive 同步回来，沉水演出两端一致。
       // interrupt：客户端看到的读条被打断了，主机那侧的 AI 也必须打断，否则技能照放。
       this.net?.send({
-        t: 'bossHit', from: this.myId,
+        t: 'bossHit', stage:this.stage, from: this.myId,
         hits: [{
           id: 'boss', dmg: 0, status,
           ...(interrupted ? { interrupt: true } : {}),
@@ -8406,20 +13314,126 @@ export class BossMode {
       ink: 1.0, weakspot: 1.0, vortex: 1.2, icecage: 1.1,
       harpoon: 1.15, barrage: 1.3, thunderrod: 1.0,
     }[item] ?? 3.0;
+    const shake = item === 'thunderrod' ? 0.75 : 0.5;
+    const stop = item === 'thunderrod' ? 0.075 : 0.055;
+    const burstColor = item === 'thunderrod' ? 0xbfe4ff : 0xffd28a;
     this.fx.play(hitFx, bx, by, bz, fxScale);
     // 三连弹要在同一帧里连播三次水花，间隔拉开一点才听得出是「三下」
     if (item === 'barrage') {
       this.fx.play('fxWaterImpact', bx, by - 0.4, bz, 0.9);
     }
     // 命中反馈：震屏 + 短顿帧 + 爆点，让“打中了”有实感
-    this.#shakeCamera(item === 'thunderrod' ? 0.75 : 0.5);
-    this.hitStop = Math.max(this.hitStop, item === 'thunderrod' ? 0.075 : 0.055);
-    this.#spawnBurst(bx, by, bz, item === 'thunderrod' ? 0xbfe4ff : 0xffd28a, 1.15);
+    this.#shakeCamera(shake);
+    this.hitStop = Math.max(this.hitStop, stop);
+    this.#spawnBurst(bx, by, bz, burstColor, 1.15);
+    // 道具命中演出同步：房主放的道具客机也要看到爆点/命中特效/震屏/飘字。
+    this.#broadcastHitFx({
+      x: bx, y: by, z: bz,
+      fx: hitFx, fxScale,
+      extras: item === 'barrage' ? [{ fx: 'fxWaterImpact', scale: 0.9, dy: -0.4 }] : [],
+      bursts: [{ color: burstColor, scale: 1.15 }],
+      shake, stop,
+      dmg: dealt, crit: false,
+      dmgY: Math.max(2.4, (boss.def.height || 6) * 0.55),
+    });
   }
 
   // ---------- 打击感：震屏 / 爆点 / 伤害飘字 ----------
+  /**
+   * 近战命中脉冲：只把模型组往受击方向顶一下再弹回。
+   * boss.pos / 碰撞体 / 服务端权威全部不动，客机各自按同样参数演出即可。
+   */
+  #kickBossVisual(dx, dz, dist, meta = {}) {
+    if (!this.boss || this.boss.dead) return;
+    const len = Math.hypot(dx, dz) || 1;
+    this.bossRecoil = {
+      x: dx / len, z: dz / len, dist,
+      t: 0, dur: 0.18,
+    };
+    this.lastImpact = { kind: 'melee', dist, at: this.stageElapsed || 0, ...meta };
+  }
+
+  #updateBossRecoil(dt) {
+    const r = this.bossRecoil;
+    if (!r || !this.boss?.group) return;
+    r.t += dt;
+    const k = Math.min(1, r.t / r.dur);
+    // 0 → dist → 0：一顿之后退半步，再借惯性弹回原位。
+    const pulse = Math.sin(k * Math.PI) * r.dist;
+    this.boss.group.position.x = this.boss.pos.x + r.x * pulse;
+    this.boss.group.position.z = this.boss.pos.z + r.z * pulse;
+    if (k >= 1) {
+      this.boss.group.position.x = this.boss.pos.x;
+      this.boss.group.position.z = this.boss.pos.z;
+      this.bossRecoil = null;
+    }
+  }
+
+  /**
+   * 赛艇阶段瞬时命中演出广播：只带演出参数，不碰伤害 / 状态权威。
+   * 服务端转发给除发送者外的所有端（含房主），所以施法者本机已经播过不会重复；
+   * 房主自己打中也会发这条，客机才不会只剩血条掉、看不到打中反馈。
+   */
+  #broadcastHitFx(fx) {
+    if (this.solo || !this.net || !fx) return;
+    this.net.send({ t: 'bossHitFx', by: this.myId, ...fx });
+  }
+
+  /** 收到别人的命中演出：爆点 / 命中特效 / 飘字 / 震屏 / 顿帧全端重建。 */
+  #handleHitFx(msg) {
+    if (!msg || msg.by === this.myId) return;
+    const x = Number(msg.x), y = Number(msg.y), z = Number(msg.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    if (msg.fx) this.fx?.play(msg.fx, x, y, z, msg.fxScale ?? 1);
+    for (const e of msg.extras || []) {
+      if (e?.fx) this.fx?.play(e.fx, x, y + (e.dy || 0), z, e.scale ?? 1);
+    }
+    // 技能变异卡的附加演出：远端按同一延迟重建节拍
+    if (msg.mut) {
+      const play = () => this.#playMutFx(msg.mut, x, y, z, msg.mutScale ?? 1);
+      if (msg.mutDelay > 0) setTimeout(play, msg.mutDelay * 1000);
+      else play();
+    }
+    for (const b of msg.bursts || []) {
+      this.#spawnBurst(x, y + (b.dy || 0), z, b.color ?? 0xffd28a, b.scale ?? 1);
+    }
+    if (msg.shake) this.#shakeCamera(msg.shake);
+    if (msg.stop) this.hitStop = Math.max(this.hitStop, msg.stop);
+    if (Number(msg.dmg) > 0) {
+      this.#spawnDamageText(msg.dmg, x, msg.dmgY ?? y, z, { crit: !!msg.crit });
+    }
+  }
+
   #shakeCamera(amount) {
+    if (amount < 0.7 && this.stageElapsed < this.nextShake) return;
+    this.nextShake = this.stageElapsed + 0.15;
     this.shake = Math.max(this.shake, amount);
+  }
+
+  /**
+   * 技能命中冲击统一查询：返回 null 表示这招不触发。
+   * 所有命中路径（近战事件帧 / 弓箭 applyHit / 法杖光束）共用同一张白名单，
+   * 避免三处各写一遍角色判断后漏接。只糊本端屏幕，远端 rig 不触发。
+   */
+  #heroImpact(skill, me, { last = false } = {}) {
+    if (!me || me.id !== this.myId || !skill) return null;
+    if (this.heroId === 'girl01') {
+      return {
+        strength: last ? IMPACT_GIRL_FINISHER : IMPACT_GIRL_SKILL,
+        stop: last ? STOP_GIRL_FINISHER : STOP_GIRL_SKILL,
+      };
+    }
+    const strength = IMPACT_BY_SKILL[skill.id];
+    if (!strength) return null;
+    return {
+      strength,
+      stop: strength >= 1.2 ? IMPACT_STOP_STRONG : IMPACT_STOP_MID,
+    };
+  }
+
+  /** 把冲击送到画面层；世界坐标由 PostFx 投影成屏幕 UV。 */
+  #fireImpact(strength, pos, duration) {
+    this.opts.onImpactBlur?.(strength, pos, duration);
   }
 
   /**
@@ -8841,14 +13855,14 @@ export class BossMode {
    * @param {boolean} crit 是否暴击
    * @param {number} scale 尺寸倍率（小怪传 0.75，比 BOSS 小一号）
    */
-  #spawnDamageText(amount, x, y, z, { crit = false, scale = 1 } = {}) {
+  #spawnDamageText(amount, x, y, z, { crit = false, scale = 1, weak = false } = {}) {
     if (!this.camera || typeof document === 'undefined') return;
     const v = _dmgV.set(x, y, z).project(this.camera);
     if (v.z > 1) return;
     const px = (v.x * 0.5 + 0.5) * window.innerWidth;
     const py = (-v.y * 0.5 + 0.5) * window.innerHeight;
     if (!this.dmgFx) this.dmgFx = new DamageNumbers();
-    this.dmgFx.spawn({ value: amount, crit, x: px, y: py, scale });
+    this.dmgFx.spawn({ value: amount, crit, weak, x: px, y: py, scale });
   }
 
   // ---------- 网络 ----------
@@ -8860,6 +13874,10 @@ export class BossMode {
     if (!b) return;
     this.net?.send({
       t: 'bossState', stage: this.stage, phase: this.phase,
+      ...(this.trial ? { trial: this.trial.snapshot(this.weakT) } : {}),
+      ...(this.storm ? { storm: this.storm.snapshot() } : {}),
+      ...(this.realm ? { realm:this.realm.snapshot() } : {}),
+      ...(this.hexPlan ? { hexSeed:this.hexPlan.seed, hexStages:this.runStageCount, risk:!!this.hexRiskStage } : {}),
       hp: b.hp / b.maxHp, x: +b.pos.x.toFixed(2), z: +b.pos.z.toFixed(2),
       h: +b.heading.toFixed(3), dead: b.dead,
       // 破韧槽进度：客机不跑 addStagger，但顶部 HUD 的槽要靠这条同步涨起来；
@@ -8888,12 +13906,39 @@ export class BossMode {
         silence: +this.bossStatus.silence.toFixed(2),
         reverse: +this.bossStatus.reverse.toFixed(2),
         vulnerable: +this.bossStatus.vulnerable.toFixed(2),
+        // 下车技能新增的冰封 / 中毒：客机照抄状态条，冰壳另外触发
+        frozen: +this.bossStatus.frozen.toFixed(2),
+        poison: +this.bossStatus.poison.toFixed(2),
+        // 女近战重伤 / 挑飞：客机不仅刷状态条，还要播对应骨骼动作和离地高度
+        heavyWound: +this.bossStatus.heavyWound.toFixed(2),
+        launch: +this.bossStatus.launch.toFixed(2),
+        // 定身 / 漩涡水泡：Boss.#applyPose 直接读 status.root/bubble 驱动姿态，
+        // 以前没下发 → 客机 BOSS 站着不动、也不浮空，只有主机看得到（2026-12-06 反馈）。
+        root: +this.bossStatus.root.toFixed(2),
+        bubble: +this.bossStatus.bubble.toFixed(2),
       },
       // 队伍血量/生死/复活次数：以前一条都不同步，客机只能各自模拟。
       // 结果就是「房主那边 AI 已经出局，客机血条还是满的」「客机自己死了但界面还活着」。
       // 这里每 100ms 下发一份权威快照（6 人局 < 300 字节），客机照抄。
       ...(this.solo ? {} : { party: this.#partySnapshot() }),
+      // 召唤小怪：房主权威下发位置/血量/朝向，客机只做插值与血条，
+      // 否则两端各跑一套 AI，会出现「我这边打死了、房主那边还满血」。
+      // 空数组也要发（随 bossState 一起），客机靠「不在快照里」清掉幽灵怪。
+      ...(this.solo ? {} : { mins: this.#minionSnapshot() }),
     });
+  }
+
+  /** 小怪快照：[netId, x, z, 血量百分比, 朝向]，10Hz 足够插值 */
+  #minionSnapshot() {
+    const out = [];
+    for (const m of this.minions) {
+      if (!m.alive || m.dying || m.hp <= 0) continue;
+      out.push([
+        m.netId, +m.pos.x.toFixed(2), +m.pos.z.toFixed(2),
+        Math.round((m.hp / Math.max(1, m.maxHp)) * 100), +m.heading.toFixed(2),
+      ]);
+    }
+    return out;
   }
 
   /** 队伍权威状态（房主视角）：id / 血 / 存活 / 复活次数 / 复活倒计时 */
@@ -8905,6 +13950,18 @@ export class BossMode {
       r: p.revives | 0,
       t: +Math.max(0, p.respawn || 0).toFixed(1),
       ai: p.ai ? 1 : 0,
+      // 药师护盾：房主权威下发，客机 HUD 直接显示
+      s: Math.round(Math.max(0, p.shield || 0)),
+      // 下车二阶段：房主 10Hz 权威下发每位玩家的角色位置/朝向/姿态。
+      // 之前没有任何通道，客机看到的远端角色永远停在下车那一刻的位置。
+      // 只带坐标与姿态（伤害/碰撞仍由各端本地按房主快照算），每帧 < 30 字节/人。
+      ...(p.onFoot ? {
+        f: 1,
+        fx: +p.footPos.x.toFixed(2), fz: +p.footPos.z.toFixed(2),
+        fy: +p.footY.toFixed(2), fh: +p.footHeading.toFixed(3),
+        fp: this.charRigs.get(p.id)?.currentKey || 'standStill',
+        vh: Math.round(Math.max(0, p.vehicleHp || 0)),
+      } : { f: 0 }),
       // 只在"已沉船"时带死亡明细：万一 bossDown 那条丢了（一次性消息），
       // 客机还有 10Hz 的快照兜底，阵亡面板不会退回「未知来源」。
       ...(p.alive ? {} : {
@@ -8930,6 +13987,7 @@ export class BossMode {
       if (!p) continue;
       const alive = !!e.a;
       const hp = Math.max(0, Number(e.h) || 0);
+      const hpBefore = p.hp;
       const wasAlive = p.alive;
       if (alive && !wasAlive) {
         // 房主判定复活：本机把船摆回安全点（消耗次数由房主扣，这里只演出）
@@ -8950,6 +14008,62 @@ export class BossMode {
       }
       p.revives = Math.max(0, e.r | 0);
       p.respawn = Math.max(0, Number(e.t) || 0);
+      // 药师护盾：以房主快照为准（本地治疗会先挂盾，快照到达后收敛到权威值）。
+      if (e.s != null && Number.isFinite(Number(e.s))) {
+        p.shield = Math.max(0, Number(e.s) || 0);
+      }
+
+      // 血怒：客机的掉血由房主结算，本机只能从快照的血量下降里补层数。
+      // 只认“本机 + 血量变低”，回血 / 复活不会误叠。
+      if (p.id === this.myId && alive && p.hp < hpBefore - 0.01) {
+        const rage = this.hexBuffs.get(this.myId);
+        if (rage?.rageStackPct) {
+          rage.rageStack = Math.min(rage.rageMax || 5, (rage.rageStack || 0) + 1);
+        }
+      }
+
+      // ---- 下车二阶段同步：只同步远端玩家，本机自己按本地判定 ----
+      // 本机船毁下车是各自本地算的（vehicleHp 各端独立），照抄房主会来回跳；
+      // 远端玩家则完全以房主快照为准，否则客机看到他们停在原地不动。
+      if (p.id !== this.myId) {
+        const wantFoot = !!e.f;
+        if (wantFoot && !p.onFoot) {
+          // 远端刚下车：复用 #enterFootMode 做 rig 卸到世界 + 挂弓/剑，
+          // 它内部的 toast / 输入切换都按 p.id===myId 过滤，远端不会误触发。
+          // 锚点用快照里的权威位置，不用本地船位——各端看到的船位本来就不同步，
+          // 用本地船位会让同一个人在两台机器上从不同起点开始走。
+          this.#enterFootMode(p, { x: e.fx, z: e.fz, h: e.fh });
+        } else if (!wantFoot && p.onFoot) {
+          this.#exitFootMode(p);
+        }
+        if (p.onFoot && Number.isFinite(e.fx) && Number.isFinite(e.fz)) {
+          // 位置用插值跟随（10Hz 快照 → 每帧平滑），避免 10Hz 跳帧。
+          const tx = Number(e.fx), tz = Number(e.fz);
+          if (!p.footNetTarget) {
+            p.footNetTarget = { x: tx, z: tz, y: Number(e.fy) || FOOT_GROUND_Y, h: Number(e.fh) || 0 };
+          } else {
+            p.footNetTarget.x = tx;
+            p.footNetTarget.z = tz;
+            p.footNetTarget.y = Number(e.fy) || FOOT_GROUND_Y;
+            p.footNetTarget.h = Number(e.fh) || 0;
+          }
+          if (Number.isFinite(e.vh)) p.vehicleHp = Math.max(0, e.vh);
+          // 远端骨骼动作：房主 10Hz 上报 currentKey（fp），客机只在动作切换时播一次。
+          // 不能每包都 play() —— 那样 1~2 秒的挥砍会被 10Hz 反复 reset 在起手帧，
+          // 表现就是「远端角色只会原地走动，看不到打斗动作」（2026-12-05 用户反馈根因）。
+          // F 协同演出期间（含收势前的 hold）由 teamUlt 时间轴独占该角色的骨骼动作，
+          // 10Hz 的 fp 快照不能覆盖/重播施法动作。
+          const teamUltOwnsRig = !!this.teamUltCast?.participants?.some((e) => e && e.id === p.id);
+          if (e.fp && !p.remoteCast && !p.pendingHeroCast && !teamUltOwnsRig) {
+            const rig = this.charRigs.get(p.id);
+            if (rig?.loaded && rig.currentKey !== e.fp) {
+              const once = !FOOT_BASE_POSES.has(e.fp);
+              rig.play(e.fp, { fade: once ? 0.08 : 0.16, once });
+            }
+          }
+        }
+      }
+
       // 承伤统计也照抄房主：客机的阵亡面板「本关累计承伤 / 来源表」才有数
       if (!alive) {
         if (Number.isFinite(e.tk)) p.taken = Math.max(p.taken || 0, Number(e.tk));
@@ -8968,13 +14082,47 @@ export class BossMode {
    * 客机自己可以从 countdown 走到 fight，主机也已经接受这个节奏；
    * 只有「主机已经到了终局阶段，客机还停在战斗里」才需要纠正。
    */
+  /**
+   * 客机套用房主的小怪快照：位置/血量/朝向以房主为准，死亡等 bossMinionDead。
+   * 血量最低保到 1，避免客机凭本地旧伤害把怪“提前打死”，死亡只认房主。
+   */
+  #adoptMinionSnapshot(list) {
+    if (!this.minions.length) return;
+    const byId = new Map();
+    for (const m of this.minions) if (m.alive && m.netId) byId.set(m.netId, m);
+    const seen = new Set();
+    for (const row of list) {
+      const [id, x, z, hpPct, h] = row;
+      const m = byId.get(id);
+      if (!m || m.dying) continue;
+      seen.add(id);
+      m.missT = 0;
+      if (Number.isFinite(x)) m.netX = x;
+      if (Number.isFinite(z)) m.netZ = z;
+      m.hp = Math.max(1, (m.maxHp || 1) * (Number(hpPct) || 0) / 100);
+      if (Number.isFinite(h)) m.heading = h;
+    }
+    // 快照里没有、又没收到死亡广播的（丢包）：0.5s 后补倒地，避免客机留下幽灵怪
+    for (const [id, m] of byId) {
+      if (seen.has(id) || m.dying) continue;
+      m.missT = (m.missT || 0) + 0.1;
+      if (m.missT >= 0.5) this.#startMinionDeath(m);
+    }
+  }
+
   #adoptHostState(msg) {
     // 关卡落后多少都直接追上。以前只认 stage+1，漏掉一条 bossStage 就永久落后。
     if (msg.stage && msg.stage !== this.stage) {
+      this.riskNextStage=!!msg.risk;
       this.startStage(msg.stage);
-      return;
     }
     const host = msg.phase;
+    if (host==='fight' && (this.phase==='intro' || this.phase==='countdown') && this.boss) {
+      if (this.phase==='intro') this.opts.onCutsceneEnd?.();
+      this.phase='fight';
+      this.stageElapsed=0;
+      this.#beginFight();
+    }
     if (!host || host === this.phase) {
       // 阶段一致时只补一件事：主机已经开门但本机还是 clear（漏了 bossPortal）
       if (host === 'portal' && !this.portal && Number.isFinite(msg.px)) {
@@ -9005,19 +14153,68 @@ export class BossMode {
   }
 
   handleNet(msg) {
+    if (msg.stage!=null && msg.stage!==this.stage && (msg.t==='bossHit' || msg.t==='bossHeal' || msg.t==='bossFootState')) return;
+    // 客机→房主下车状态反向同步：只有房主处理（客机之间靠房主 party 快照中转）。
+    if (msg.t === 'bossFootState') { this.#handleFootState(msg); return; }
+    // 下车角色施法：房主与客机都会收到对方的这一条，重建骨骼动作 + 技能特效。
+    if (msg.t === 'heroCast') { this.#handleHeroCast(msg); return; }
+    // V 键飞行动作：纯演出同步，不碰伤害/位移权威
+    if (msg.t === 'heroFly') {
+      if (!msg || msg.by === this.myId) return;
+      const p = this.players.get(msg.by);
+      if (!p?.onFoot) return;
+      const rig = this.charRigs.get(msg.by);
+      if (!rig?.loaded) return;
+      if (Number.isFinite(msg.hx) && Number.isFinite(msg.hz)) {
+        p.footPos?.set?.(msg.hx, 0, msg.hz);
+        if (Number.isFinite(msg.hh)) p.footHeading = msg.hh;
+        if (Number.isFinite(msg.hy)) p.footY = msg.hy;
+      }
+      p.footFlyT = 1.0;
+      rig.play('fly', { once: true });
+      return;
+    }
     if (msg.t === 'bossState') {
+      if (this.isHost) return;
+      if (msg.stage < this.stage) return;
+      if (this.variant === 'hex' && msg.hexSeed != null && this.hexPlan?.seed !== msg.hexSeed) {
+        this.handleNet({t:'bossStage',stage:msg.stage,hexSeed:msg.hexSeed,hexStages:msg.hexStages,risk:msg.risk});
+      }
+      if (msg.stage === this.stage && msg.realm && this.realm && msg.realm.serial <= this.realm.received) return;
       // 海克斯：房主选定的核心同步给客机（客机不自己抽）
       if (msg.hexCore && this.variant === 'hex' && !this.hexCorePicked) {
         this.hexCorePicked = true;
         this.hexCoreId = msg.hexCore;
         this.hexCoreTimer = 0;
         this.#rebuildHexMods();
+        this.#grantHexCorePickups();
         this.#applyHexStagePlayers();
         const def = HEX_CORES.find((c) => c.id === msg.hexCore);
         if (def) this.opts.onToast?.(`${def.icon} 本局核心：${def.name}`);
         this.opts.onHexCards?.(null);
       }
       if (!this.isHost) this.#adoptHostState(msg);
+      if (this.realm && msg.realm && msg.stage===this.stage) {
+        const active=this.realm.active;
+        if (this.realm.sync(msg.realm) && this.realm.active && !active) {
+          this.#clearThunder();
+          this.#clearVortex();
+          this.#clearBloodAltar();
+          this.#clearSeraphSkills();
+          this.boss?.playOnce(this.realm.spec.cast,2.5);
+        }
+      }
+      if (!this.isHost && this.storm && msg.storm && msg.stage === this.stage) {
+        if (this.storm.state !== 'mark' && msg.storm.state === 'mark') this.boss?.playOnce('gridCast',5.6);
+        Object.assign(this.storm, msg.storm);
+      }
+      if (!this.isHost && msg.trial && this.trial && msg.stage === this.stage && this.boss) {
+        const prior = this.trial.result;
+        this.trial.sync(msg.trial);
+        this.weakT = msg.trial.weak;
+        if (prior !== 'won' && this.trial.result === 'won' && this.weakT > 0) this.#infernoBreak();
+      }
+      if (!this.isHost && Array.isArray(msg.mins)) this.#adoptMinionSnapshot(msg.mins);
       // 组队联机：房主把本层三张卡随 bossState 下发，客机只弹只读面板等房主选。
       // 无尽最后一层房主点了「继续挑战」后也会走这条（原来的 hexCards:1 自抽逻辑已废弃）。
       if (!this.isHost && this.variant === 'hex' && !this.solo && msg.hexCards) {
@@ -9046,6 +14243,18 @@ export class BossMode {
       if (msg.status && !this.isHost) {
         for (const key of Object.keys(msg.status)) {
           this.bossStatus[key] = Math.max(this.bossStatus[key] || 0, msg.status[key] || 0);
+        }
+        // 冰封不只是状态条：客机也要长出冰壳、定格动画，否则只看到 chip 没看到冻住。
+        if ((msg.status.frozen || 0) > (this.boss?.frozenT || 0.05)) {
+          this.boss?.freeze?.(msg.status.frozen);
+        }
+        // 重伤/挑飞的骨骼演出也跟主机对表，避免客机只看到 chip、BOSS 却站着不动。
+        // +0.2 容差：自己是施法者时本机已经播过，房主回包只是确认，别把 clip 重置回第 0 帧。
+        if ((msg.status.heavyWound || 0) > (this.boss?.heavyWoundT || 0) + 0.2) {
+          this.boss?.heavyWound?.(msg.status.heavyWound);
+        }
+        if ((msg.status.launch || 0) > (this.boss?.launchT || 0) + 0.2) {
+          this.boss?.launch?.(msg.status.launch, 5);
         }
       }
       // 队伍血量/生死/复活次数：客机照抄房主，别自己模拟（以前 AI 血条永远满格、
@@ -9083,24 +14292,47 @@ export class BossMode {
       this.#pickHexCard(def.id, true);
       return;
     }
+    if (msg.t === 'bossGuard') {
+      const q = this.players.get(msg.id);
+      if (!this.isHost && q?.alive && !q.guardSuccess) {
+        q.guardSuccess = true;
+        this.#onHeroGuardSuccess(q);
+      }
+      return;
+    }
+    if (msg.t === 'bossHitFx') { this.#handleHitFx(msg); return; }
     if (msg.t === 'bossHit') {
       for (const hit of msg.hits || []) {
         if (hit.id === 'boss') {
           // BOSS 血量以主机为准；客机只上报，不重复扣血
           if (this.isHost && this.boss) {
-            this.boss.applyDamage(hit.dmg);
+            if (this.boss.dead || !Number.isFinite(hit.dmg) || hit.dmg < 0) continue;
+            const dealt = this.#applyBossHit([msg.from], hit.dmg);
+            if (hit.dmg > 0 && !dealt) continue;
+            if (dealt) this.#rewardBossHit(msg.from, hit.hero ? this.#heroFlank(msg.from) : hit.weak, hit.status);
             // 客机打出的韧性增量由主机统一结算，满槽时主机广播 bossStagger
-            if (hit.stagger && this.boss.addStagger(hit.stagger)) this.#onBossStagger();
+            if (dealt && hit.stagger > 0 && this.boss.addStagger(hit.stagger)) this.#onBossStagger();
             // 客机用控制类道具：AI 只在主机跑，必须把 debuff 叠到主机的权威状态上
-            if (hit.interrupt) this.boss.interruptCast?.();
+            if (hit.interrupt && this.boss.interruptCast?.()) this.#rewardParty('interrupt', msg.from);
             if (hit.freeze) this.#freezeBoss(hit.freeze);
             if (hit.status) {
               for (const key of Object.keys(hit.status)) {
                 this.bossStatus[key] = Math.max(this.bossStatus[key] || 0, hit.status[key] || 0);
               }
+              // 冰箭：房主本体也要长出冰壳，否则房主和客机看到的 BOSS 不是一个状态。
+              // freeze 既可能在顶层（道具），也可能在 status 里（下车技能）。
+              const hitFreeze = Math.max(hit.freeze || 0, hit.status.freeze || 0, hit.status.frozen || 0);
+              if (hitFreeze > (this.boss?.frozenT || 0) + 0.2) this.#freezeBoss(hitFreeze);
+              // 客机上报的重伤/挑飞走房主权威链路，房主本体也要播同一套演出。
+              // +0.2 容差：房主自己刚放同一招时别把动作从头重置。
+              if ((hit.status.heavyWound || 0) > (this.boss?.heavyWoundT || 0) + 0.2) {
+                this.boss?.heavyWound?.(hit.status.heavyWound);
+              }
+              if ((hit.status.launch || 0) > (this.boss?.launchT || 0) + 0.2) {
+                this.boss?.launch?.(hit.status.launch, 5);
+              }
             }
           }
-          this.#addAggro(msg.from, hit.dmg);
         } else if (hit.id === this.myId) {
           // 主机算出的技能命中，同步扣本地玩家的血；
           // src 是主机带过来的伤害来源标签，阵亡面板据此显示“被什么打死”
@@ -9159,6 +14391,8 @@ export class BossMode {
       const fallback = Math.max(1, Math.round((this.boss?.maxHp || 1) * BOSS_BLOOD_ALTAR.damagePct));
       // 客机完成的献祭：血量由主机结算，主机再把带伤害值的版本广播给其他人
       if (this.isHost && !msg.dmg) {
+        if (!a) return;
+        this.#rewardParty('objective');
         this.#dealBossDamage(msg.dmg ? msg.dmg : fallback, { owner: msg.by, pos: { x, z } });
         this.bloodAltarT = BOSS_BLOOD_ALTAR.interval;
         this.net?.send({ t: 'bossAltarDone', by: msg.by, dmg: fallback });
@@ -9181,11 +14415,16 @@ export class BossMode {
     if (msg.t === 'bossComboState') {
       // 队友的协同进度：只用来显示，蓄力本身仍在各自客户端
       if (msg.from === this.myId) return;
+      if (!this.isHost && msg.bonus && msg.stage === this.stage && this.phase === 'fight') {
+        this.comboCharge = this.partyCharge.receive(msg.bonus, this.comboCharge, this.stageElapsed);
+        this.comboSyncT = 0;
+      }
       const c = Math.max(0, Math.min(100, Number(msg.c) || 0));
       this.comboPeers.set(msg.from, { charge: c, t: 2 });
       return;
     }
     if (msg.t === 'bossComboFill') {
+      if (msg.stage != null && msg.stage !== this.stage) return;
       // 队友用了「协同伙伴」：本端也把槽位锁满（协同是两队各自蓄力，不替他改就会一边满一边空）
       if (msg.from === this.myId) return;
       this.#fillCombo(Number(msg.dur) || 6);
@@ -9194,17 +14433,36 @@ export class BossMode {
       return;
     }
     if (msg.t === 'bossBeacon') {
-      // 队友的救援信标：名单里有我才结算（生死/血量永远是各自客户端权威）
+      const heal = Number(msg.heal) || 40;
+      const ratio = Number(msg.revive) || 0.45;
+      if (this.isHost && !msg.fxOnly && Array.isArray(msg.ids)) {
+        for (const target of this.players.values()) {
+          if (!target.boat || target.id === this.myId) continue;
+          if (target.id !== msg.by && !msg.ids.includes(target.id)) continue;
+          this.#applyBeacon(target, msg, heal, ratio);
+        }
+      }
       if (!Array.isArray(msg.ids) || !msg.ids.includes(this.myId)) return;
       const me = this.players.get(this.myId);
       if (!me?.boat) return;
-      const heal = Number(msg.heal) || 40;
-      const ratio = Number(msg.revive) || 0.45;
+      const health = msg.health?.[this.myId];
+      if (!this.isHost && msg.fxOnly && me.alive && Number.isFinite(health)) {
+        me.hp = Math.min(me.maxHp || PLAYER_MAX_HP, Math.max(0, health));
+      }
+      if (msg.fxOnly && msg.by === this.myId) return;
       const wasDown = !me.alive;
-      if (wasDown) this.#respawnPlayer(me, { consumeRevive: false, hpRatio: ratio });
-      else me.hp = Math.min(me.maxHp || PLAYER_MAX_HP, me.hp + heal);
+      if (!msg.fxOnly) this.#applyBeacon(me, msg, heal, ratio);
       this.#playBeaconFx(me.boat);
-      this.opts.onToast?.(wasDown ? '🛟 队友的信标把你救起来了' : '🛟 队友的信标：回复 40 点');
+      if (msg.src === 'heroUltRevive') {
+        this.#playHealAura(me, { color: 0x6ff0b8, party: true, style: 'party' });
+        this.opts.onToast?.(wasDown ? '✚ 万华回生 · 以 50% 生命复活' : '✚ 万华回生 · 生命至少恢复至 50%');
+      } else if (msg.src === 'healer') {
+        // 远端治疗：脚底法阵 + 身上绿色光环，和本地治疗同一套 Effekseer。
+        this.#playHealAura(me, { color: 0x2bd47a, party: true, style: 'party' });
+        this.opts.onToast?.('💚 收到队友治疗');
+      } else {
+        this.opts.onToast?.(wasDown ? '🛟 队友的信标把你救起来了' : `🛟 队友的信标：回复 ${heal} 点`);
+      }
       return;
     }
     if (msg.t === 'bossTeamFx') {
@@ -9219,6 +14477,81 @@ export class BossMode {
             this.#applyAngelTo(p.boat, p.id, life);
           }
         }
+      }
+      return;
+    }
+    if (msg.t === 'bossTeamUlt') {
+      // 全员团队大招：request = 客机按 F；arm = 房主放行窗口；reject = 房主拒绝；
+      // fire = 房主已结算，其他端照着播演出。结算权永远只在房主手上。
+      if (msg.op === 'request') {
+        if (!this.isHost || msg.by === this.myId) return;
+        this.#hostStartTeamUlt(msg.by);
+        return;
+      }
+      if (msg.op === 'arm') {
+        // 房主发来的窗口广播：发起者自己也要进入预备态，
+        // 否则发起者在窗口内补按 F（尤其还在船上时）会被当成普通合击。
+        if (this.isHost) return;
+        if (!this.teamUltArmed) {
+          this.teamUltArmed = true;
+          this.teamUltArmT = 1.0;
+          this.teamUltFired = false;
+          this.teamUltPeers.clear();
+          this.opts.onToast?.('⚡ 协同终焉已预备 · 1 秒内按 F！');
+        }
+        for (const id of (Array.isArray(msg.peers) ? msg.peers : [msg.by])) {
+          if (id !== this.myId) this.teamUltPeers.add(id);
+        }
+        return;
+      }
+      if (msg.op === 'reject') {
+        // to:'*' 是窗口失败的全员广播；旧判断会把它当成“发给别人”直接丢掉，
+        // 导致客机一直停在预备态。这里显式放行广播。
+        if (msg.to && msg.to !== '*' && msg.to !== this.myId) return;
+        this.teamUltArmed = false;
+        this.teamUltArmT = 0;
+        this.teamUltPeers.clear();
+        this.#clearTeamUltLock();
+        if (msg.why === 'foot') this.opts.onToast?.('协同大招需要全队都进入角色战斗');
+        else if (msg.why === 'press') this.opts.onToast?.('协同没接上：全队要在 1 秒内一起按 F');
+        else this.opts.onToast?.('全队协同值未满，无法释放');
+        return;
+      }
+      if (msg.op === 'fire') {
+        if (this.teamUltFired) return;
+        this.teamUltFired = true;
+        this.teamUltFiredAt = performance.now();
+        this.comboCharge = 0;
+        this.comboReady = false;
+        this.teamUltCd = 0;
+        this.teamUltArmed = false;
+        const pts = Array.isArray(msg.participants) ? msg.participants : [];
+        // 客机同样把参战者按整段演出挂无敌：本地收到 bossHit 时也不再掉血/播受击骨骼。
+        for (const e of pts) {
+          const q = this.players.get(e.id);
+          if (q) q.invuln = Math.max(q.invuln || 0, TEAM_ULT_INVULN);
+        }
+        const onImpact = () => {
+          this.#shakeCamera(1.0);
+          this.hitStop = Math.max(this.hitStop, 0.09);
+          // 客机不扣 BOSS 血：血量以房主 bossHit/bossState 为准（这段仅 solo/房主自收时生效）。
+          if (this.isHost && Number(msg.dmg) > 0 && this.boss && !this.boss.dead) {
+            this.#dealBossDamage(Number(msg.dmg), {
+              crit: true, pos: { x: msg.bx, z: msg.bz }, status: { root: 3.6 },
+            });
+            this.bossStatus.root = Math.max(this.bossStatus.root || 0, 3.6);
+          }
+          // 击退是纯演出：客机也要照着倒一次，否则联机里只有房主那边 BOSS 有反应
+          this.#applyTeamUltKnockdown(pts);
+        };
+        // 扣掉一半网络 RTT 再等统一 lead，让所有端尽量和房主同一时刻开场。
+        const rttHalf = Math.max(0, Number(this.net?.rtt) || 0) / 2000;
+        const startIn = Math.max(0, (Number(msg.startIn) || TEAM_ULT_START_LEAD) - rttHalf);
+        this.#scheduleTeamUltShow({
+          participants: pts, bx: msg.bx || 0, bz: msg.bz || 0,
+          names: msg.names || [], cards: msg.cards, onImpact, startIn,
+        });
+        return;
       }
       return;
     }
@@ -9273,7 +14606,10 @@ export class BossMode {
     }
     if (msg.t === 'bossRescue') {
       const p = this.players.get(msg.id);
-      if (p && !p.alive) this.#rescuePlayer(p);
+      if (p && !p.alive) {
+        this.#rescuePlayer(p);
+        this.#recordRescue(msg.from);
+      }
       return;
     }
     if (msg.t === 'bossThunder') {
@@ -9307,12 +14643,40 @@ export class BossMode {
       return;
     }
     if (msg.t === 'bossHeal') {
-      // 客机本地回血（医疗包/信标）报给房主，房主的 party 快照才不会被抹回去
-      if (this.isHost) {
-        const p = this.players.get(msg.id);
-        if (p && p.alive) {
-          p.hp = Math.min(p.maxHp || PLAYER_MAX_HP, Math.max(p.hp, Number(msg.hp) || 0));
+      if (!this.isHost) return;
+      if (msg.src === 'heroHeal' && Array.isArray(msg.ids) && Number.isFinite(msg.heal)) {
+        // 玲珑治疗：房主按名单加血（自己 + AI + 全部真人），随后 10Hz 快照把结果带给全队。
+        const amount = Math.max(0, Number(msg.heal) || 0);
+        const ids = new Set(msg.ids);
+        for (const p of this.players.values()) {
+          if (!p?.boat || !p.alive || !ids.has(p.id)) continue;
+          const before = p.hp;
+          p.hp = Math.min(p.maxHp || PLAYER_MAX_HP, p.hp + amount);
+          this.#recordHeal(msg.id, p.hp - before);
+          if (this.charRigs.get(msg.id)?.def?.id === 'yaoshi01') this.realm?.heal(p.id,p.hp-before);
+          if (msg.id !== p.id && before <= (p.maxHp || PLAYER_MAX_HP) * 0.35 && p.hp > before
+            && this.charRigs.get(msg.id)?.def?.id === 'yaoshi01') this.#rewardParty('rescue', msg.id);
+          // 过量治疗转护盾：房主权威副本也要挂盾，快照下发给客机显示。
+          const overheal = Math.max(0, amount - (p.hp - before));
+          if (overheal > 0) this.#grantShield(p, overheal);
+          if (p.hp > before) this.#playHealAura(p, { color: 0x2bd47a, party: true });
         }
+        // 只补演出；各端血量已经由权威快照接管
+        const fxIds = [...this.players.values()]
+          .filter((p) => p?.alive && !p.ai && p.boat && ids.has(p.id))
+          .map((p) => p.id);
+        if (fxIds.length) {
+          this.net?.send({
+            t: 'bossBeacon', by: msg.id, heal: amount, revive: 0,
+            ids: fxIds, src: 'healer', fxOnly: 1, health: this.#healedHealth(fxIds),
+          });
+        }
+        return;
+      }
+      // 客机本地回血（医疗包/信标）报给房主，房主的 party 快照才不会被抹回去
+      const p = this.players.get(msg.id);
+      if (p && p.alive) {
+        p.hp = Math.min(p.maxHp || PLAYER_MAX_HP, Math.max(p.hp, Number(msg.hp) || 0));
       }
       return;
     }
@@ -9364,7 +14728,7 @@ export class BossMode {
       return;
     }
     if (msg.t === 'bossCoreHit') {
-      if (msg.from !== this.myId) this.#damageCore(msg.i, msg.dmg);
+      if (msg.from !== this.myId) this.#damageCore(msg.i, msg.dmg, msg.from);
       return;
     }
     if (msg.t === 'bossCoreWin') {
@@ -9475,9 +14839,45 @@ export class BossMode {
       this.#spawnMinions(msg.entries || []);
       return;
     }
+    if (msg.t === 'bossMinionHit') {
+      // 客机上报的小怪伤害：房主统一扣血/判死，再随 bossState 快照回落
+      if (!this.isHost) return;
+      for (const h of msg.hits || []) {
+        const m = this.minions.find((x) => x.alive && !x.dying && x.netId === h.id);
+        if (m) this.#damageMinion(m, Number(h.dmg) || 0);
+      }
+      return;
+    }
+    if (msg.t === 'bossMinionDead') {
+      if (this.isHost) return;
+      // 房主判死：客机只补倒地演出，血量与箱子都以房主为准
+      const m = this.minions.find((x) => x.alive && !x.dying && x.netId === msg.id);
+      if (m) {
+        this.#startMinionDeath(m);
+        this.opts.onToast?.(`💥 击破 ${m.def.name}`);
+      }
+      return;
+    }
     if (msg.t === 'bossLava') {
       // kind 缺省 = 老存档/老房主的熔岩柱，保持兼容
       for (const z of msg.zones || []) this.#addHazardZone(z.x, z.z, msg.kind || 'lava');
+      return;
+    }
+    if (msg.t === 'bossMech') {
+      // 核心机制：房主只广播起手/结束与随机落点，伤害由各端自己结算
+      if (msg.act === 'start') {
+        const cfg = this.bossDef?.mechanic;
+        if (cfg && cfg.id === msg.id) {
+          this.#clearMechanic(false);
+          this.#beginMechanic(
+            { ...cfg, warn: msg.warn ?? cfg.warn, duration: msg.dur ?? cfg.duration },
+            msg.zones || [],
+          );
+        }
+      } else if (msg.act === 'end') {
+        this.#clearMechanic(false);
+        this.mechTimer = this.bossDef?.mechanic?.cycle ?? 20;
+      }
       return;
     }
     if (msg.t === 'bossLure') {
@@ -9487,8 +14887,11 @@ export class BossMode {
       return;
     }
     if (msg.t === 'bossStage') {
+      if (this.isHost || (msg.stage<this.stage && (!msg.hexSeed || msg.hexSeed===this.hexPlan?.seed))) return;
+      // 强敌变体标记随换关消息下发；每条消息都重置一次，避免残留到后面的层
+      this.riskNextStage = !!msg.risk;
       // 海克斯：先按房主 seed 复现整局计划，再开对应关卡（hexStages 让无尽续层长度一致）
-      if (msg.hexSeed && this.variant === 'hex'
+      if (msg.hexSeed != null && this.variant === 'hex'
         && (!this.hexPlan || this.hexPlan.seed !== msg.hexSeed
           || this.hexPlan.stages.length < (msg.hexStages || 4))) {
         // 换 seed = 新一局，积分标记要重置；同 seed 延长层数属于同一局，不能重置
@@ -9612,6 +15015,10 @@ export class BossMode {
         .map((id) => find(HEX_CARDS, id))
         .filter(Boolean)
         .map((c) => ({ id: c.id, name: c.name, icon: c.icon, rarity: c.rarity })),
+      mutations: [...this.hexMutations.entries()].map(([id, stacks]) => {
+        const m = getHexMutation(id);
+        return m ? { id, name: m.name, icon: m.icon, category: m.category, stacks } : null;
+      }).filter(Boolean),
       // P4 深渊遗物（按进入过的层累积）
       relics: this.hexRelics.map((r) => ({ id: r.id, name: r.name, icon: r.icon, desc: r.desc })),
       // 只回顾实际打过的层：无尽计划会预先延长，没打到的不该出现在结算里
@@ -9712,6 +15119,9 @@ export class BossMode {
   }
 
   dispose() {
+    this.#clearFootFx();
+    for (const sh of this.heroShields.values()) sh.dispose();
+    this.heroShields.clear();
     clearTimeout(this._stageResultTimer);
     clearTimeout(this._stageResultHideTimer);
     clearTimeout(this._hexOfferTimer);
@@ -9744,6 +15154,9 @@ export class BossMode {
     if (this.input) {
       this.input.onItem = null;
       this.input.bossItemMode = false;
+      // 下车战斗状态直接退出（回大厅/结算）时必须归还 1-6 键，
+      // 否则下一局船内 Q/E/1 全部失效。
+      this.input.skillMode = false;
     }
   }
 
@@ -9755,6 +15168,290 @@ export class BossMode {
       this.#disposeMinionBar(m);
     }
     this.minions = [];
+    this.pendingMinionHits?.clear();
+    this.minionHitTimer = 0;
+  }
+
+  // ---------- BOSS 核心机制（前三关各一个） ----------
+  // 房主起手并广播随机落点，各端只结算自己（与熔岩柱落区同一套口径）。
+  // 赛艇阶段真实掉血；英雄阶段角色战不下血，改成移速 / 技能冷却压制。
+
+  #clearMechanic(notify = false) {
+    const m = this.mech;
+    if (!m) return;
+    for (const mesh of m.visuals || []) {
+      this.scene.remove(mesh);
+      mesh.geometry?.dispose?.();
+      mesh.material?.dispose?.();
+    }
+    for (const p of this.players.values()) {
+      p.footSpeedMul = 1;
+      p.mechBurnT = 0;
+      p.silenceT = 0;
+    }
+    this.mechFlash = 0;
+    this.mechPulse = 0;
+    this.mech = null;
+    if (notify && this.isHost) this.net?.send({ t: 'bossMech', act: 'end' });
+  }
+
+  /** 房主起手：随机落点只在这里生成，随广播下发，各端结果一致 */
+  #startMechanic(cfg) {
+    const zones = [];
+    if (this.trial) {
+      for (const zone of this.trial.cooling) {
+        const reduced = this.trial.failedSides.includes(Math.sign(zone.x));
+        zones.push({ ...zone, r: reduced ? 3.7 : zone.r });
+      }
+      this.trial.failedSides = [];
+    } else if (cfg.id === 'heatWave' || cfg.id === 'solarScorch') {
+      const n = cfg.safeCount || 3;
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 * i) / n + Math.random() * 0.45;
+        const r = 10 + Math.random() * 12;
+        zones.push({ x: Math.cos(a) * r, z: Math.sin(a) * r, r: cfg.safeR || 5.4 });
+      }
+    } else if (this.storm && this.storm.phase === 3) {
+      for (const [x,z] of RODS) zones.push({ x, z, r: 9 });
+    } else if (cfg.id === 'thunderField') {
+      const n = cfg.pillarCount || 4;
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 * i) / n + Math.random() * 0.5;
+        const r = 9 + Math.random() * 15;
+        zones.push({ x: Math.cos(a) * r, z: Math.sin(a) * r, r: cfg.pillarR || 5.2 });
+      }
+    }
+    this.#beginMechanic(cfg, zones);
+    this.net?.send({
+      t: 'bossMech', act: 'start', id: cfg.id, zones,
+      warn: cfg.warn, dur: cfg.duration,
+    });
+  }
+
+  #beginMechanic(cfg, zones = []) {
+    const visuals = [];
+    const addRing = (x, z, inner, outer, color, opacity) => {
+      const mesh = runeBand(
+        bandGeometry(inner, outer, 56),
+        new THREE.MeshBasicMaterial({
+          color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false,
+        }),
+      );
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(x, 0.08, z);
+      mesh.userData.baseOpacity = opacity;
+      this.scene.add(mesh);
+      visuals.push(mesh);
+    };
+    if (cfg.id === 'lavaTide') {
+      const dim = cfg.dim || 32;
+      addRing(0, 0, dim, dim + 18, 0xff4a12, 0.2);
+    } else if (!this.trial) {
+      for (const z of zones) {
+        const color = this.storm ? 0xff6826 : cfg.id === 'heatWave' ? 0x9fe8ff
+          : (cfg.id === 'solarScorch' ? 0xffd66b : 0x9fd0ff);
+        addRing(z.x, z.z, z.r * 0.7, z.r, color, 0.3);
+        if (this.storm) addRing(z.x, z.z, z.r * 0.96, z.r, color, 0.95);
+      }
+    }
+    this.mech = {
+      id: cfg.id, name: cfg.name, icon: cfg.icon, cfg,
+      t: 0, warn: cfg.warn ?? 3, dur: cfg.duration ?? 6,
+      zones, visuals, active: false, tickT: 0.2, lastPos: new Map(),
+    };
+  }
+
+  #updateMechanic(dt) {
+    const cfg = this.bossDef?.mechanic;
+    if (!cfg || !this.boss || this.boss.dead) {
+      if (this.mech) this.#clearMechanic(false);
+      return;
+    }
+    if (this.isHost && !this.mech) {
+      if (this.realm && (this.realm.active || this.realm.pending(this.boss) || this.teamUltCast
+        || this.teamUltPending || this.boss.staggerTimer>0)) return;
+      if (this.storm && (this.storm.sealed || this.storm.phase === 4 || this.boss.staggerTimer > 0
+        || this.teamUltCast || this.teamUltPending)) return;
+      if (this.trial && (this.trial.phase === 4 || this.trial.result === 'active' || this.weakT > 0
+        || this.teamUltPending || this.teamUltCast || this.boss.staggerTimer > 0)) return;
+      this.mechTimer -= dt;
+      if (this.realm && (this.boss.airborne || this.boss.state==='telegraph')) return;
+      if (this.storm && this.boss.state === 'telegraph') return;
+      if (this.trial && (this.boss.airborne || this.boss.state === 'telegraph')) return;
+      if (this.mechTimer <= 0) this.#startMechanic(cfg);
+    }
+    const m = this.mech;
+    if (!m) return;
+    m.t += dt;
+    const active = m.t >= m.warn;
+    if (active && !m.active) this.#beginMechActive(m);
+    m.active = active;
+    // 圆环明暗：预警期慢闪，生效期呼吸
+    for (const mesh of m.visuals) {
+      const base = mesh.userData.baseOpacity ?? 0.2;
+      mesh.material.opacity = active
+        ? base * (1.1 + Math.sin(m.t * 5) * 0.12)
+        : base * 0.5 * (0.8 + Math.sin(m.t * 6) * 0.2);
+    }
+    const me = this.players.get(this.myId);
+    if (me?.alive) {
+      me.footSpeedMul = 1;
+      if (active) this.#applyMechField(m, me, dt);
+    }
+    // 第六关「圣阳灼世」：生效期整屏泛白（走 UI 的 #flash-overlay），
+    // 只在本地相机画，不影响客机；倍率压得很低，只做“刺眼”不挡航道。
+    this.mechFlash = (active && m.id === 'solarScorch')
+      ? 0.22 + Math.sin(m.t * 7) * 0.1
+      : 0;
+    if (m.t >= m.warn + m.dur) {
+      this.#clearMechanic(true);
+      if (this.isHost) {
+        // 海克斯深层层数越高，机制间隔越短（第 5 层起每层 -4%，最多 -25%）
+        let cycle = cfg.cycle || 20;
+        if (this.variant === 'hex' && this.stage >= 5) {
+          cycle *= Math.max(0.75, 1 - (this.stage - 4) * 0.04);
+        }
+        this.mechTimer = cycle;
+      }
+    }
+  }
+
+  /** 生效瞬间：每个机制一层“起手爆发”，全部走已有 / 新注册的 Effekseer */
+  #beginMechActive(m) {
+    const cfg = m.cfg;
+    const bx = this.boss?.pos.x ?? 0;
+    const bz = this.boss?.pos.z ?? 0;
+    // 机制起手的专属骨骼演出（Blender 新做：tideRise / heatRise / fieldCast /
+    // bd_blood_rise / ab_mech_fall / sr_sun_rise）
+    if (cfg.anim) this.boss?.playOnce?.(cfg.anim, 1.8);
+    if (m.id === 'lavaTide') {
+      this.fx.play('fxShockwave', bx, 0.6, bz, 2.6);
+      for (let i = 0; i < 6; i++) {
+        const a = (Math.PI * 2 * i) / 6;
+        this.fx.play('fxMeteo1', Math.cos(a) * (cfg.dim || 32), 0.8,
+          Math.sin(a) * (cfg.dim || 32), 1.6);
+      }
+      this.opts.onToast?.('🌋 熔岩潮汐！外圈化为熔岩，向 BOSS 靠近');
+    } else if (m.id === 'heatWave') {
+      this.fx.play('fxSalamander', bx, 1.4, bz, 3.0);
+      for (const z of m.zones) this.fx.play('fxSnowstorm', z.x, 0.4, z.z, 1.4);
+      if (!this.trial) this.opts.onToast?.('🔥 焚海热浪！站进冷却柱内躲避灼烧');
+    } else if (m.id === 'thunderField') {
+      this.fx.play('fxTornade', bx, 1.2, bz, 2.2);
+      for (const z of m.zones) this.fx.play('fxThunder3', z.x, 1.2, z.z, 1.6);
+      if (!this.storm) this.opts.onToast?.('⚡ 雷狱磁场！远离雷柱，否则会「感电」');
+    } else if (m.id === 'bloodWhisper') {
+      // 血雾从血魔脚下翻出：暗红染色的治疗光环 + 一记血色爆点
+      this.fx.play('fxCureAura2', bx, 1.2, bz, 3.2, 0x7a0f26);
+      this.fx.play('fxBlow1', bx, 0.9, bz, 2.2, 0x8a1030);
+      this.opts.onToast?.('🩸 血月低语！血雾漫场，停下来的船会被吞噬——保持移动');
+    } else if (m.id === 'fallenSilence') {
+      this.fx.play('fxHoly2', bx, 1.4, bz, 2.8);
+      this.fx.play('fxMagic1Holy', bx, 0.6, bz, 2.4);
+      this.opts.onToast?.('🔇 堕翼禁言！英雄技能被封印，靠普通攻击撑过这段');
+    } else if (m.id === 'solarScorch') {
+      this.fx.play('fxLight1', bx, 1.6, bz, 3.0);
+      for (const z of m.zones) this.fx.play('fxGohlemShield', z.x, 0.4, z.z, 1.6, 0xffd66b);
+      this.opts.onToast?.('☀ 圣阳灼世！站进金色阴影柱躲避灼烧');
+    }
+  }
+
+  /** 生效期逐帧判定：伤害只在本机结算，英雄阶段只压移速 / 挂状态 */
+  #applyMechField(m, me, dt) {
+    const cfg = m.cfg;
+    const px = me.onFoot ? me.footPos.x : me.boat.pos.x;
+    const pz = me.onFoot ? me.footPos.z : me.boat.pos.z;
+    // 海克斯前 4 层机制伤害同步享受早期的难度缓冲，避免和随机危险物叠加过猛
+    const dmgScale = this.variant === 'hex' ? hexEarlyScale(this.stage) : 1;
+    if (m.id === 'lavaTide') {
+      const dim = cfg.dim || 32;
+      if (Math.hypot(px, pz) <= dim) return;
+      me.mechBurnT = Math.max(me.mechBurnT || 0, 1.3);
+      if (me.onFoot) {
+        me.footSpeedMul = cfg.heroSlow || 0.78;
+        return;
+      }
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      this.#damagePlayer(this.myId, (cfg.dmg || 7) * dmgScale, {
+        source: '🌋 熔岩潮汐', quiet: true, hitKind: 'burn', mech: true,
+      });
+    } else if (m.id === 'heatWave') {
+      const inside = m.zones.some((z) => Math.hypot(px - z.x, pz - z.z) < z.r - 0.4);
+      if (inside) return;
+      me.mechBurnT = Math.max(me.mechBurnT || 0, 1.3);
+      if (me.onFoot) {
+        me.footSpeedMul = cfg.heroSlow || 0.82;
+        return;
+      }
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      this.#damagePlayer(this.myId, (cfg.dmg || 8) * dmgScale, {
+        source: '🔥 焚海热浪', quiet: true, hitKind: 'burn', mech: true,
+      });
+    } else if (m.id === 'thunderField') {
+      const near = m.zones.find((z) => Math.hypot(px - z.x, pz - z.z) < z.r);
+      if (!near) return;
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      // 英雄阶段 #damagePlayer 只做受击演出、不扣血；「感电」照常挂上。
+      // quiet：雷柱每秒都会跳，不能每跳都触发 2 秒失控，否则站进去就再也开不出来。
+      this.#damagePlayer(this.myId, (cfg.dmg || 9) * dmgScale, {
+        awayFrom: { x: near.x, z: near.z },
+        source: '⚡ 雷狱磁场', hitKind: 'shock', quiet: true, mech: true,
+      });
+      me.shockT = Math.max(me.shockT || 0, cfg.shock || 3.5);
+    } else if (m.id === 'bloodWhisper') {
+      // 每秒检查一次「这一秒是否移动过」：静止会被血雾吞噬。
+      // 英雄阶段换成移速压制 + 灼热状态，不扣血（下车角色战既有设计）。
+      if (me.onFoot) {
+        me.footSpeedMul = cfg.heroSlow || 0.8;
+        me.mechBurnT = Math.max(me.mechBurnT || 0, 1.3);
+      }
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      const last = m.lastPos.get(me.id);
+      m.lastPos.set(me.id, { x: px, z: pz });
+      if (!last) return;
+      const moved = Math.hypot(px - last.x, pz - last.z);
+      if (moved >= (cfg.moveDist || 5)) return;
+      if (me.onFoot) return;
+      this.#damagePlayer(this.myId, (cfg.dmg || 6) * dmgScale, {
+        source: '🩸 血月低语', quiet: true, hitKind: 'burn', mech: true,
+      });
+    } else if (m.id === 'fallenSilence') {
+      // 禁言每帧续一次：生效期内英雄 1-6 / K / 0 全部不可用
+      me.silenceT = Math.max(me.silenceT || 0, cfg.silence || 5.5);
+      if (me.onFoot) {
+        me.footSpeedMul = cfg.heroSlow || 0.85;
+        me.mechBurnT = Math.max(me.mechBurnT || 0, 1.3);
+        return;
+      }
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      this.#damagePlayer(this.myId, (cfg.dmg || 5) * dmgScale, {
+        source: '🔇 堕翼禁言', quiet: true, hitKind: 'shock', mech: true,
+      });
+    } else if (m.id === 'solarScorch') {
+      const inside = m.zones.some((z) => Math.hypot(px - z.x, pz - z.z) < z.r - 0.4);
+      if (inside) return;
+      me.mechBurnT = Math.max(me.mechBurnT || 0, 1.3);
+      if (me.onFoot) {
+        me.footSpeedMul = cfg.heroSlow || 0.78;
+        return;
+      }
+      m.tickT -= dt;
+      if (m.tickT > 0) return;
+      m.tickT += 1;
+      this.#damagePlayer(this.myId, (cfg.dmg || 8) * dmgScale, {
+        source: '☀ 圣阳灼世', quiet: true, hitKind: 'burn', mech: true,
+      });
+    }
   }
 
   // ---------- 场地落区：熔岩柱 / 落石 / 毒雾 / 尖刺 ----------
@@ -9783,8 +15480,8 @@ export class BossMode {
       if (zone.t < warn) {
         // 预警：红圈由暗转亮地闪，给玩家反应时间（和其他技能落点预警同一套红环）
         const k = zone.t / warn;
-        zone.ring.material.opacity = 0.25 + k * 0.6;
-        zone.ring.scale.setScalar(0.9 + k * 0.1);
+        zone.ring.material.opacity = 0.6 + k * 0.4;
+        zone.ring.rotation.z = k * 0.65;
         if (zone.column) zone.column.visible = false;
         continue;
       }
@@ -9903,14 +15600,7 @@ export class BossMode {
   #addHazardZone(x, z, kind = 'lava') {
     const cfg = HAZARD_ZONE[kind] || HAZARD_ZONE.lava;
     const r = cfg.r;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(r * 0.75, r, 30),
-      new THREE.MeshBasicMaterial({
-        color: cfg.ring, transparent: true, opacity: 0.3, side: THREE.DoubleSide,
-        depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    ring.rotation.x = -Math.PI / 2;
+    const ring = decal(r, 'omen', cfg.ring, 0.7);
     ring.position.set(x, 0.09, z);
     this.scene.add(ring);
     // 只有熔岩柱保留实体柱体；新增危险物完全交给 Effekseer
@@ -10035,6 +15725,8 @@ export class BossMode {
     this.hexOfferStage = 0;
     this.hexCardRev = 0;
     this.hexPendingPick = null;
+    // 换关时清掉上一关的延迟伤害，避免回响/灼烧打到新 BOSS 身上
+    this.hexMutTimers.length = 0;
   }
 
   /** 汇总本层所有数值来源（核心 / 词缀 / 天气 / 前缀 / 变体 / 场地 / 遗物） */
@@ -10077,8 +15769,13 @@ export class BossMode {
         // 2026-11-22 机制卡运行时状态
         parryT: 0, itemEchoT: 0, comboStack: 0, comboT: 0,
         overloadStack: 0, overloadT: 0, lastStandUsed: false,
-        staggerBonus: 0, lowHpBonus: 0, pierceFront: 0,
-        itemEcho: 0, shockFeedback: 0, lastStand: 0,
+        staggerBonus: 0, staggerFallback: 0, bossHighHpBonus: 0, pierceFront: 0,
+        itemEcho: 0, shockFeedback: 0, lastStand: 0, reflectHits: 0,
+        mechTakenMul: 1, stageShield: 0, rageStack: 0, rageStackPct: 0, rageMax: 0,
+        // 2026-12-07 下车角色双态卡：乘算位默认 1，加算位默认 0
+        heroDmgMul: 1, heroCdMul: 1, heroFootCdMul: 1,
+        footSpeedMul: 1, footJumpMul: 1, skillRangeMul: 1, dotDpsMul: 1,
+        statusDurAdd: 0, bossLowHpBonus: 0, heroStaggerBonus: 0,
       };
       this.hexBuffs.set(id, b);
     }
@@ -10088,13 +15785,19 @@ export class BossMode {
   #hexDamageMul(id) {
     const b = this.hexBuffs.get(id);
     let mul = (this.hexMods.playerDmgMul || 1) * (b?.dmgMul || 1);
-    // 破韧猎手：BOSS 跪地窗口额外伤害
-    if (b?.staggerBonus && this.boss?.staggerTimer > 0) mul *= 1 + b.staggerBonus;
-    // 残血狂热：血量低于 35%
-    const me = this.players.get(id);
-    if (b?.lowHpBonus && me) {
-      const maxHp = me.maxHp || PLAYER_MAX_HP;
-      if (me.hp > 0 && me.hp / maxHp < 0.35) mul *= 1 + b.lowHpBonus;
+    // 破韧猎手：BOSS 跪地窗口额外伤害；未破韧时给一小段兜底，避免打不破韧的层白板
+    if (b?.staggerBonus) {
+      mul *= (this.boss?.staggerTimer > 0)
+        ? 1 + b.staggerBonus
+        : 1 + (b.staggerFallback || 0);
+    }
+    // 残血狂热（已改）：BOSS 血量高于 70% 时增伤
+    if (b?.bossHighHpBonus && this.boss?.maxHp) {
+      if (this.boss.hp / this.boss.maxHp > 0.7) mul *= 1 + b.bossHighHpBonus;
+    }
+    // 血怒（已改）：每受击一次叠 8% 伤害，最多 5 层
+    if (b?.rageStackPct && b.rageStack > 0) {
+      mul *= 1 + Math.min(b.rageMax || 5, b.rageStack) * b.rageStackPct;
     }
     // 潮汐·连击：连续命中叠层（每层 5%，上限 50%）
     if (this.hexMods.comboStackPct && b?.comboStack > 0) {
@@ -10115,14 +15818,322 @@ export class BossMode {
     return mul;
   }
 
-  /** 每关开局把核心/规则/卡牌效果写进玩家：回血、额外复活、开局道具 */
+  // ---------- P2 技能变异卡 ----------
+
+  #mutStacks(id) {
+    return this.hexMutations.get(id) || 0;
+  }
+
+  #mutTier(id) {
+    return hexMutationTier(id, this.#mutStacks(id));
+  }
+
+  /** 本关是否发变异卡：第 2/4/6 关；精英/噩梦难度每关都发 */
+  #mutationEligible() {
+    if (this.variant !== 'hex') return false;
+    const diff = this.difficulty?.id;
+    if (diff === 'elite' || diff === 'nightmare') return true;
+    return this.stage >= 2 && this.stage <= 6 && this.stage % 2 === 0;
+  }
+
+  /** 从没满层的变异卡里抽 1 张（房主/单人才调用；客机只收广播） */
+  #rollMutationId(rng) {
+    const pool = HEX_MUTATIONS.filter((m) => this.#mutStacks(m.id) < HEX_MUTATION_MAX_STACKS);
+    if (!pool.length) return null;
+    return pool[Math.floor(rng() * pool.length)].id;
+  }
+
+  /** 变异卡入账：全局共享层数（联机由房主选定、广播后各端各记一份） */
+  #applyMutationPick(id) {
+    const def = getHexMutation(id);
+    if (!def) return 0;
+    const n = Math.min(HEX_MUTATION_MAX_STACKS, this.#mutStacks(id) + 1);
+    this.hexMutations.set(id, n);
+    this.hexBuildCache = null;
+    return n;
+  }
+
+  #queueMut(delay, fn) {
+    this.hexMutTimers.push({ t: Math.max(0, delay), fn });
+  }
+
+  #updateMutTimers(dt) {
+    if (!this.hexMutTimers.length) return;
+    for (let i = this.hexMutTimers.length - 1; i >= 0; i--) {
+      const q = this.hexMutTimers[i];
+      q.t -= dt;
+      if (q.t > 0) continue;
+      this.hexMutTimers.splice(i, 1);
+      try { q.fn(); } catch (err) { console.warn('[mutation] 延迟结算失败', err); }
+    }
+  }
+
+  /** 变异卡命中特效：本机与远端共用同一套矢量/EFFK 演出 */
+  #playMutFx(kind, x, y, z, scale = 1) {
+    if (!this.fx || !Number.isFinite(x) || !Number.isFinite(z)) return;
+    try {
+      if (kind === 'split') {
+        this.fx.play('fxCosmicMist', x, y, z, 0.7 * scale);
+        this.skillFx?.sparks?.({ x, y, z, color: 0x7fc7ff, count: 12, up: 3, spread: 2.2 });
+      } else if (kind === 'homing') {
+        this.fx.play('fxCosmicMist', x, y, z, 0.65 * scale);
+        this.skillFx?.sparks?.({ x, y, z, color: 0x9fe8ff, count: 10, up: 2, spread: 1.4 });
+      } else if (kind === 'echo') {
+        this.fx.play('fxMagicCircle', x, y, z, 0.8 * scale);
+        this.fx.play('fxCosmicMist', x, y - 0.4, z, 0.6 * scale);
+      } else if (kind === 'overload') {
+        this.skillFx?.ringBurst?.('fire', { x, z, radius: 2.6 * scale, count: 28, up: 5 });
+        this.fx.play('fxFireBurst', x, y, z, 0.85 * scale);
+      } else if (kind === 'chain') {
+        this.fx.play('fxLightningStrike', x, y + 1.2, z, 0.8 * scale);
+        this.skillFx?.sparks?.({ x, y, z, color: 0xffe08a, count: 16, up: 3, spread: 2.6 });
+      } else if (kind === 'ember') {
+        this.fx.play('fxFireBurst', x, y - 0.7, z, 0.7 * scale);
+        this.skillFx?.sparks?.({ x, y, z, color: 0xff8a33, count: 12, up: 4, spread: 1.8 });
+      } else if (kind === 'leech') {
+        this.skillFx?.sparks?.({ x, y, z, color: 0x6ff0b8, count: 14, up: 3, spread: 1.6 });
+      }
+    } catch (err) {
+      console.warn('[mutation] FX 播放失败', kind, err);
+    }
+  }
+
+  #broadcastMutFx(x, y, z, kind, { delay = 0, scale = 1 } = {}) {
+    this.#broadcastHitFx({ x, y, z, mut: kind, mutDelay: delay, mutScale: scale });
+  }
+
+  /**
+   * 技能命中后的变异结算。
+   * 只由 #dealHeroDamage 调用；额外伤害直接走 #dealBossDamage，避免递归触发变异。
+   */
+  #mutOnHit(dealt, opts = {}) {
+    if (this.variant !== 'hex' || opts.noMut || !(dealt > 0)) return;
+    if (!this.boss || this.boss.dead) return;
+    const owner = opts.owner || this.myId;
+    const p = this.players.get(owner);
+    // 多段技能同一帧连打时不重复炸：每 0.18 秒最多触发一次
+    const now = this.stageElapsed || 0;
+    if (p && (p.mutProcAt || 0) > now) return;
+    if (p) p.mutProcAt = now + 0.18;
+
+    const x = opts.pos?.x ?? this.boss.pos.x;
+    const z = opts.pos?.z ?? this.boss.pos.z;
+    const has = (id) => this.#mutStacks(id) > 0;
+    if (!has('mutSplit') && !has('mutHoming') && !has('mutEcho') && !has('mutOverload')
+      && !has('mutChain') && !has('mutEmber') && !has('mutLeech')) return;
+
+    // 汲取：按实际造成的技能伤害转护盾
+    const leech = this.#mutTier('mutLeech');
+    if (leech > 0 && owner === this.myId && p?.alive) {
+      this.#grantShield(p, dealt * leech);
+      this.#playMutFx('leech', p.onFoot ? p.footPos.x : p.boat.pos.x, 1.4,
+        p.onFoot ? p.footPos.z : p.boat.pos.z, 1);
+    }
+
+    const atBoss = () => ({ pos: { x: this.boss.pos.x, z: this.boss.pos.z }, owner });
+
+    // 裂变弹：2 枚小弹，延迟命中
+    const split = this.#mutTier('mutSplit');
+    if (split > 0) {
+      this.#broadcastMutFx(x, 1.8, z, 'split', { delay: 0.12 });
+      for (let i = 0; i < 2; i++) {
+        this.#queueMut(0.12 + i * 0.1, () => {
+          if (!this.boss || this.boss.dead) return;
+          this.#playMutFx('split', this.boss.pos.x, 1.8, this.boss.pos.z, 0.7);
+          this.#dealBossDamage(dealt * split, atBoss());
+        });
+      }
+    }
+    // 追踪弹：1 枚锁定 BOSS 的追踪弹
+    const homing = this.#mutTier('mutHoming');
+    if (homing > 0) {
+      this.#broadcastMutFx(x, 1.8, z, 'homing', { delay: 0.26 });
+      this.#queueMut(0.26, () => {
+        if (!this.boss || this.boss.dead) return;
+        this.#playMutFx('homing', this.boss.pos.x, 1.8, this.boss.pos.z, 0.8);
+        this.#dealBossDamage(dealt * homing, atBoss());
+      });
+    }
+    // 回响弹：0.3 秒后原地再爆
+    const echo = this.#mutTier('mutEcho');
+    if (echo > 0) {
+      this.#broadcastMutFx(x, 1.8, z, 'echo', { delay: 0.3 });
+      this.#queueMut(0.3, () => {
+        if (!this.boss || this.boss.dead) return;
+        this.#playMutFx('echo', this.boss.pos.x, 1.8, this.boss.pos.z, 0.9);
+        this.#dealBossDamage(dealt * echo, atBoss());
+      });
+    }
+    // 过载核心：命中点半径爆炸（额外伤害 + 小怪溅射）
+    const overload = this.#mutTier('mutOverload');
+    if (overload > 0) {
+      this.#playMutFx('overload', x, 1.8, z, 1);
+      this.#broadcastMutFx(x, 1.8, z, 'overload', {});
+      this.#dealBossDamage(dealt * overload, atBoss());
+      if (this.isHost) {
+        const radius = 1.5 + (this.#mutStacks('mutOverload') - 1) * 0.25;
+        for (const m of this.minions) {
+          if (m.alive && Math.hypot(m.pos.x - x, m.pos.z - z) <= radius + (m.def?.radius || 1)) {
+            this.#damageMinion(m, dealt * overload);
+          }
+        }
+      }
+    }
+    // 连锁闪雷：概率触发，电弧链到附近目标
+    const chainChance = this.#mutTier('mutChain');
+    if (chainChance > 0 && Math.random() < chainChance) {
+      this.#playMutFx('chain', x, 1.8, z, 1);
+      this.#broadcastMutFx(x, 1.8, z, 'chain', {});
+      this.#dealBossDamage(dealt * 0.35, atBoss());
+      if (this.isHost) {
+        for (const m of this.minions) {
+          if (m.alive && Math.hypot(m.pos.x - x, m.pos.z - z) <= 6) {
+            this.#damageMinion(m, dealt * 0.35);
+          }
+        }
+      }
+    }
+    // 余烬：3 秒灼烧，按 6 跳结算
+    const burn = this.#mutTier('mutEmber');
+    if (burn > 0) {
+      this.#playMutFx('ember', x, 1.4, z, 1);
+      this.#broadcastMutFx(x, 1.4, z, 'ember', {});
+      for (let i = 1; i <= 6; i++) {
+        this.#queueMut(i * 0.5, () => {
+          if (!this.boss || this.boss.dead) return;
+          this.#dealBossDamage((dealt * burn) / 6, atBoss());
+        });
+      }
+    }
+  }
+
+  /**
+   * 下车角色双态卡的倍率：全局核心走 hexMods，卡牌走每人的 hexBuff。
+   * 乘算位默认 1、加算位默认 0，没抽到就是「等于没加成」。
+   */
+  #hexHeroMul(id = this.myId) {
+    const b = this.hexBuffs.get(id);
+    const m = this.hexMods;
+    const p = this.players.get(id);
+    // 「感电」：英雄技能冷却 +30%；机制减速直接压在英雄移速上
+    const shockCd = (p?.shockT || 0) > 0 ? 1.3 : 1;
+    // 疾奏：1~6 技能冷却按层数线性缩减
+    const mutCd = 1 - this.#mutTier('mutTempo');
+    return {
+      dmg: (m.heroDmgMul || 1) * (b?.heroDmgMul || 1),
+      cd: (m.heroCdMul || 1) * (b?.heroCdMul || 1) * shockCd * Math.max(0.45, mutCd),
+      footCd: (m.heroFootCdMul || 1) * (b?.heroFootCdMul || 1),
+      speed: (m.footSpeedMul || 1) * (b?.footSpeedMul || 1) * (p?.footSpeedMul || 1)
+        * ((p?.perfectDodgeT || 0) > 0 ? 1 + PERFECT_DODGE_SPEED : 1),
+      jump: (m.footJumpMul || 1) * (b?.footJumpMul || 1),
+      range: (m.skillRangeMul || 1) * (b?.skillRangeMul || 1),
+      dotDps: (m.dotDpsMul || 1) * (b?.dotDpsMul || 1),
+      statusDur: (m.statusDurAdd || 0) + (b?.statusDurAdd || 0),
+      lowHp: (m.bossLowHpBonus || 0) + (b?.bossLowHpBonus || 0),
+      staggerBonus: (m.heroStaggerBonus || 0) + (b?.heroStaggerBonus || 0),
+    };
+  }
+
+  /**
+   * 完美闪避判定（只读本地 telegraph，不发联机消息）：
+   * 按下闪避那一帧，BOSS 的预警还剩 ≤0.2s，且角色确实在「即将命中」的形状里 → 成功。
+   * 扇形 / 通道 / 环带各按自己的判定形状算，站在背后或圆心这些真安全区不会白拿奖励。
+   */
+  #tryPerfectDodge(me) {
+    const b = this.boss;
+    const tg = b?.telegraph;
+    if (!b || b.dead || !tg || !Number.isFinite(tg.timer)) return false;
+    if (tg.timer > PERFECT_DODGE_WINDOW || tg.timer < -0.05) return false;
+    const sk = tg.skill || {};
+    const info = tg.info || {};
+    const cx = info.x ?? b.pos.x;
+    const cz = info.z ?? b.pos.z;
+    const dx = me.footPos.x - cx;
+    const dz = me.footPos.z - cz;
+    const dist = Math.hypot(dx, dz);
+    const heading = info.heading ?? b.heading;
+    // 全屏大招：所有人都在判定里
+    if (sk.kind === 'screen') return true;
+    if (sk.kind === 'cone' || sk.kind === 'flamesweep') {
+      const span = THREE.MathUtils.degToRad((sk.angle || 60) + (sk.sweepDeg || 0)) / 2;
+      if (dist > (sk.range || 20) + 4) return false;
+      const rel = Math.atan2(dx, dz) - heading;
+      const ang = Math.abs(Math.atan2(Math.sin(rel), Math.cos(rel)));
+      return ang <= span + 0.18;
+    }
+    if (sk.kind === 'path' || sk.kind === 'wave') {
+      const len = sk.kind === 'wave' ? (sk.reach || 54) : 46;
+      const halfW = (sk.width || 8) / 2 + 4;
+      const fwd = dx * Math.sin(heading) + dz * Math.cos(heading);
+      const lat = Math.abs(dx * Math.cos(heading) - dz * Math.sin(heading));
+      return fwd >= -4 && fwd <= len + 2 && lat <= halfW;
+    }
+    // 环带：圆心是安全区，只有贴着环才算躲
+    if (sk.kind === 'ring') return Math.abs(dist - (sk.radius || 20)) <= 7.4;
+    const rad = sk.radius || sk.waveRadius || sk.secondRadius || sk.outerRadius || 10;
+    return dist <= rad + 6;
+  }
+
+  /** 下车命中统一入口：先乘角色卡倍率，再走原有房主权威伤害链。 */
+  #dealHeroDamage(dmg, opts = {}) {
+    const owner = opts.owner || this.myId;
+    const h = this.#hexHeroMul(owner);
+    let out = dmg * h.dmg;
+    if (h.lowHp > 0 && this.boss?.maxHp && this.boss.hp / this.boss.maxHp < 0.3) {
+      out *= 1 + h.lowHp;
+    }
+    if (h.staggerBonus > 0 && this.boss?.staggerTimer > 0) out *= 1 + h.staggerBonus;
+    const b = this.hexBuffs.get(owner);
+    if (this.hexMods.comboStackPct && b?.comboStack > 0) {
+      out *= 1 + Math.min(10, b.comboStack) * this.hexMods.comboStackPct;
+    }
+    // 双发：每第 3 次施放追加一次伤害（只吃一次，避免多段招每段都翻倍）
+    const me = this.players.get(this.myId);
+    if (owner === this.myId && (me?.mutTwinBonus || 0) > 0) {
+      out *= 1 + me.mutTwinBonus;
+      me.mutTwinBonus = 0;
+    }
+    // 完美闪避奖励：窗口内命中按 25% 概率暴击（×1.5），伤害数字同步走暴击样式
+    let crit = !!opts.crit;
+    const ownerP = this.players.get(owner);
+    if (!crit && (ownerP?.perfectDodgeT || 0) > 0 && Math.random() < PERFECT_DODGE_CRIT) {
+      out *= PERFECT_DODGE_CRIT_MUL;
+      crit = true;
+    }
+    const dealt = this.#dealBossDamage(out, { ...opts, owner, crit, hero: true });
+    // 连击是「命中后才叠」：和主炮命中同口径，2 秒不中就由 #updatePlayers 清零。
+    if (this.hexMods.comboStackPct && b && dealt > 0) {
+      b.comboStack = Math.min(10, (b.comboStack || 0) + 1);
+      b.comboT = 2;
+    }
+    if (dealt > 0) {
+      // 变异卡：命中后裂变 / 追踪 / 回响 / 过载 / 闪雷 / 余烬 / 汲取
+      this.#mutOnHit(dealt, { owner, pos: opts.pos, noMut: opts.noMut });
+      // 蓄能：命中时给其他技能返 CD
+      const charge = this.#mutTier('mutCharge');
+      if (charge > 0 && owner === this.myId && !opts.noMut) {
+        const cur = me?.cast?.id;
+        for (const s of this.heroSkills) {
+          if (s.id !== cur && s.cdLeft > 0) s.cdLeft = Math.max(0, s.cdLeft - charge);
+        }
+      }
+    }
+    return dealt;
+  }
+
+  /** 每关开局把核心/规则/卡牌效果写进玩家：开局护盾、开局道具、清空血怒层数 */
   #applyHexStagePlayers() {
     if (this.variant !== 'hex') return;
     for (const p of this.players.values()) {
       const card = this.hexBuffs.get(p.id);
-      const revive = (this.hexMods.revive || 0) + (card?.revive || 0);
-      if (revive > 0) p.revives = (p.revives || 0) + revive;
-      if (this.hexMods.healFull) p.hp = p.maxHp || PLAYER_MAX_HP;
+      // 复活只在选卡/选核心时发一次（#grantHexCardTo / #pickHexCore），
+      // 这里不再每层累加，否则「+1 复活」会越滚越多。
+      const shield = card?.stageShield || 0;
+      if (shield > 0 && p.boat) {
+        p.boat.shieldTimer = Math.max(p.boat.shieldTimer || 0, shield);
+      }
+      // 血怒层数每层重置，避免跨层白嫖满层增伤
+      if (card) card.rageStack = 0;
     }
     // 开局道具只发给本地玩家（客机自己的道具栏由本机维护）
     const me = this.players.get(this.myId);
@@ -10182,6 +16193,18 @@ export class BossMode {
   }
 
   /** 房主确认本局核心：写入计划并立刻生效 */
+  /**
+   * 核心只在选定那一刻发一次：额外复活 / 回溯核心送的时间锚。
+   * 以前复活写在 #applyHexStagePlayers 里，结果每层都 +1，越滚越多。
+   */
+  #grantHexCorePickups() {
+    const rv = this.hexMods.revive || 0;
+    if (rv > 0) {
+      for (const p of this.players.values()) p.revives = (p.revives || 0) + rv;
+    }
+    if (this.hexMods.rewind) this.timeAnchors = (this.timeAnchors || 0) + 1;
+  }
+
   #pickHexCore(id) {
     if (this.variant !== 'hex' || this.hexCorePicked || !this.isHost) return;
     const pick = this.hexCoreOptions?.includes(id) ? id : this.hexCoreOptions?.[0];
@@ -10190,6 +16213,7 @@ export class BossMode {
     this.hexCoreId = pick;
     this.hexCoreTimer = 0;
     this.#rebuildHexMods();
+    this.#grantHexCorePickups();
     this.#applyHexStagePlayers();
     if (this.hexCore) this.opts.onToast?.(`${this.hexCore.icon} 本局核心：${this.hexCore.name}`);
     this.opts.onHexCards?.(null);
@@ -10204,27 +16228,51 @@ export class BossMode {
    * 通关三选一抽卡池：单人本地抽；组队由房主抽并通过 bossState 下发给客机
    * （2026-12-01 用户指定：组队改成房主统一选、全队共享一套 build）
    */
-  /** 按 seed + 本关生成三张；连续 3 关没金卡时第 4 关塞一张（玩家选了"允许叠乘+保底福利"） */
-  #rollHexCardIds(rng, salt = 0) {
+  /**
+   * 按 seed + 本关生成三张；连续 3 关没金卡时第 4 关塞一张（玩家选了"允许叠乘+保底福利"）。
+   * withMutation：变异卡固定占 1 个槽位，另外 2 张仍是普通海克斯卡。
+   */
+  #rollHexCardIds(rng, salt = 0, withMutation = false) {
     const counts = new Map();
     for (const id of this.hexCardsPicked) counts.set(id, (counts.get(id) || 0) + 1);
     const pool = HEX_CARDS.filter((c) => (counts.get(c.id) || 0) < HEX_CARD_MAX_STACKS);
     const picked = [];
-    while (picked.length < 3 && pool.length) {
+    if (withMutation) {
+      const mut = this.#rollMutationId(rng);
+      if (mut) picked.push(mut);
+    }
+    const normal = [];
+    while (normal.length < 3 - picked.length && pool.length) {
       const card = pickWeightedCard(rng, pool);
       pool.splice(pool.indexOf(card), 1);
-      picked.push(card.id);
+      normal.push(card.id);
     }
-    // 金卡保底：连续 3 关没见到金卡，这一发必给一张
-    const hasGold = picked.some((id) => HEX_CARDS.find((c) => c.id === id)?.rarity === 'gold');
+    picked.push(...normal);
+    // 金卡保底：连续 3 关没见到金卡，这一发必给一张（只顶普通卡槽，不动变异卡）
+    const hasGold = normal.some((id) => HEX_CARDS.find((c) => c.id === id)?.rarity === 'gold');
     if (!hasGold && (this.hexNoGoldStreak || 0) >= 3 && !salt) {
       const gold = pool.find((c) => c.rarity === 'gold');
-      if (gold) picked[2] = gold.id;
+      if (gold && normal.length) picked[picked.length - 1] = gold.id;
       this.hexNoGoldStreak = 0;
     } else if (!salt) {
       this.hexNoGoldStreak = hasGold ? 0 : (this.hexNoGoldStreak || 0) + 1;
     }
     return picked;
+  }
+
+  /** 三选一面板用：本局已拥有的普通卡 / 变异卡层数（画实体叠卡） */
+  #hexCardStacks() {
+    const counts = {};
+    for (const id of this.hexCardsPicked) counts[id] = (counts[id] || 0) + 1;
+    for (const [id, n] of this.hexMutations) counts[id] = n;
+    return counts;
+  }
+
+  /** 三选一面板用：本局生效的跨体系联动 */
+  #hexSynergyChips() {
+    return (this.hexSynergies || []).map((s) => ({
+      id: s.id, name: s.name, icon: s.icon, desc: s.desc,
+    }));
   }
 
   #offerHexCards() {
@@ -10237,7 +16285,20 @@ export class BossMode {
     // （以前各端按 seed 自抽虽然结果一样，但“谁选”这件事是各管各的，队伍 build 会分裂）
     if (teamMode && !this.isHost) return false;
     const rng = makeRng((this.hexPlan.seed ^ Math.imul(this.stage, 0x9e3779b1)) >>> 0);
-    const picked = this.#rollHexCardIds(rng);
+    const picked = this.#rollHexCardIds(rng, 0, this.#mutationEligible());
+    // 风险奖励（2026-12-13）：强敌变体这一层的卡组必有一张金卡（一次性）
+    if (this.hexRiskCardPending && picked.length) {
+      const hasGold = picked.some((id) => HEX_CARDS.find((c) => c.id === id)?.rarity === 'gold');
+      if (!hasGold) {
+        const owned = new Set(this.hexCardsPicked || []);
+        const gold = HEX_CARDS.find((c) => c.rarity === 'gold' && !owned.has(c.id));
+        // 优先顶掉普通卡槽，别把变异卡挤掉
+        const idx = picked.findIndex((id) => HEX_CARDS.some((c) => c.id === id));
+        if (gold) picked[idx >= 0 ? idx : picked.length - 1] = gold.id;
+      }
+      this.hexRiskCardPending = false;
+      this.hexNoGoldStreak = 0;
+    }
     if (!picked.length) return false;
     this.hexCardOffer = { cards: picked };
     this.hexCardTimer = 20;
@@ -10247,6 +16308,8 @@ export class BossMode {
       kind: 'card', cards: picked, timeout: 20, teamShared: teamMode,
       // 组队时客机只读，按钮置灰显示「等待房主选择」
       allowPick: !teamMode || this.isHost, stage: this.stage,
+      stacks: this.#hexCardStacks(),
+      synergies: this.#hexSynergyChips(),
       extra: { reroll: !this.hexRerollUsed, discard: !teamMode || this.isHost },
     });
     return true;
@@ -10277,7 +16340,10 @@ export class BossMode {
     }
     this.opts.onHexCards?.({
       kind: 'card', cards: this.hexCardOffer.cards, timeout: 20, teamShared: true,
-      allowPick: false, stage, extra: { reroll: false, discard: false },
+      allowPick: false, stage,
+      stacks: this.#hexCardStacks(),
+      synergies: this.#hexSynergyChips(),
+      extra: { reroll: false, discard: false },
     });
   }
 
@@ -10290,7 +16356,7 @@ export class BossMode {
       if (this.hexRerollUsed || !this.hexPlan) return;
       this.hexRerollUsed = true;
       const rng = makeRng((this.hexPlan.seed ^ Math.imul(this.stage, 0x51ed270b)) >>> 0);
-      const picked = this.#rollHexCardIds(rng, 1);
+      const picked = this.#rollHexCardIds(rng, 1, this.#mutationEligible());
       this.hexCardOffer = { cards: picked };
       this.hexCardTimer = 20;
       // 卡组版本 +1：客机据此覆盖旧的只读面板（否则 hexOfferStage 锁住会拒收）
@@ -10298,6 +16364,8 @@ export class BossMode {
       this.opts.onToast?.('🔄 已重掷本关三选一');
       this.opts.onHexCards?.({
         kind: 'card', cards: picked, timeout: 20, allowPick: true, stage: this.stage, teamShared: teamMode,
+        stacks: this.#hexCardStacks(),
+        synergies: this.#hexSynergyChips(),
         extra: { reroll: false, discard: !teamMode },
       });
       return;
@@ -10336,7 +16404,15 @@ export class BossMode {
       if (p) p.revives += m.revive;
     }
     // 机制卡：登记数值，运行时状态在 #hexDamageMul / #damagePlayer 里消费
-    for (const key of ['staggerBonus', 'lowHpBonus', 'pierceFront', 'itemEcho', 'shockFeedback', 'lastStand']) {
+    for (const key of ['staggerBonus', 'staggerFallback', 'bossHighHpBonus', 'pierceFront',
+      'itemEcho', 'shockFeedback', 'lastStand', 'stageShield', 'rageStackPct', 'rageMax']) {
+      if (m[key]) buff[key] += m[key];
+    }
+    // 下车角色双态卡：乘算走 *=，加算走 +=；和 #hexHeroMul 的默认值对齐
+    for (const key of ['heroDmgMul', 'heroCdMul', 'heroFootCdMul', 'footSpeedMul', 'footJumpMul', 'skillRangeMul', 'dotDpsMul', 'mechTakenMul']) {
+      if (m[key]) buff[key] *= m[key];
+    }
+    for (const key of ['statusDurAdd', 'bossLowHpBonus', 'heroStaggerBonus']) {
       if (m[key]) buff[key] += m[key];
     }
     buff.cards.push(def.id);
@@ -10356,21 +16432,36 @@ export class BossMode {
     if (teamMode ? (!this.isHost && !fromNet) : fromNet) return;
     this.hexCardOffer = null;
     this.hexCardTimer = 0;
-    const def = HEX_CARDS.find((c) => c.id === id)
-      || HEX_CARDS.find((c) => c.id === offer.cards[0]);
+    // 卡组里既有普通海克斯卡，也有技能变异卡：按 id 回查同一份定义表
+    const pickId = offer.cards.includes(id) ? id : offer.cards[0];
+    const mut = getHexMutation(pickId);
+    const def = mut || HEX_CARDS.find((c) => c.id === pickId);
     if (!def) return;
-    this.hexCardsPicked.push(def.id);
-    if (teamMode) {
-      // 房主：选完立刻广播，全队（含房主自己）一起拿这张卡
-      this.#grantHexCardTo(this.myId, def);
-      for (const pid of this.players.keys()) {
-        if (pid !== this.myId) this.#grantHexCardTo(pid, def);
+    const icon = mut
+      ? (HEX_MUTATION_CATEGORIES[mut.category]?.glyph || '✦')
+      : def.icon;
+    if (mut) {
+      // 变异卡是全队共享的全局层数：房主广播 id，两端各记一份
+      const lv = this.#applyMutationPick(mut.id);
+      if (teamMode && this.isHost && !fromNet) {
+        this.net?.send({ t: 'hexCardPick', id: mut.id, stage: this.stage });
       }
+      this.opts.onToast?.(`${icon} ${teamMode ? '全队获得' : '获得'}变异卡：${mut.name}（${lv}/${HEX_MUTATION_MAX_STACKS} 层）`);
+    } else if (teamMode) {
+      this.hexCardsPicked.push(def.id);
+      // 房主：选完立刻广播，全队（含房主自己）一起拿这张卡。
+      // 用 order 兜底：客机刚进 BossMode 时 players 可能还没按 order 重建完，
+      // 只遍历 players 会让先到的几张卡漏掉远端玩家，补卡也补不上。
+      const ids = new Set(this.players.keys());
+      for (const entry of this.order || []) ids.add(entry.id);
+      ids.add(this.myId);
+      for (const pid of ids) this.#grantHexCardTo(pid, def);
       if (this.isHost && !fromNet) {
         this.net?.send({ t: 'hexCardPick', id: def.id, stage: this.stage });
       }
       this.opts.onToast?.(`${def.icon} 全队获得卡牌：${def.name}（${def.desc}）`);
     } else {
+      this.hexCardsPicked.push(def.id);
       this.#grantHexCardTo(this.myId, def);
       this.opts.onToast?.(`${def.icon} 获得卡牌：${def.name}（${def.desc}）`);
     }
@@ -10429,9 +16520,16 @@ export class BossMode {
     }
   }
 
+  /** 海克斯选卡未结束：核心三选一或本层卡牌浮层还开着，阶段机不许推进。 */
+  #hexPicking() {
+    return this.variant === 'hex' && (!this.hexCorePicked || !!this.hexCardOffer);
+  }
+
   /** 海克斯每帧逻辑：卡牌/核心倒计时、暴走恢复、事件触发 */
   #updateHex(dt) {
     if (this.variant !== 'hex' || !this.hexPlan) return;
+    // 变异卡的延迟结算（回响 / 裂变 / 追踪 / 灼烧）先走，避免被下面的阶段 return 卡住
+    this.#updateMutTimers(dt);
     if (this.hexCardOffer) {
       this.hexCardTimer -= dt;
       // 组队联机只有房主能落子；客机超时后继续挂着等房主的 hexCardPick 广播，
@@ -10503,10 +16601,11 @@ export class BossMode {
     if (this.variant !== 'hex') return null;
     const rules = this.hexEntry?.rules || [];
     const hazards = this.hexEntry?.hazards || [];
+    const mutSig = [...this.hexMutations.entries()].map(([id, n]) => `${id}${n}`).join(',');
     const sig = `${this.stage}|${this.runStageCount}|${this.hexCoreId}|${this.hexCardsPicked.length}`
       + `|${rules.join(',')}|${hazards.map((h) => h.id).join(',')}|${this.hexWeather?.id || ''}`
       + `|${this.hexPrefix?.id || ''}|${this.hexVariant?.id || ''}|${this.hexArena?.id || ''}`
-      + `|${this.hexRelics.length}|${this.timeAnchors}`;
+      + `|${this.hexRelics.length}|${this.timeAnchors}|${mutSig}`;
     if (this.hexBuildCache?.sig === sig) return this.hexBuildCache.info;
     const info = {
       seed: this.hexPlan?.seed || 0,
@@ -10514,6 +16613,18 @@ export class BossMode {
       total: this.runStageCount,
       core: HEX_CORES.find((c) => c.id === this.hexCoreId) || null,
       cards: this.hexCardsPicked.map((id) => HEX_CARDS.find((c) => c.id === id)).filter(Boolean),
+      // 技能变异卡：层数 + 当前层数值，构筑面板单独一排
+      mutations: [...this.hexMutations.entries()].map(([id, stacks]) => {
+        const m = getHexMutation(id);
+        if (!m) return null;
+        const cat = HEX_MUTATION_CATEGORIES[m.category] || {};
+        return {
+          id, name: m.name, icon: m.icon, category: m.category,
+          categoryName: cat.name || '', glyph: cat.glyph || '✦',
+          stacks, max: HEX_MUTATION_MAX_STACKS,
+          tier: hexMutationTier(id, stacks), unit: m.unit || '',
+        };
+      }).filter(Boolean),
       rules: rules.map((id) => HEX_RULES.find((r) => r.id === id)).filter(Boolean),
       hazards: hazards.map((h) => HEX_HAZARDS.find((d) => d.id === h.id)).filter(Boolean),
       // 天气玩法增益（无效果时只是展示名）

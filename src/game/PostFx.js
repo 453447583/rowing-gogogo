@@ -18,7 +18,7 @@ const GradeShader = {
     uTime: { value: 0 },
     uVignette: { value: 0.3 },
     uGrain: { value: 0.008 },
-    uAberration: { value: 0.0006 },
+    uAberration: { value: 0.00025 },
     uContrast: { value: 1.07 },
     uSaturation: { value: 1.05 },
     // 天气气候色：暴雪时青橙分离必须关掉（暖橙高光会把冷白天空又染回暖灰），
@@ -59,7 +59,7 @@ const GradeShader = {
       float r2 = dot(d, d);
 
       // 色差：只在画面边缘轻微偏色
-      float ca = uAberration * (0.35 + r2 * 2.4);
+      float ca = uAberration * smoothstep(0.06, 0.48, r2);
       vec3 col = vec3(
         texture2D(tDiffuse, uv + d * ca).r,
         texture2D(tDiffuse, uv).g,
@@ -112,6 +112,68 @@ const GradeShader = {
 };
 
 /**
+ * 命中冲击：径向模糊，一次性脉冲（2026-12-11 用户反馈漩涡扭曲会晕，已默认关掉旋转）。
+ * 中央只做「沿半径向中心多点采样」的糊化，画面不歪不扭；uSpin 保留为开关，
+ * 想要回原来的旋风感把 uSpin 调回 0.38 即可（shader 里 >0 才走旋转分支）。
+ * 走独立 Pass，不改伤害与联机消息；低画质也保留这一层（用户要求）。
+ */
+const ImpactBlurShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uCenter: { value: new THREE.Vector2(0.5, 0.5) },
+    // 0 = 不旋转（用户反馈扭曲会晕），只留径向模糊的「糊一下」。
+    // 想恢复漩涡把这里改回 0.38（约 27° 旋转），不需要改 shader。
+    uSpin: { value: 0 },
+    uRadial: { value: 0.18 },
+    uFalloff: { value: 0.68 },
+    uStrength: { value: 0 },
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform vec2 uCenter;
+    uniform float uSpin;
+    uniform float uRadial;
+    uniform float uFalloff;
+    uniform float uStrength;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 d = vUv - uCenter;
+      float r = length(d);
+      // 中心最强、边缘归零：整屏径向模糊会晕，且会把 BOSS 周围细节全吃掉
+      float w = smoothstep(uFalloff, 0.0, r) * uStrength;
+      if (w < 0.001) {
+        gl_FragColor = texture2D(tDiffuse, vUv);
+        return;
+      }
+      // 漩涡默认关闭：uSpin=0 时直接沿用原采样点，画面不歪不扭，只糊不转。
+      vec2 p = vUv;
+      if (uSpin > 0.0001) {
+        float ang = uSpin * w;
+        float c = cos(ang), s = sin(ang);
+        p = uCenter + vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+      }
+      // 径向：沿半径向中心多点采样（10 抽样，强度拉高后需要更多抽样才不出现分层）
+      vec3 col = vec3(0.0);
+      const int N = 10;
+      for (int i = 0; i < N; i++) {
+        float t = float(i) / float(N - 1);
+        vec2 uv = mix(p, uCenter, t * uRadial * w);
+        col += texture2D(tDiffuse, uv).rgb;
+      }
+      gl_FragColor = vec4(col / float(N), 1.0);
+    }
+  `,
+};
+
+/**
  * 画质档位只做“真正影响观感/性能”的三件事：分辨率倍率、泛光强度、是否调色。
  * 景深（BokehPass）与运动模糊（AfterimagePass）已移除：
  * 前者要整场景再渲一遍深度、再做 41 抽样模糊，代价极高；
@@ -121,7 +183,7 @@ const QUALITY = {
   // 高画质：弱泛光 + SMAA（边缘抗锯齿但不像 FXAA 那样把整屏磨软）。
   // pixelRatio 上限 1.5 让高分屏也能超采样；DPR=1 的桌面屏靠设置的渲染分辨率拉到 125%。
   high:   { pixelRatio: 1.5, bloom: 0.16, grade: true, aa: 'smaa' },
-  medium: { pixelRatio: 1.0, bloom: 0.2, grade: true, aa: 'fxaa' },
+  medium: { pixelRatio: 1.0, bloom: 0.14, grade: true, aa: 'fxaa' },
   low:    { pixelRatio: 1.0, bloom: 0, grade: false, aa: null },
 };
 
@@ -167,8 +229,10 @@ export class PostFx {
    * @param {number} opts.bloomThreshold 泛光阈值：怪物模式抬到 1.0，只让最亮的熔岩/极光发光。
    */
   constructor(renderer, scene, camera, {
-    quality = 'high', bloomScale = 1, bloomThreshold = 0.92, fx = null,
+    quality = 'high', racePixelBudget = 0, pixelScale = 1, bloomScale = 1, bloomThreshold = 0.92, fx = null,
   } = {}) {
+    this.racePixelBudget = racePixelBudget;
+    this.pixelScale = pixelScale;
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
@@ -182,6 +246,8 @@ export class PostFx {
     this.gradePass = null;
     this.bloomPass = null;
     this.aaPass = null;
+    this.impactPass = null; // 命中冲击（径向模糊 + 漩涡），低画质也常驻但默认关闭
+    this.impact = null; // { t, peak, dur, attack }，用真实帧时间推进，不受 hitStop 缩放
     this.width = window.innerWidth;
     this.height = window.innerHeight;
     this.setQuality(quality);
@@ -222,7 +288,7 @@ export class PostFx {
     u.uClimate.value.set(g.climate ?? 0xffffff);
     u.uClimateAmt.value = g.climateAmt ?? 0;
     u.uVignette.value = g.vignette ?? 0.3;
-    u.uGrain.value = g.grain ?? 0.008;
+    u.uGrain.value = (g.grain ?? 0.008) * 0.5;
   }
 
   /** 渲染分辨率倍数（0.7~1.25）。改完必须强制重建一次。 */
@@ -244,7 +310,10 @@ export class PostFx {
     const cfg = QUALITY[level];
     // pixelScale 来自设置页的「渲染分辨率」：在不改画质档位的前提下单独降内部分辨率，
     // 这是提帧最有效的一档（画质档位决定"开哪些效果"，它决定"画多少像素"）。
-    const ratio = Math.min(window.devicePixelRatio || 1, cfg.pixelRatio) * (this.pixelScale || 1);
+    const requested = Math.min(window.devicePixelRatio || 1, cfg.pixelRatio) * (this.pixelScale || 1);
+    const ratio = this.racePixelBudget
+      ? Math.min(requested, Math.sqrt(this.racePixelBudget / Math.max(1, this.width * this.height)))
+      : requested;
     // 只在像素比真的变了才动画布尺寸：无意义的 setPixelRatio/setSize 同样会
     // 重建底层缓冲，在部分驱动上就是一次黑闪。
     if (Math.abs(this.renderer.getPixelRatio() - ratio) > 0.001) {
@@ -253,7 +322,9 @@ export class PostFx {
     this.renderer.setSize(this.width, this.height);
 
     this.#disposeComposer();
-    if (!cfg.bloom && !cfg.grade && !cfg.aa) return;
+    // 低画质也建最小合成链（RenderPass + FxPass + OutputPass + impactPass）：
+    // 用户要求海克斯/怪物模式的命中冲击在低画质也生效；impactPass 默认关闭，
+    // 未触发时只是多一次全屏拷贝，不引入泛光/调色/抗锯齿的开销。
     try {
       const composer = new EffectComposer(this.renderer);
       composer.setSize(this.width, this.height);
@@ -302,6 +373,12 @@ export class PostFx {
 
       composer.addPass(new OutputPass());
 
+      // 冲击模糊放在色调映射之后、调色之前：糊的是场景，颗粒/暗角仍在最上层。
+      // 高/中画质复用同一条链；低画质下它就是链上唯一的效果 Pass。
+      this.impactPass = new ShaderPass(ImpactBlurShader);
+      this.impactPass.enabled = false;
+      composer.addPass(this.impactPass);
+
       if (cfg.grade) {
         this.gradePass = new ShaderPass(GradeShader);
         composer.addPass(this.gradePass);
@@ -342,9 +419,41 @@ export class PostFx {
     this.uwTarget = Math.max(0, Math.min(1, Number(k) || 0));
   }
 
+  /**
+   * 命中帧脉冲：径向模糊 + 漩涡扭曲。只改画面，不碰伤害/动画/联机。
+   * @param {number} strength 峰值倍率（技能 0.65 / 大招 1.0）
+   * @param {{x:number,y?:number,z:number}|null} worldPos 冲击点世界坐标；无目标时回落屏幕中心
+   */
+  pulseImpact(strength = 1, worldPos = null, duration = 0.55) {
+    const peak = Math.max(0, Math.min(1.25, Number(strength) || 0));
+    if (!this.impactPass || peak <= 0) return;
+    const u = this.impactPass.uniforms;
+    let cx = 0.5, cy = 0.5;
+    if (worldPos && this.camera) {
+      const p = new THREE.Vector3(worldPos.x, worldPos.y || 0, worldPos.z).project(this.camera);
+      // 投影落在屏幕外时回落中心，避免模糊中心贴边产生“镜头吸尘”的错觉
+      if (p.z < 1 && Math.abs(p.x) < 1.6 && Math.abs(p.y) < 1.6) {
+        cx = (p.x + 1) * 0.5;
+        cy = (p.y + 1) * 0.5;
+      }
+    }
+    u.uCenter.value.set(cx, cy);
+    // 夸张档默认 0.09s（约 5 帧）冲顶、0.55s（约 33 帧）衰减；
+    // BOSS 终结一击传 duration=1.0 拉长到约 60 帧，配合分段慢镜。
+    // 不用缓入：缓入会吃掉冲击感。
+    const dur = Math.max(0.1, Number(duration) || 0.55);
+    this.impact = { t: 0, peak, dur, attack: Math.min(0.09, dur * 0.25) };
+    u.uStrength.value = peak;
+    this.impactPass.enabled = true;
+  }
+
   setSize(width, height) {
     this.width = width;
     this.height = height;
+    if (this.racePixelBudget) {
+      this.setQuality(this.quality, true);
+      return;
+    }
     this.composer?.setSize(width, height);
     this.#updateAaResolution();
     if (!this.composer) {
@@ -352,10 +461,28 @@ export class PostFx {
     }
   }
 
-  render(dt) {
+  /**
+   * @param {number} dt 世界 dt（合成器/调色用）
+   * @param {number} realDt 真实帧时间：冲击脉冲必须用它推进，
+   *   否则 hit-stop 把世界 dt 压到 8% 时，0.2s 的效果会被拖成 2.5s。
+   */
+  render(dt, realDt = dt) {
     if (!this.composer) {
       this.renderer.render(this.scene, this.camera);
       return;
+    }
+    if (this.impact && this.impactPass) {
+      const im = this.impact;
+      im.t += Math.max(0, realDt);
+      const k = im.t < im.attack
+        ? im.t / im.attack
+        : Math.max(0, 1 - (im.t - im.attack) / Math.max(0.001, im.dur - im.attack));
+      const v = k * im.peak;
+      this.impactPass.uniforms.uStrength.value = v;
+      if (v < 0.002) {
+        this.impactPass.enabled = false;
+        this.impact = null;
+      }
     }
     if (this.gradePass) {
       this.gradePass.uniforms.uTime.value += dt;
@@ -389,6 +516,8 @@ export class PostFx {
     this.gradePass = null;
     this.bloomPass = null;
     this.aaPass = null;
+    this.impactPass = null;
+    this.impact = null;
   }
 
   dispose() {

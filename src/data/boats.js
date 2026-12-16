@@ -22,7 +22,10 @@ export const BOATS = [
     desc: '正红敞篷快艇，船体最短、转向最紧，直道极速第一梯队',
     color: 0xdc3a32,       // 主色
     colorAccent: 0xffd9cf, // 副色
-    // 模型来源：3d模型 快速艇.glb（原 45 万面 / 14.8MB → 13 万面 / 4.4MB）
+    // 2026-12-07 换精制版：源 198 万面 / 70MB / 3×4096² 贴图
+    //   → scripts/boats/optimize_speedboat_glb.mjs 减面到 33 万面。
+    //   基础色贴图保留 4096 分辨率，清理红漆上的孤立亮点并降低法线强度，
+    //   法线 2048² / 金属粗糙度 1024² 转 WebP；船头已烘到 +Z，不需要 modelRotationY。
     model: '/models/boat_speedboat.glb',
     // 轻量化时已把船头对齐到 +Z、船底压到 y=0，这里只把吃水线压下去（≈6% 船长）
     modelLiftY: -0.26,

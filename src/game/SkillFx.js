@@ -1,3 +1,4 @@
+import { astralMap, bandGeometry, runeBand } from './AstralArt.js';
 import * as THREE from 'three';
 import { loadEffectTexture } from './effectTextures.js';
 
@@ -81,6 +82,138 @@ export class SkillFx {
     this.vortices = [];
     this.pillars = [];
     this.waves = [];
+    // 守护领域：贴地金色圆盘（薄透、低频，只标范围不挡角色）
+    this.fields = [];
+    // D1/D2（2026-12-15）：命中元素层（斩击弧 / 魔法星 / 冰碎）与技能拖尾残留
+    this.shapes = [];
+    this._starTex = null;
+    this.maxShapes = 36;
+  }
+
+  /** 四芒星贴图（魔法星命中层）：只生成一次，透明底 + 白芯，用材质 color 染色。 */
+  #starTexture() {
+    if (this._starTex) return this._starTex;
+    const size = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(size / 2, size / 2);
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, size / 2);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.35, 'rgba(255,255,255,0.85)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 - Math.PI / 2;
+      const r = i % 2 === 0 ? 30 : 8;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this._starTex = tex;
+    return tex;
+  }
+
+  /**
+   * D2 受击点元素层：按伤害类型/元素叠一层可辨形状（不参与判定）。
+   * kind = 'slash'（赤金斩击弧）/ 'star'（暗紫/圣光魔法星）/ 'shatter'（冰碎）。
+   * 数量超上限直接跳过，保证 5v5 团战不糊屏。
+   */
+  hitShape(kind, { x, y = 1.25, z, color = 0xffd28a, scale = 1 } = {}) {
+    if (this.shapes.length >= this.maxShapes) return;
+    const k = String(kind || 'star');
+    if (k === 'slash') {
+      const geo = new THREE.TorusGeometry(1, 0.075, 5, 20, Math.PI * 1.12);
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffe6b8, transparent: true, opacity: 0.9, depthWrite: false,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, y, z);
+      mesh.rotation.set(-Math.PI / 2 + 0.55, 0, Math.random() * Math.PI * 2);
+      mesh.scale.setScalar(1.15 * scale);
+      mesh.frustumCulled = false;
+      this.scene.add(mesh);
+      this.shapes.push({ kind: 'slash', mesh, t: 0, life: 0.2, base: 1.15 * scale, color });
+      return;
+    }
+    if (k === 'shatter') {
+      // 一次冰碎是 6 个碎片，按剩余额度截断，保证 shapes 永远不超过 maxShapes
+      const shards = Math.min(6, this.maxShapes - this.shapes.length);
+      for (let i = 0; i < shards; i++) {
+        const geo = new THREE.OctahedronGeometry(0.14, 0);
+        const mat = new THREE.MeshBasicMaterial({
+          color: i % 2 ? 0xffffff : color, transparent: true, opacity: 0.95,
+          depthWrite: false, blending: THREE.AdditiveBlending,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(x + (Math.random() - 0.5) * 0.5, y + (Math.random() - 0.5) * 0.4,
+          z + (Math.random() - 0.5) * 0.5);
+        const a = (i / 6) * Math.PI * 2 + Math.random() * 0.4;
+        const sp = (3.2 + Math.random() * 2.4) * scale;
+        this.scene.add(mesh);
+        this.shapes.push({
+          kind: 'shard', mesh, t: 0, life: 0.3 + Math.random() * 0.1,
+          vx: Math.sin(a) * sp, vy: 1.2 + Math.random() * 2.0, vz: Math.cos(a) * sp,
+          base: 0.8 * scale + Math.random() * 0.5,
+        });
+      }
+      return;
+    }
+    // star：面向相机的四芒星 Sprite（正反都不闪）
+    const mat = new THREE.SpriteMaterial({
+      map: this.#starTexture(), color, transparent: true, opacity: 0.95,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const spr = new THREE.Sprite(mat);
+    spr.position.set(x, y, z);
+    spr.scale.setScalar(2.0 * scale);
+    this.scene.add(spr);
+    this.shapes.push({
+      kind: 'star', spr, mesh: spr, t: 0, life: 0.24, base: 2.0 * scale,
+      rot: (Math.random() - 0.5) * 2.2,
+    });
+  }
+
+  /** D1 弹道拖尾：沿飞行轨迹补低量元素粒子（token 来自技能表 fx.trail）。 */
+  trail(token, { x, y = 1.2, z } = {}) {
+    const cfg = {
+      frostTrail: { tex: 'snow', color: 0xdff8ff, size: 0.32, vy: -0.6, grow: 0.2, life: 0.34 },
+      shadowTail: { tex: 'spark', color: 0xc9a2ff, size: 0.42, vy: 0.4, grow: 0.6, life: 0.3 },
+      bladeTail: { tex: 'flame', color: 0xffcf6b, size: 0.36, vy: 0.5, grow: 0.4, life: 0.28 },
+      holyTrail: { tex: 'spark', color: 0x9dffd0, size: 0.38, vy: 0.6, grow: 0.5, life: 0.32 },
+      goldTail: { tex: 'spark', color: 0xffd166, size: 0.4, vy: 0.5, grow: 0.5, life: 0.3 },
+    }[token];
+    if (!cfg) return;
+    this.#push({
+      tex: cfg.tex, color: cfg.color, size: cfg.size * (0.75 + Math.random() * 0.5),
+      x: x + (Math.random() - 0.5) * 0.35, y: y + (Math.random() - 0.5) * 0.3,
+      z: z + (Math.random() - 0.5) * 0.35,
+      vx: (Math.random() - 0.5) * 1.6, vy: cfg.vy + Math.random() * 0.5,
+      vz: (Math.random() - 0.5) * 1.6, life: cfg.life * (0.8 + Math.random() * 0.4),
+      t: 0, grow: cfg.grow,
+    });
+  }
+
+  /** D1 命中残留：按 token 留一圈短促元素残迹（元素色，低量；ring 不做常驻）。 */
+  residue(token, { x, z, scale = 1, color = null } = {}) {
+    const map = {
+      shadowMist: { visual: 'blood', count: 7, up: 2.2, radius: 0.55 },
+      frostMist: { visual: 'ice', count: 9, up: 2.6, radius: 0.6 },
+      bladeEmbers: { visual: 'fire', count: 7, up: 2.8, radius: 0.5 },
+      holyBloom: { visual: 'holy', count: 8, up: 2.6, radius: 0.55 },
+      goldDust: { visual: 'holy', count: 7, up: 2.2, radius: 0.5 },
+    }[token];
+    if (!map) return;
+    this.ringBurst(map.visual, {
+      x, z, radius: map.radius * Math.max(0.6, scale), count: map.count,
+      up: map.up, ring: false, color: color ?? null,
+    });
   }
 
   #sprite(kind, color, size, opacity = 1) {
@@ -153,8 +286,8 @@ export class SkillFx {
     // 贴水冲击环：标出这一下打在哪里、范围多大。
     // 之前把光环一起去掉后，远距离技能只剩几粒火星，玩家根本看不出被什么打到。
     if (ring) {
-      const mesh = new THREE.Mesh(
-        new THREE.RingGeometry(Math.max(0.5, radius * 0.86), Math.max(0.9, radius), 96),
+      const mesh = runeBand(
+        bandGeometry(Math.max(0.5, radius * 0.86), Math.max(0.9, radius), 96),
         new THREE.MeshBasicMaterial({
           color: color ?? (icy ? 0xeaf8ff : p.color),
           transparent: true, opacity: 0.62,
@@ -249,8 +382,8 @@ export class SkillFx {
    */
   vortex(visual, { x, z, radius = 40, height = 10, duration = 2.6, rate = 170 }) {
     const p = PALETTE[visual] || PALETTE.blood;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(Math.max(0.6, radius * 0.9), Math.max(1, radius), 96),
+    const ring = runeBand(
+      bandGeometry(Math.max(0.6, radius * 0.9), Math.max(1, radius), 96),
       new THREE.MeshBasicMaterial({
         color: p.color, transparent: true, opacity: 0.55,
         side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -299,8 +432,8 @@ export class SkillFx {
    */
   shockwave(visual, { x, z, speed = 24, maxRadius = 92, band = false }) {
     const p = PALETTE[visual] || PALETTE.water;
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.94, 1, 128),
+    const ring = runeBand(
+      bandGeometry(0.94, 1, 128),
       new THREE.MeshBasicMaterial({
         color: p.color, transparent: true, opacity: 0.8,
         side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -313,8 +446,8 @@ export class SkillFx {
     // band：在亮边后面加一圈更宽的半透明水带，读起来是“有厚度的浪”，而不是一根亮线
     let skirt = null;
     if (band) {
-      skirt = new THREE.Mesh(
-        new THREE.RingGeometry(0.82, 0.95, 128),
+      skirt = runeBand(
+        bandGeometry(0.82, 0.95, 128),
         new THREE.MeshBasicMaterial({
           color: p.tint, transparent: true, opacity: 0.32,
           side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
@@ -328,6 +461,33 @@ export class SkillFx {
     const wave = { ring, skirt, x, z, speed, maxRadius, t: 0, radius: 0, acc: 0, visual };
     this.waves.push(wave);
     return wave;
+  }
+
+  /**
+   * 守护领域：贴地的一层金色半透明圆盘 + 外缘亮环 + 缓慢转动的内环。
+   * 只标「领域范围」，透明度压得很低（盘 0.1 / 环 0.5），不会挡住站在里面的角色；
+   * duration 秒后整体淡出，开销是三个静态网格，低配机也能扛。
+   */
+  field(visual, { x, z, radius = 8, duration = 2.2, color = null, y = 0.55 }) {
+    const p = PALETTE[visual] || PALETTE.holy;
+    const c = color ?? p.color;
+    const mk = (geo, opacity) => {
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+        map: astralMap(geo.type === 'RingGeometry' ? 'script' : 'fracture'),
+        color: c, transparent: true, opacity: 0,
+        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(x, y, z);
+      mesh.frustumCulled = false;
+      mesh.userData.baseOpacity = opacity;
+      this.scene.add(mesh);
+      return mesh;
+    };
+    const disc = mk(new THREE.CircleGeometry(radius, 64), 0.1);
+    const rim = mk(bandGeometry(radius * 0.93, radius, 96), 0.5);
+    const inner = mk(bandGeometry(radius * 0.42, radius * 0.445, 72), 0.22);
+    this.fields.push({ disc, rim, inner, t: 0, duration, radius });
   }
 
   /** 残影：瞬移起点留下的暗色雾团（不是新模型，避免 clone 骨骼动画的开销） */
@@ -522,6 +682,59 @@ export class SkillFx {
       }
     }
 
+    // 守护领域：0.18s 淡入 → 保持 → 最后 0.7s 淡出；内环缓慢反向旋转
+    for (let i = this.fields.length - 1; i >= 0; i--) {
+      const f = this.fields[i];
+      f.t += dt;
+      const k = Math.min(1, f.t / Math.max(0.2, f.duration));
+      const fadeIn = Math.min(1, f.t / 0.18);
+      const fadeOut = f.duration - f.t < 0.7 ? Math.max(0, (f.duration - f.t) / 0.7) : 1;
+      const a = fadeIn * fadeOut;
+      f.disc.material.opacity = f.disc.userData.baseOpacity * a;
+      f.rim.material.opacity = f.rim.userData.baseOpacity * a;
+      f.inner.material.opacity = f.inner.userData.baseOpacity * a;
+      f.inner.rotation.z -= dt * 0.5;
+      f.rim.scale.setScalar(1 + Math.sin(f.t * 3.2) * 0.012);
+      if (k >= 1) {
+        for (const m of [f.disc, f.rim, f.inner]) {
+          this.scene.remove(m);
+          m.geometry.dispose();
+          m.material.dispose();
+        }
+        this.fields.splice(i, 1);
+      }
+    }
+
+    // D1/D2 命中形状层（斩击弧 / 魔法星 / 冰碎）
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      s.t += dt;
+      const k = Math.min(1, s.t / s.life);
+      if (s.kind === 'slash') {
+        s.mesh.scale.setScalar(s.base * (1 + k * 0.5));
+        s.mesh.material.opacity = 0.9 * (1 - k);
+        s.mesh.rotation.z += dt * 5.5;
+      } else if (s.kind === 'star') {
+        s.spr.material.rotation += s.rot * dt * 3.2;
+        s.spr.scale.setScalar(s.base * (0.75 + k * 0.75));
+        s.spr.material.opacity = 0.95 * (1 - k);
+      } else {
+        s.mesh.position.x += s.vx * dt;
+        s.mesh.position.y += s.vy * dt;
+        s.mesh.position.z += s.vz * dt;
+        s.vy -= 7 * dt;
+        s.mesh.rotation.x += dt * 8;
+        s.mesh.rotation.y += dt * 6;
+        s.mesh.material.opacity = 0.95 * (1 - k);
+      }
+      if (k >= 1) {
+        this.scene.remove(s.mesh);
+        s.mesh.material?.dispose?.();
+        if (s.kind !== 'star') s.mesh.geometry?.dispose?.();
+        this.shapes.splice(i, 1);
+      }
+    }
+
     // 粒子
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
@@ -620,6 +833,19 @@ export class SkillFx {
         w.skirt.material.dispose();
       }
     }
+    for (const f of this.fields) {
+      for (const m of [f.disc, f.rim, f.inner]) {
+        this.scene.remove(m);
+        m.geometry.dispose();
+        m.material.dispose();
+      }
+    }
+    for (const s of this.shapes) {
+      this.scene.remove(s.mesh);
+      s.mesh.material?.dispose?.();
+      if (s.kind !== 'star') s.mesh.geometry?.dispose?.();
+    }
+    if (this._starTex) { this._starTex.dispose(); this._starTex = null; }
     this.particles = [];
     this.streams = [];
     this.charges = [];
@@ -628,5 +854,7 @@ export class SkillFx {
     this.vortices = [];
     this.pillars = [];
     this.waves = [];
+    this.fields = [];
+    this.shapes = [];
   }
 }

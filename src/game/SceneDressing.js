@@ -315,8 +315,11 @@ export class SceneDressing {
     // 海面礁盘：原来是整块沉在水下（顶点恒定在 -0.1*size，只能靠浪尖偶尔露个头），
     // 玩家看到的就是"水里一团看不清的暗影"。
     // 现在按 size 立起来：纵向压到 0.85（原来的 0.62 太扁，读作"水面上一块板"），
-    // 底部沉 0.18*size，露出 0.72*size——size 5m 的礁盘上岸 3.6m，像块真石头。
+    // 底部沉 0.18*size，露出 0.72*size——size 2.5m 的礁盘上岸 1.8m，像块真石头。
     // 露头就必须避开航道：这些石头没有碰撞体，压在线上会让船直接从石头里穿过去。
+    // 尺寸硬口径：最大半径 7m 时 Icosahedron 旋转后的包围盒直径可达 19m，
+    // 比赛艇大好几倍，被玩家当成"海面上巨大的棕色石块"。收到 1.3~3.3m，
+    // 最大直径 ~9m，跟航道浮标同一个视觉量级，不再抢画面。
     const routeDist = this.#routeDistance();
     let placedRocks = 0;
     for (let i = 0; i < 48 && placedRocks < 10; i++) {
@@ -325,7 +328,7 @@ export class SceneDressing {
       const px = Math.cos(a) * r;
       const pz = Math.sin(a) * r;
       if (routeDist(px, pz) < 26) continue;   // 至少离中线 26m，弯道内侧不压线
-      const size = 2.4 + this.rng() * 4.6;
+      const size = 1.3 + this.rng() * 2.0;
       // detail 1：二十面体细分一次，轮廓不再是能数出棱角的二十面体
       const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(size, 1), rockMat);
       rock.position.set(px, -size * 0.18, pz);

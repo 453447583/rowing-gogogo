@@ -1,4 +1,5 @@
 import { SKY_TOWER, layerY, layerRadius } from '../data/skyTowerRun.js';
+import { SakuraActionFx } from './skyTowerSakuraVisuals.js';
 
 const F = SKY_TOWER.FALL;
 const WATER_Y = SKY_TOWER.WATER_Y;
@@ -132,6 +133,7 @@ export class SkyTowerFall {
     this.boats = opts.boats || new Map();
     this.players = opts.players || new Map();
     this.fx = opts.fx || null;
+    this.actionFx = opts.scene ? new SakuraActionFx(opts.scene) : null;
     this.onToast = opts.onToast || (() => {});
     this.onRespawn = opts.onRespawn || (() => {});
     // 确认坠落计数：只在权威开始时触发一次（预测不计），供天梯结算的「掉落次数」使用
@@ -145,6 +147,7 @@ export class SkyTowerFall {
     // 竞技场看台内壁（由 ArenaStadium 的同一份几何算出；没有则退化为不回弹）
     this.wall = opts.wall || null;
     this.states = new Map();   // id → state
+    this.lastCompleted = new Map();
     this.safe = new Map();     // id → [{ layer, x, z, h, t }]
     this.seq = 0;
     this.disposed = false;
@@ -256,6 +259,10 @@ export class SkyTowerFall {
     state.bounceFx = 0;
     state.roof = state.bounces.find((e) => e.roof) || null;
     this.states.set(state.id, state);
+    if (state.t < .1 && Math.hypot(state.from.vx, state.from.vz) >= 14) {
+      const { x, y, z, vx, vz } = state.from;
+      this.actionFx?.wind(x, y + .52, z, vx, vz);
+    }
     boat.towerFall = state;
     boat.airborne = true;
     boat.liftRide = null;
@@ -277,6 +284,7 @@ export class SkyTowerFall {
    */
   applyStart(spec) {
     if (!spec?.id) return;
+    if (spec.f && this.lastCompleted.get(spec.id) === spec.f) return;
     const cur = this.states.get(spec.id);
     if (cur && cur.f === spec.f) {
       cur.confirmed = true;
@@ -297,7 +305,10 @@ export class SkyTowerFall {
   /** 房主的 End 是唯一回场信号；即便本端没收到 Start 也要照它落位 */
   applyEnd(spec) {
     if (!spec?.id) return;
+    if (spec.f && this.lastCompleted.get(spec.id) === spec.f) return;
     const state = this.states.get(spec.id);
+    if (state?.confirmed && spec.f && state.f !== spec.f) return;
+    if (spec.f) this.lastCompleted.set(spec.id, spec.f);
     const safe = SkyTowerFall.clampSafe(spec, spec.layer | 0);
     if (state) this.#finish(state, safe, true);
     else this.#snapOnly(spec.id, spec.layer | 0, safe);
@@ -470,6 +481,7 @@ export class SkyTowerFall {
 
   update(dt, elapsed = 0) {
     if (this.disposed) return;
+    this.actionFx?.update(dt);
     for (const [id, boat] of this.boats) {
       if (!boat || boat.towerFall) continue;
       const p = this.players.get(id);
@@ -499,13 +511,37 @@ export class SkyTowerFall {
   }
 
   clearAll() {
+    this.actionFx?.clear();
     for (const state of [...this.states.values()]) this.#finish(state, state.safe, true);
     this.states.clear();
     this.safe.clear();
   }
 
+  /**
+   * 强制换层（超时强拉）时取消某人的落水演出。
+   * 只清状态、不挪回旧层安全点：调用方紧接着会把船摆到新层。
+   * 不取消的话，坠落动画播完仍会发 towerFallEnd，把刚被拉上楼的船又拽回旧层，
+   * 两端楼层数就对不上了（用户反馈的强拉后层号错位）。
+   */
+  cancel(id) {
+    const state = this.states.get(id);
+    if (!state) return;
+    state.ended = true;
+    this.states.delete(id);
+    const boat = this.boats.get(id);
+    if (boat) {
+      boat.towerFall = null;
+      // 强拉后紧接着会被摆到新层甲板：必须退出坠落/腾空姿态，
+      // 否则 Boat 仍按 airborne 走重力段，会从新层甲板再掉一次。
+      boat.airborne = false;
+      boat.vy = 0;
+      boat.diveVel = 0;
+    }
+  }
+
   dispose() {
     this.disposed = true;
     this.clearAll();
+    this.actionFx?.dispose();
   }
 }
