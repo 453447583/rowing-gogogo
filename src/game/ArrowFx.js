@@ -1,3 +1,4 @@
+import { decal } from './AstralArt.js';
 // 男角色弓箭飞行体（three.js）：真正「箭矢造型」的投射物，从弓弦飞到 BOSS。
 //
 // 设计口径：
@@ -1826,14 +1827,7 @@ export class ArrowFx {
 
   /** 毒池：命中处的持续伤害区域视觉（DoT 由 BossMode 结算），半径内毒泡上浮。 */
   poisonPool({ x, z, radius = 2.6, duration = 3 }) {
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(radius * 0.2, radius, 32),
-      new THREE.MeshBasicMaterial({
-        color: 0x9b5cff, transparent: true, opacity: 0.5,
-        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-      }),
-    );
-    ring.rotation.x = -Math.PI / 2;
+    const ring = decal(radius, 'omen', 0xb665ff, .72);
     ring.position.set(x, 0.3, z);
     ring.frustumCulled = false;
     this.scene.add(ring);

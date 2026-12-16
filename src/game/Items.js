@@ -7,10 +7,15 @@ import { loadEffectTexture } from './effectTextures.js';
 import { homingConfig, steerHoming, segmentDistance } from './Homing.js';
 import { audio, itemSfxName } from '../audio/AudioEngine.js';
 import { settings } from '../settings.js';
+import { loadProp, normalizeProp, styleMaterials } from './propLoader.js';
 
 // 道具系统：道具箱拾取 + 6 种道具 + 闪电（暴风雨）
 // 联机：道具箱拾取/道具使用/命中结果/闪电 通过服务器转发同步；
 //       命中判定权威方 = 施放者客户端（炸弹/导弹），受击方客户端自行应用效果
+
+// 2026-12-16：混元3D 道具实体（原 #makeBomb / #makeMissile 是手搓球体/红色圆锥）
+const MISSILE_MODEL_URL = '/models/props/item_missile.glb';
+const BOMB_MODEL_URL = '/models/props/item_bomb.glb';
 
 export const ITEM_DEFS = {
   nitro: { name: '氮气瓶', icon: '⚡', color: 0xffd34d, desc: '瞬间加速' },
@@ -897,6 +902,8 @@ export class ItemManager {
     this.getCamera = opts.getCamera || (() => null);
     this.getRank = opts.getRank;
     this.getGate = opts.getGate || (() => null);
+    this.getLap = opts.getLap || (() => 1);
+    this.onGateTeleport = typeof opts.onGateTeleport === 'function' ? opts.onGateTeleport : null;
     // 地面高度：默认就是水面（waveHeight），天梯那种浮空平台传自己的甲板高度。
     // 项目里 7 处特效高度原本硬写 waveHeight(...)，在 36m 高的玻璃平台上层会把
     // 弹道/水柱画到海面上（看不见），所以统一走这个钩子。
@@ -970,7 +977,56 @@ export class ItemManager {
     // 被护盾墙挡下的弹体计数。生产上没用途，纯粹给联机验收断言
     // 「墙真的拦住了东西」——否则测试只能看弹道消失，分不清是撞墙还是飞到期。
     this.wallBlocks = 0;
+    // 混元3D 弹体模型：先异步预载成模板，加载完成前的弹体仍走程序化兜底
+    this._missileModel = null;
+    this._iceMissileModel = null;
+    this._bombModel = null;
+    this.#preloadProjectileModels();
     this.#buildBoxes();
+  }
+
+  #preloadProjectileModels() {
+    if (typeof window === 'undefined') return;
+    const prep = async (url, spinY) => {
+      const gltf = await loadProp(url);
+      const obj = gltf.scene.clone(true);
+      styleMaterials(obj);
+      // 导弹源文件弹头朝 -X，绕 Y 转 90° 让弹头朝 +Z（游戏里弹体沿 +Z 飞行）
+      if (spinY) obj.rotation.y = spinY;
+      obj.updateMatrixWorld(true);
+      normalizeProp(obj, 1, 'max');
+      obj.updateMatrixWorld(true);
+      // normalizeProp 把底部贴到 y=0、xz 居中；弹体要绕几何中心旋转，这里再抬到中心
+      const box = new THREE.Box3().setFromObject(obj);
+      const c = box.getCenter(new THREE.Vector3());
+      obj.position.x -= c.x;
+      obj.position.z -= c.z;
+      obj.position.y -= c.y;
+      obj.userData.sharedModel = true;
+      obj.traverse((o) => {
+        if (o.isMesh) { o.castShadow = false; o.receiveShadow = false; }
+      });
+      return obj;
+    };
+    Promise.all([
+      prep(MISSILE_MODEL_URL, Math.PI / 2).then((o) => {
+        this._missileModel = o;
+        // 冰封弹复用同一弹体：贴图不变，靠冷色压暗 + 青蓝自发光读出“冰”
+        const ice = o.clone(true);
+        ice.userData.sharedModel = true;
+        ice.traverse((m) => {
+          if (!m.isMesh || !m.material) return;
+          m.material = m.material.clone();
+          if (m.material.color) m.material.color.setRGB(0.78, 0.92, 1.0);
+          if (m.material.emissive) {
+            m.material.emissive.setHex(0x2f7fa8);
+            m.material.emissiveIntensity = 0.65;
+          }
+        });
+        this._iceMissileModel = ice;
+      }).catch(() => {}),
+      prep(BOMB_MODEL_URL, 0).then((o) => { this._bombModel = o; }).catch(() => {}),
+    ]);
   }
 
   #makeMagnetReticle() {
@@ -2256,6 +2312,7 @@ export class ItemManager {
         boat.driftDA = 0;
         boat.speed = keepSpeed;
         boat.vel.set(Math.sin(bh) * keepSpeed, Math.cos(bh) * keepSpeed);
+        this.onGateTeleport?.(id, this.getGate(target), this.getLap(target));
         // 落点可能压到护栏/岸线：交给赛道约束把船推回走廊，避免瞬移穿墙卡死
         try { this.track?.constrain?.(boat); } catch { /* 无赛道的模式跳过 */ }
         this.net.send({
@@ -2856,6 +2913,13 @@ export class ItemManager {
 
   // ---------- 实体 ----------
   #makeBomb() {
+    if (this._bombModel) {
+      const g = this._bombModel.clone(true);
+      g.userData.sharedModel = true;
+      g.scale.setScalar(1.05);
+      this.scene.add(g);
+      return g;
+    }
     const m = new THREE.Mesh(
       new THREE.SphereGeometry(0.55, 12, 10),
       new THREE.MeshStandardMaterial({ color: 0x2c3644, emissive: 0x101820, roughness: 0.5, metalness: 0.6 }),
@@ -2866,18 +2930,28 @@ export class ItemManager {
 
   #makeMissile(ice = false) {
     const g = new THREE.Group();
-    const body = new THREE.Mesh(
-      new THREE.ConeGeometry(0.35, 1.6, 10),
-      new THREE.MeshStandardMaterial({ color: ice ? 0xc7e1d7 : 0xd8503a, emissive: ice ? 0x447b72 : 0x551208, roughness: 0.4 }),
-    );
-    body.rotation.x = Math.PI / 2;
-    g.add(body);
+    const model = ice ? (this._iceMissileModel || this._missileModel) : this._missileModel;
+    if (model) {
+      const body = model.clone(true);
+      body.userData.sharedModel = true;
+      body.scale.setScalar(1.55);
+      g.add(body);
+    } else {
+      const body = new THREE.Mesh(
+        new THREE.ConeGeometry(0.35, 1.6, 10),
+        new THREE.MeshStandardMaterial({ color: ice ? 0xc7e1d7 : 0xd8503a, emissive: ice ? 0x447b72 : 0x551208, roughness: 0.4 }),
+      );
+      body.rotation.x = Math.PI / 2;
+      g.add(body);
+    }
     const flame = new THREE.Sprite(new THREE.SpriteMaterial({
       map: getBurstTex(), transparent: true, opacity: 0.9, depthWrite: false,
+      color: ice ? 0x9fe6ff : 0xffc266,
     }));
     flame.scale.setScalar(1.6);
-    flame.position.z = -1.1;
+    flame.position.z = -1.05;
     g.add(flame);
+    g.userData.sharedModel = !!this._missileModel;
     this.scene.add(g);
     return g;
   }
@@ -3515,7 +3589,10 @@ export class ItemManager {
         this.#stopProjectileFx(p);
         if (p.mesh) {
           this.scene.remove(p.mesh);
-          p.mesh.traverse?.((o) => { if (o.isMesh) o.geometry.dispose(); });
+          // 混元3D 弹体是模板克隆（几何/材质共享），不能逐发 dispose，否则下一发变空
+          if (!p.mesh.userData?.sharedModel) {
+            p.mesh.traverse?.((o) => { if (o.isMesh) o.geometry.dispose(); });
+          }
         }
         this.projectiles.splice(i, 1);
       }

@@ -95,6 +95,27 @@ globalThis.document = {
 };
 GLTFLoader.prototype.load = noop;
 try {
+  for(const map of MAPS){
+    assert.equal(map.widths.length,map.gates.length);
+    assert.ok(Math.min(...map.widths)>=6 && Math.max(...map.widths)>Math.min(...map.widths));
+    assert.ok(map.difficulty>=2 && map.difficulty<=5);
+    if(!map.voyage)continue;
+    const group=new Group();
+    const track={map,group,gates:map.gates,gateY:map.bakedY,shortcuts:map.shortcuts};
+    const course=new Voyage(track,null);
+    if(map.id==='lake')assert.ok(group.getObjectByName('Fuji · spring snow'));
+    if(!['palace','tide','magma'].includes(map.id))assert.ok(course.frames.every(f=>f.y>=0));
+    for(const [i,f] of course.frames.entries()){
+      const boat={pos:f,speed:31};
+      course.focus(boat,{gate:i,lap:1},'racing',null,.016);
+      course.update(i/2);
+    }
+    group.traverse(o=>{
+      if(o.isInstancedMesh)assert.ok(o.instanceMatrix.array.every(Number.isFinite),map.id);
+    });
+    course.dispose();
+    assert.equal(group.children.length,0);
+  }
   const map = voyages.find(map => map.id === 'ocean');
   const group = new Group();
   const voyage = new Voyage({ map, group, gates: map.gates, gateY: map.bakedY, shortcuts: map.shortcuts }, null);

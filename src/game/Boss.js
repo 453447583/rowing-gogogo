@@ -2788,14 +2788,17 @@ export class Boss {
       const mouth = (this.def.radius || 5) * 0.78;
       const ox = Math.sin(info.heading) * mouth;
       const oz = Math.cos(info.heading) * mouth;
+      const uv = [.5, .5];
       pos.push(ox, 0, oz);
       for (let i = 0; i <= seg; i++) {
         const a = info.heading + (i / seg - 0.5) * half * 2;
+        uv.push(.5 + .5 * Math.sin(a), .5 + .5 * Math.cos(a));
         pos.push(ox + Math.sin(a) * r, 0, oz + Math.cos(a) * r);
         if (i > 0) idx.push(0, i, i + 1);
       }
       geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
       geo.setIndex(idx);
     } else if (skill.kind === 'ring') {
       // 环带宽度与命中判定一致（±3.4），玩家能精确判断“站在环上会挨打”
@@ -2852,7 +2855,9 @@ export class Boss {
     const mat = warningMaterial(tint);
     const mesh = new THREE.Mesh(geo, mat);
     if (geo.type === 'RingGeometry') mat.map = astralMap('script');
-    if (geo.type === 'PlaneGeometry') mat.map = astralMap('fracture');
+    if (geo.type === 'PlaneGeometry' || skill.kind === 'cone' || skill.kind === 'flamesweep') {
+      mat.map = astralMap('fault');
+    }
     if (geo.type === 'CircleGeometry') {
       mat.map = astralMap('omen');
       mat.toneMapped = false;

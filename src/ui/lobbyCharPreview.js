@@ -124,6 +124,17 @@ export class LobbyCharPreview {
         root.scale.y = 1 + .009 * Math.sin(now * .003);
       }
       this._rig?.update(dt);
+      const canvas = this._renderer?.domElement;
+      if (canvas?.closest('[data-ws="posestage"]')) {
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (w && h && (this._shopWidth !== w || this._shopHeight !== h || this._camera.aspect !== w / h)) {
+          this._shopWidth = w;
+          this._shopHeight = h;
+          this._renderer.setSize(w, h, false);
+          this._camera.aspect = w / h;
+          this._camera.updateProjectionMatrix();
+        }
+      }
       this._renderer?.render(this._scene, this._camera);
     };
     loop();

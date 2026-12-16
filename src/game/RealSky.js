@@ -1,11 +1,7 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 
-// 写实天空：three 官方 Sky 插件（Preetham 大气散射）+ 内嵌分层云 + 地平线雾霾。
-// 只在竞速 / 道具 / 弹射模式使用；怪物模式仍走 Environment 里原来的渐变穹顶。
-// 云层直接写进天空着色器，用“高空平面投影”产生近大远小与地平线压缩，
-// 不再用一堆白球拼云，也没有额外的透明面片开销。
-
+// 竞速、道具和怪物使用 Preetham 大气。天梯和水面共享同一片移动云场。
 const CLOUD_TEXTURE_SIZE = 512;
 
 // 各天气的大气参数：浑浊度越高天空越灰白，rayleigh 越高越蓝，mie 决定太阳周围的光晕
@@ -25,29 +21,29 @@ const SKY_PRESETS = {
     // 夏天正午的观感：天顶是饱和的亮蓝，靠近地平线过度到干净的蓝白；
     // exposure 0.45→0.56 整体再抬一档亮度，sat 1.45→1.58 保住蓝不被抬白；
     // tint 从淡蓝白换成近白（只留一点点冷调），云本身就是纯白。
-    cover: 0.30, opacity: 0.86, cirrus: 0.30, haze: 0.50, tint: 0xf0f7ff,
-    exposure: 0.46, sat: 1.90, halo: 0.32, haloPow: 900, overcast: 0.0,
+    cover: 0.49, opacity: 0.97, cirrus: 0.30, haze: 0.50, tint: 0xf0f7ff,
+    exposure: 0.37, sat: 1.97, halo: 0.32, haloPow: 900, overcast: 0.0,
     sunDisc: 420,
     top: 0x6dabef,            // 水面反射取这个色，和天顶一致
     horizonColor: 0xd4e8ff,   // 地平线干净的蓝白，不再是阴天的灰白
-    cloudLight: 0xffffff, cloudShadow: 0xdceaf7, cloudRim: 0xffffff,
+    cloudLight: 0xffffff, cloudShadow: 0x8096b2, cloudRim: 0xffffff,
   },
   dusk: {
     turbidity: 9.0, rayleigh: 2.7, mie: 0.012, g: 0.86,
-    cover: 0.78, opacity: 0.95, cirrus: 0.5, haze: 0.72, tint: 0xffffff,
-    exposure: 0.22, sat: 1.8, halo: 0.55, overcast: 0.06,
+    cover: 0.56, opacity: 0.95, cirrus: 0.5, haze: 0.72, tint: 0xffffff,
+    exposure: 0.185, sat: 1.8, haloPow: 210, halo: 0.42, overcast: 0.06,
     top: 0x4a5a9c,
   },
   storm: {
     turbidity: 18, rayleigh: 4.4, mie: 0.03, g: 0.76,
     // 暴雨天空：不堆“黑色浮云”。整片压成接近黑色的天幕（overcast 拉满），
     // 只留密集但极暗的云理，做细微的明暗起伏；地平线保留一条浅灰亮带。
-    cover: 0.40, opacity: 0.55, cirrus: 0.16, haze: 0.88, tint: 0x2f343b,
+    cover: 0.86, opacity: 0.94, cirrus: 0.16, haze: 0.88, tint: 0x2f343b,
     exposure: 0.085, sat: 0.55, halo: 0, overcast: 1.0,
     top: 0x46566a,            // 水面反射取这个色：暴雨水面用户认可，保持原样
     sunDisc: 24,              // 太阳完全被云挡住，不留亮盘
     horizonColor: 0x4f5860,   // 地平线那条浅灰亮带（比天空亮，但不刺眼）
-    cloudLight: 0x2a323b, cloudShadow: 0x090b0e, cloudRim: 0x353e48,
+    cloudLight: 0x586679, cloudShadow: 0x090b0e, cloudRim: 0x353e48,
   },
   blizzard: {
     // 参数按“冬季暴雪”规范：高浑浊（12）让云层厚而不透，低 rayleigh（0.6）
@@ -61,7 +57,7 @@ const SKY_PRESETS = {
     // 地平线更接近参考图那种"雪白漫射"，但 turbidity/rayleigh/mie 不动 ——
     // 那三个一动云层厚度的观感就变了。
     cover: 0.94, opacity: 1.0, cirrus: 0.42, haze: 0.9, tint: 0xf1f7fd,
-    exposure: 0.44, sat: 0.80, halo: 0, overcast: 0.86,
+    exposure: 0.44, sat: 0.80, halo: 0, overcast: 0.975,
     top: 0xb6cce0,
     sunDisc: 3,               // 太阳被雪云糊住，只留一团极淡的白
     horizonColor: 0xcadcea,
@@ -73,7 +69,7 @@ const SKY_PRESETS = {
     // 曝光原来给 0.055，天空被压成纯黑，星星像悬在虚空里；
     // 抬到 0.13 并混入一层深蓝夜色，才有参考图里“深蓝渐变到地平线微光”的底子
     turbidity: 5.5, rayleigh: 2.6, mie: 0.004, g: 0.8,
-    cover: 0.05, opacity: 0.5, cirrus: 0.04, haze: 0.9, tint: 0x2b3a6c,
+    cover: 0.16, opacity: 0.44, cirrus: 0.04, haze: 0.9, tint: 0x2b3a6c,
     exposure: 0.22, sat: 1.32, halo: 0, overcast: 0, nightMix: 0.88,
     nightColor: 0x2c4374,
     top: 0x101c3a,
@@ -153,19 +149,83 @@ function createCloudTexture(seed, octaves = 5, stretchX = 1) {
     }
   }
   ctx.putImageData(img, 0, 0);
+  // Keep just the coarse density channel for sunlight on water, without GPU readback.
+  if (stretchX === 1) {
+    canvas.density = new Uint8Array(size * size);
+    for (let i = 0; i < canvas.density.length; i++) canvas.density[i] = img.data[i * 4];
+  }
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.colorSpace = THREE.NoColorSpace;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = 4;
+  tex.anisotropy = 1;
   tex.needsUpdate = true;
   return tex;
 }
 
+// Two winds move the weather field and fine structure independently.
+// Curved projection limits repetition and anisotropic stretching near the horizon.
+export const CLOUD_UV = /* glsl */`
+  uniform sampler2D uCloudMapA;
+  uniform vec2 uCloudOffsetA;
+  uniform float uCloudCover;
+  vec2 weatherUV(vec3 ray) {
+    float y = max(0.0, ray.y);
+    return ray.xz * (0.49 / (y + sqrt(y*y + 0.14))) + uCloudOffsetA;
+  }
+  float coverage(float n) {
+    float lo = 0.51 - 0.48 * uCloudCover;
+    return smoothstep(lo, lo + 0.17, n);
+  }
+`;
+
+export const CLOUD_GLSL = /* glsl */`
+  ${CLOUD_UV}
+  uniform sampler2D uCloudMapB;
+  uniform vec2 uCloudOffsetB;
+  uniform float uCloudOpacity;
+  uniform float uCloudCirrus;
+  uniform float uCloudDetail;
+  uniform float uOvercast;
+  uniform vec3 uCloudLight;
+  uniform vec3 uCloudShadow;
+  uniform vec3 uCloudRim;
+
+  vec3 cloudSky(vec3 sky, vec3 ray, vec3 sun, vec3 horizonColor) {
+    if (ray.y <= 0.0) return sky;
+    vec2 uv = weatherUV(ray);
+    vec2 plane = uv - uCloudOffsetA;
+    vec2 light = normalize(sun.xz + vec2(0.0001));
+    float forwardLight = pow(clamp(dot(ray, sun), 0.0, 1.0), 12.0);
+    float n = texture2D(uCloudMapA, uv).r;
+    float edge = texture2D(uCloudMapA, uv + light * 0.016).r;
+    float shadow = edge;
+    if (uCloudDetail > 0.5) {
+      float billow = texture2D(uCloudMapA, uv * 3.73 + uCloudOffsetB).r;
+      n += (billow - 0.35) * 0.29;
+      if (uCloudDetail > 1.5) {
+        n += (texture2D(uCloudMapB, uv * 8.1 - uCloudOffsetB).r - 0.35) * 0.13;
+        shadow = mix(edge, texture2D(uCloudMapA, uv + light * 0.052).r, 0.48);
+      }
+      float veil = texture2D(uCloudMapB, plane * vec2(0.44, 1.31) + uCloudOffsetB).r;
+      sky = mix(sky, uCloudLight, smoothstep(0.34, 0.87, veil) * uCloudCirrus
+                * smoothstep(0.01, 0.21, ray.y) * 0.66);
+    }
+    float density = coverage(n);
+    float direct = clamp(0.95 - shadow * 0.82 + (n - edge) * 1.65, 0.0, 1.0);
+    float rim = forwardLight * (1.0 - uOvercast) * (1.0 - density * 0.84);
+    vec3 body = mix(uCloudShadow, uCloudLight, direct * direct);
+    body += uCloudRim * rim * 1.65;
+    float distanceFade = smoothstep(0.005, 0.16, ray.y);
+    body = mix(horizonColor, body, 0.42 + 0.58 * distanceFade);
+    return mix(sky, body, density * uCloudOpacity * smoothstep(0.006, 0.085, ray.y));
+  }
+`;
+
 const CLOUD_FRAGMENT_HEAD = /* glsl */`
-  uniform vec3 sunPosition;
+
   uniform vec3 uTint;
   uniform vec3 uHorizonColor;
   uniform float uHorizonStrength;
@@ -177,17 +237,7 @@ const CLOUD_FRAGMENT_HEAD = /* glsl */`
   uniform float uSunHalo;
   uniform float uSunHaloPow;
   uniform float uSunDisc;
-  uniform sampler2D uCloudMapA;
-  uniform sampler2D uCloudMapB;
-  uniform vec2 uCloudOffsetA;
-  uniform vec2 uCloudOffsetB;
-  uniform float uCloudCover;
-  uniform float uCloudOpacity;
-  uniform float uCloudCirrus;
-  uniform float uOvercast;
-  uniform vec3 uCloudLight;
-  uniform vec3 uCloudShadow;
-  uniform vec3 uCloudRim;
+  ${CLOUD_GLSL}
 `;
 
 const CLOUD_FRAGMENT_BODY = /* glsl */`
@@ -212,36 +262,13 @@ const CLOUD_FRAGMENT_BODY = /* glsl */`
 
     // 阴天：先把整片天压成灰底，云层再叠上去（暴风雨/暴雪看不到蓝天）
     vec3 overcastCol = mix(uCloudShadow, uCloudLight, 0.5) * 1.3;
-    retColor = mix(retColor, overcastCol, clamp(uOvercast, 0.0, 1.0));
+    retColor = mix(min(retColor, vec3(1.6)), overcastCol, clamp(uOvercast, 0.0, 1.0));
 
-    // 云：把噪声投影到高空平面，天顶到地平线的透视压缩就是近大远小
-    float upness = max(direction.y, 0.02);
-    float cloudFade = smoothstep(0.008, 0.075, direction.y) * smoothstep(0.0, 0.06, uCloudCover);
-    vec2 plane = direction.xz / upness;
-
-    // 中层积云
-    vec2 uvA = plane * 0.42 + uCloudOffsetA;
-    float thA = mix(0.52, 0.05, clamp(uCloudCover, 0.0, 1.0));
-    float dA = texture2D(uCloudMapA, uvA).r;
-    float aA = smoothstep(thA, thA + 0.22, dA);
-
-    // 体积感：沿太阳方位采样密度梯度，当作受光面 / 背光面
-    vec2 sunAz = normalize(sunPosition.xz + vec2(1e-4));
-    float towardSun = texture2D(uCloudMapA, uvA + sunAz * 0.018).r;
-    float shade = clamp((dA - towardSun) * 6.0, -1.0, 1.0);
-
-    // 高空卷云：横轴压扁 → 被风吹成细长条，颜色更亮更薄
-    vec2 uvB = plane * vec2(0.13, 0.30) + uCloudOffsetB;
-    float dB = texture2D(uCloudMapB, uvB).r;
-    float thB = mix(0.72, 0.22, clamp(uCloudCover, 0.0, 1.0));
-    float aB = smoothstep(thB, thB + 0.34, dB) * uCloudCirrus;
-
-    float cloudAlpha = clamp(aA * 0.92 + aB * 0.38, 0.0, 1.0) * cloudFade * uCloudOpacity;
-    float lit = clamp(0.52 - shade * 0.42 + 0.42 * pow(sunCos, 4.0), 0.0, 1.0);
-    vec3 cloudCol = mix(uCloudShadow, uCloudLight, lit);
-    cloudCol = mix(cloudCol, uCloudRim, pow(sunCos, 16.0) * 0.55 * (1.0 - shade * 0.5));
-    retColor = mix(retColor, cloudCol, cloudAlpha);
+    retColor += smoothstep(0.99990, 0.999975, sunCos) * uSunHalo * vec3(4.2, 3.8, 3.2);
+    retColor = cloudSky(max(retColor, vec3(0.0)), direction, vSunDirection, uHorizonColor);
 `;
+
+const WIND = { day: 1, dusk: 0.72, storm: 3.1, blizzard: 2.2, starry: 0.48 };
 
 export class RealSky {
   constructor() {
@@ -257,13 +284,9 @@ export class RealSky {
       .replace(
         'gl_FragColor = vec4( retColor, 1.0 );',
         `${CLOUD_FRAGMENT_BODY}
-			gl_FragColor = vec4( retColor, 1.0 );
-			// 输出色彩空间：低画质直接渲染到画布、中/高画质走合成器，
-			// 补上这两行后两条路径看到的是同一片天空
-			#include <tonemapping_fragment>
-			#include <colorspace_fragment>`,
+         gl_FragColor = vec4( retColor, 1.0 );`,
       );
-    if (!fragment.includes('uCloudMapA') || !fragment.includes('uSunDisc')) {
+    if (!fragment.includes('retColor = cloudSky') || !fragment.includes('vSunE * uSunDisc')) {
       throw new Error('RealSky: 天空着色器注入失败');
     }
 
@@ -290,6 +313,8 @@ export class RealSky {
           uCloudMapB: { value: null },
           uCloudOffsetA: { value: new THREE.Vector2() },
           uCloudOffsetB: { value: new THREE.Vector2() },
+          uSunTransmission: { value: 1 },
+          uCloudDetail: { value: 2 },
           uCloudCover: { value: 0.42 },
           uCloudOpacity: { value: 0.92 },
           uCloudCirrus: { value: 0.5 },
@@ -315,6 +340,9 @@ export class RealSky {
 
     this.u = this.material.uniforms;
     this.weather = null;
+    this.maxDetail = 2;
+    this.windSpeed = 1;
+    this.directLight = 1;
     this.wind = { a: new THREE.Vector2(0.0032, 0.0011), b: new THREE.Vector2(0.0014, 0.0006) };
   }
 
@@ -326,7 +354,10 @@ export class RealSky {
     this.weather = w;
     // 天空预设：默认按天气 id 取；主题地图可以只给 `skyPreset` 指定另一套大气，
     // 而不改天气对象里的水色/雾/光照/雪量 —— 怪物模式四关就是这么换天空的。
-    const preset = SKY_PRESETS[w.skyPreset || w.id] || SKY_PRESETS.day;
+    const key = w.skyPreset || w.id;
+    const preset = SKY_PRESETS[key] || SKY_PRESETS.day;
+    this.windSpeed = WIND[key] ?? 1;
+    this.directLight = ({ storm: 0.12, blizzard: 0.23, starry: 0.29 })[key] ?? 1;
     // 主题地图的逐天气微调层（maps.js 的 lava.weatherBy[x].sky）：
     // 不新增天气 id、也不动 SKY_PRESETS，只在预设之上覆写单个 uniform。
     // 这样"熔岩图的晴朗白天/黄昏/雷暴/雪暴/星夜"能各自给出不同的大气观感，
@@ -368,6 +399,12 @@ export class RealSky {
 
     // 云的受光/暗部由天气的云色和太阳色派生，避免每关都一套硬编码；
     // 暴雨这类极端天气在 preset 里直接给定，不再跟着 w.cloudColor 走
+    // Preserve the individual boss palettes, especially volcanic ash and violet dusk.
+    if (w.id?.startsWith('boss-')) {
+      u.uHorizonColor.value.lerp(new THREE.Color(w.skyBottom), 0.56);
+      this.skyTop.lerp(new THREE.Color(w.skyTop), 0.66);
+      u.uTint.value.lerp(this.skyTop, 0.34);
+    }
     const cloud = new THREE.Color(w.cloudColor ?? 0xffffff);
     const sun = new THREE.Color(w.sunColor ?? 0xfff5d6);
     const cloudLight = pick('cloudLight', preset.cloudLight);
@@ -380,6 +417,29 @@ export class RealSky {
       u.uCloudShadow.value.copy(cloud).multiplyScalar(0.2);
       u.uCloudRim.value.copy(cloud).lerp(sun, 0.88);
     }
+    this.updateSunlight();
+  }
+
+  // Bilinear sample matching weatherUV(), CanvasTexture flipY and repeat wrapping.
+  updateSunlight() {
+    const u = this.u;
+    const sun = u.sunPosition.value;
+    const y = Math.max(0, sun.y);
+    const k = 0.49 / (y + Math.sqrt(y*y + 0.14));
+    const size = CLOUD_TEXTURE_SIZE;
+    const mask = size - 1;
+    const x = (sun.x * k + u.uCloudOffsetA.value.x) * size - 0.5;
+    const z = -(sun.z * k + u.uCloudOffsetA.value.y) * size - 0.5;
+    const i = Math.floor(x), j = Math.floor(z);
+    const pixels = this.cloudMapA.image.density;
+    const left = i & mask, right = (i + 1) & mask;
+    const a = (j & mask) * size, b = ((j + 1) & mask) * size;
+    const lerp = THREE.MathUtils.lerp;
+    const n = lerp(lerp(pixels[a + left], pixels[a + right], x-i),
+                   lerp(pixels[b + left], pixels[b + right], x-i), z-j) / 255;
+    const lo = 0.51 - 0.48 * u.uCloudCover.value;
+    const shade = THREE.MathUtils.smoothstep(n, lo, lo + 0.17);
+    u.uSunTransmission.value = this.directLight * (1 - 0.68 * shade * u.uCloudOpacity.value);
   }
 
   /** 水面调色板：让海面反射的“天空”和真实天空同一套颜色，上下呼应 */
@@ -394,6 +454,18 @@ export class RealSky {
     };
   }
 
+  setQuality(level) {
+    this.maxDetail = level === 'low' ? 0 : level === 'medium' ? 1 : 2;
+    this.u.uCloudDetail.value = this.maxDetail;
+  }
+
+  // Game samples four-second windows. Leave headroom before adding detail back.
+  adaptDetail(frameMs) {
+    const detail = this.u.uCloudDetail;
+    if (frameMs > 28) detail.value = Math.max(0, detail.value - 1);
+    else if (frameMs < 20) detail.value = Math.min(this.maxDetail, detail.value + 1);
+  }
+
   setVisible(v) {
     this.mesh.visible = !!v;
   }
@@ -403,9 +475,10 @@ export class RealSky {
    * @param {number} speed 本船速度（m/s）：高速时云层加速掠过，制造速度感
    */
   update(dt, speed = 0) {
-    const boost = 1 + Math.min(1, Math.max(0, speed / 30)) * 3.4;
+    const boost = this.windSpeed * (1 + Math.min(1, Math.max(0, speed / 30)) * 0.28);
     this.u.uCloudOffsetA.value.addScaledVector(this.wind.a, dt * boost);
     this.u.uCloudOffsetB.value.addScaledVector(this.wind.b, dt * boost);
+    this.updateSunlight();
   }
 
   dispose() {

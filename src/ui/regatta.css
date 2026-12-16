@@ -272,3 +272,21 @@ body.intro-on #grid-intro:not([hidden]) {display:grid;position:absolute;left:7%;
   #lobby .player-row .pname-wrap {min-width:0}
   #lobby .player-row .lc-crown {padding:2px 5px}
 }
+
+/* 漂移训练与圈数、计时共享旗纹和斜切边。 */
+#hud.race-mode .drift-training-hud {
+  position:absolute; top:calc(var(--edge) + 64px); left:50%;
+  transform:translateX(-50%) skew(-12deg); pointer-events:none;
+  color:var(--paper); background:#191628eb; box-shadow:0 4px #ff5633;
+  font-weight:900; text-shadow:none; width:min(298px,48vw);
+}
+#hud.race-mode .dth-top {display:flex; align-items:center; justify-content:space-between}
+#hud.race-mode .dth-top b {background:var(--sun); color:var(--ink); padding:4px 14px; font-size:17px; letter-spacing:1px}
+#hud.race-mode .dth-top b::before {content:'';display:inline-block;width:30px;height:12px;margin-right:9px;background:var(--flag)}
+#hud.race-mode .dth-top span {font:23px/1 var(--display);padding-right:12px;color:var(--sun)}
+#hud.race-mode .drift-training-hud p {margin:0;padding:7px 12px;font-size:13px;line-height:1.4;transform:skew(12deg);text-align:center}
+#hud.race-mode .dth-meter {height:5px;background:#ffffff29}
+#hud.race-mode .dth-meter i {display:block;height:100%;background:var(--sun);transform-origin:left}
+@media(max-width:800px),(max-height:550px) {
+  #hud.race-mode .drift-training-hud {top:calc(var(--edge) + 50px);width:260px;transform:translateX(-50%) scale(.75) skew(-12deg);transform-origin:top}
+}

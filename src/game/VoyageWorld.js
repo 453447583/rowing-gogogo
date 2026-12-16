@@ -1,5 +1,7 @@
+import { raceAsset } from './RaceDistrict.js';
+import { buildFuji } from './FujiLake.js';
 import { rockSurface } from './VoyageContact.js';
-import { wakeMap, beaconProfile, plume, hazardStencil } from './RaceMarkings.js';
+import { wakeMap, beaconProfile, plume } from './RaceMarkings.js';
 import * as T from 'three';
 import { N } from '../data/voyages.js';
 import { obstacle } from './Voyage.js';
@@ -53,9 +55,9 @@ export function buildWorld(run,water){
    ctx.strokeStyle='#48342b';ctx.lineWidth=3;
    ctx.beginPath();ctx.moveTo(256,256);ctx.lineTo(x,z);ctx.stroke();
    for(let j=0;j<108;j++){
-     const t=j*2.4,r=72*Math.sqrt(j/108);
-     ctx.fillStyle=(lake?['#bf5276','#ffbcd5','#ffdae7','#fff6ff']:['#255233','#45662c','#75a549','#c6d867'])[(k+j)%4];
-     ctx.beginPath();ctx.ellipse(x+r*Math.cos(t),z+r*Math.sin(t),lake?12:21,lake?9:4,t,0,Math.PI*2);ctx.fill();
+     const t=lake?rand()*Math.PI*2:j*2.4,r=72*Math.sqrt(lake?rand():j/108);
+     ctx.fillStyle=(lake?['#db839c','#ffbcd5','#ffdae7','#fff6ff']:['#255233','#45662c','#75a549','#c6d867'])[(k+j)%4];
+     ctx.beginPath();ctx.ellipse(x+r*Math.cos(t),z+r*Math.sin(t),lake?5+rand()*6:21,lake?4+rand()*4:4,t,0,Math.PI*2);ctx.fill();
    }
  }
  const leaves=new T.CanvasTexture(canvas);leaves.colorSpace=T.SRGBColorSpace;maps.add(leaves);
@@ -109,6 +111,7 @@ export function buildWorld(run,water){
  for(let i=0;i<72;i++){
    const a=i*Math.PI/36,d=r+rand()*330,h=130+rand()*390;
    const outX=Math.sin(a),outZ=Math.cos(a);
+   if(lake&&outZ<-.35)continue;
    const position=outsideChannel([x+d*outX,h*.44,z+d*outZ],peakRadius*170,outX,outZ,192);
    if(position)put(peak,terrain,ice?0xffffff:mine?0xffb577:0xccedff,position,[170,h,170],a);
  }
@@ -171,9 +174,9 @@ export function buildWorld(run,water){
        for(let j=-6;j<=6;j++)put(gem,alloy,j%2?paint:golden,point(i,16*Math.sin(j*.22),2+16*Math.cos(j*.22)),[1,2.2,1],dir,-j*.22);
      }
    }
-   if(lake&&i%45===2)wheel(i,-1);
+   if(lake&&i===182)wheel(i,-1);
    for(const s of [-1,1]){
-     if(clear(i))continue;
+     if(clear(i)||lava&&[81,82,111,112,123,124,125,146,147].includes(i))continue;
      const p=(d,h,f=0)=>point(i,s*d,h,f);
      const tall=forest||mine||lava||(ice&&sector!==1);
      const h=tall?12+rand()*46:4+rand()*7;
@@ -185,7 +188,7 @@ export function buildWorld(run,water){
          put(chunk,terrain,col,position,[23,h,21],dir);
          if(!mine&&!lava)put(chunk,moss,ice?0xffffff:0xabc486,[position[0],y+h*.97,position[2]],[17,h*.26,16],dir);
        }
-       if(forest||ice)for(let k=0;k<4;k++){
+       if(forest||ice||(lake&&sector===3))for(let k=0;k<4;k++){
          const tree=p(43+rand()*7,h*1.07,rand()*16-8),height=8+rand()*18,angle=rand()*6;
          if(position){
            tree[0]+=position[0]-startX;
@@ -196,17 +199,17 @@ export function buildWorld(run,water){
      }
      if(y<=3||i%2)for(let k=0;k<5;k++)stones.push([p(16+rand()*6,-.8,k*5-10),4+rand()*6,rand()*6]);
      if(!lava&&!mine)put(chunk,moss,ice?0xe1ffff:0xcbe699,p(26,-.6),[12,3,19],dir);
-     if((forest||lake||reef)&&i%11===1)shrine(i,s,27);
-     if(lake||ice&&sector===1){
+     if((forest||reef||(lake&&i>145&&i<179))&&i%11===1)shrine(i,s,27);
+     if(ice&&sector===1){
        const height=ice?25+70*rand():7+13*rand();
        const c=ice?0x326b92:[0xfdf0d8,0xa14f44,0x657a99][i%3];
        put(box,mat,c,p(38,height/2),[17,height,17],dir);
        for(let k=2;k<height;k+=4)put(box,glow,k%3?light:0x418294,p(29.4,k),[.25,1.35,14],dir);
        put(cone,mat,ice?0xbaffff:0x293147,p(38,height+1.8),[14,5,14],dir);
      }
-     if(forest||ice)for(let k=0;k<4;k++)trees.push([p(18+rand()*8,.6,rand()*22-11),10+rand()*22,rand()*6]);
-     if(forest||lake){
-       for(let k=0;k<(lake?2:5);k++){
+     if(forest||ice||(lake&&sector===3))for(let k=0;k<4;k++)trees.push([p(18+rand()*8,.6,rand()*22-11),10+rand()*22,rand()*6]);
+     if(forest||(lake&&sector!==3)){
+       for(let k=0;k<(lake?(i>=32&&i<=62?1:2):5);k++){
          const d=17+rand()*8,f=rand()*22-11,b=5+rand()*7;
          put(pole,bark,0xebd1af,p(d,b/2,f),[lake?.34:.14,b,lake?.34:.14]);
          for(let j=-1;j<=1;j++){
@@ -231,17 +234,18 @@ export function buildWorld(run,water){
          put(box,glow,0xff5821,p(46,27),[1.5,69,5],dir,-s*.5);
        }
      }
-     put(lantern,alloy,paint,p(13.45,0),1);
-     put(orb,glow,light,p(13.45,1.51),[.23,.26,.23]);
-     put(pole,alloy,golden,p(13.45,.32),[.43,.13,.43]);
+     put(lantern,alloy,paint,p(track.map.widths[i]+.35,0),1);
+     put(orb,glow,light,p(track.map.widths[i]+.35,1.51),[.23,.26,.23]);
+     put(pole,alloy,golden,p(track.map.widths[i]+.35,.32),[.43,.13,.43]);
    }
  }
+ const lane=i=>track.map.widths[i%N];
  const strip=(a,b,width,offset,m,side=0)=>{
    const pos=[],idx=[],uv=[];
    for(let k=a*8;k<=b*8;k++){
      const i=Math.floor(k/8)%N,t=(k%8)/8;
      for(let j=0;j<=8;j++){
-       const d=side+width*(j/4-1);
+       const d=side+(width<=13?lane(i)*(1-t)+lane(i+1)*t+width-12:width)*(j/4-1);
        const v=point(i,d,offset),w=point((i+1)%N,d,offset);
        const p=pos.length/3;
        pos.push(...v.map((q,l)=>q+(w[l]-q)*t));uv.push(j*.32,k*.19);
@@ -270,11 +274,11 @@ export function buildWorld(run,water){
    if(clear(i))continue;
    const edge=track.edgeDrops?.some(e=>i>=e.from&&i<e.to);
    for(const s of [-1,1]){
-     const u=point(i,s*12.55,.65),v=point((i+1)%N,s*12.55,.65);
+     const u=point(i,s*(lane(i)+.05),.65),v=point((i+1)%N,s*(lane(i+1)+.05),.65);
      const [x,h,z]=v.map((q,k)=>q-u[k]);
      const a=Math.atan2(x,z),slope=-Math.atan2(h,Math.hypot(x,z));
      const center=u.map((q,k)=>(q+v[k])*.5);
-     if(y>0||mine||lava||ice){
+     if(y>0||mine||lava||ice||lane(i)<10){
        if(!edge)put(box,wood,0xd6dddb,[center[0],center[1]-1,center[2]],[1.15,3,Math.hypot(x,h,z)+.6],a,0,slope);
        put(box,glow,edge?0xff4537:light,center,[.27,.18,Math.hypot(x,h,z)+.4],a,0,slope);
      }
@@ -293,7 +297,7 @@ export function buildWorld(run,water){
    const [[x,z],,[a,b]]=sc.points;
    for(let k=1;k<9;k++)for(const s of [-1,1]){
      const dir=Math.atan2(a-x,b-z);
-     const anchor=[x+(a-x)*k/9+s*4.7*Math.cos(dir),0,z+(b-z)*k/9-s*4.7*Math.sin(dir)];
+     const anchor=[x+(a-x)*k/9+s*(sc.width+1)*Math.cos(dir),0,z+(b-z)*k/9-s*(sc.width+1)*Math.sin(dir)];
      put(lantern,alloy,0x17765e,anchor,.83);
      put(orb,glow,0x97ffbd,[anchor[0],1.26,anchor[2]],.2);
    }
@@ -302,7 +306,17 @@ export function buildWorld(run,water){
    const c={jump:0xffbd49,boost:0x80fbe4,cool:0x78cfff,gem:0xf58abe}[r.kind];
    const {i,side}=r,a=frames[i].dir;
    const slope=Math.atan2(frames[i+1].y-frames[i-1].y,49);
-   put(cards,wake,c,point(i,side,.49),[7.7,9,1],a,0,Math.PI/2-slope);
+   if(r.kind==='gem')continue;
+   if(r.kind==='jump'){
+     for(const sideSign of [-1,1])for(let k=0;k<3;k++){
+       put(silk,enamel,c,point(i,side+sideSign*2.5,.7+k*.43,k*1.36-1.4),[1.1,.5,1],a,.3*sideSign);
+     }
+   }
+   const lanes=r.kind==='boost'?3:r.kind==='jump'?2:1;
+   for(let j=0;j<lanes;j++){
+     const d=side+(j-(lanes-1)/2)*2.35;
+     put(cards,wake,c,point(i,d,.49),[7.7/lanes,9,1],a,0,Math.PI/2-slope);
+   }
    for(const s of [-1,1]){
      const d=side+s*4.1;
      put(lantern,alloy,0x243849,point(i,d),1.25);
@@ -310,13 +324,8 @@ export function buildWorld(run,water){
      put(pole,alloy,golden,point(i,d,1.45),[.46,.13,.46]);
      put(silk,enamel,c,point(i,d,2.35),[1.46,.67,1],a+(s<0?Math.PI:0),.32);
    }
-   if(r.kind==='gem'){
-     put(gem,alloy,0xae4483,point(i,side,2.05),[.78,1.32,.78],a);
-     put(gem,glow,0xffd5ec,point(i,side,2.28),[.48,.76,.82],a);
-     for(const s of [-1,1])for(let n=0;n<3;n++)
-       put(silk,alloy,n===1?0xfff4da:golden,point(i,side+s*.4,2.4-n*.34),[1.82-n*.32,.54,1],a+(s<0?Math.PI:0),.55-n*.23);
-   }
  }
+ const lakeScene=lake?buildFuji({run,root,put,box,pole,mat,glow,wood,alloy,point,geometries,maps,materials,clearChannel}):null;
  for(const {g,m,cells} of batches.values()){
    const buckets=new Map();
    for(const cell of cells){
@@ -336,15 +345,21 @@ export function buildWorld(run,water){
    const obj=new T.Mesh(g,paints.get(c));obj.position.set(x,y,z);obj.scale.set(w,h,d);obj.rotation.z=roll;
    parent.add(obj);return obj;
  }
- const alertMap=hazardStencil();maps.add(alertMap);
- const safeMap=hazardStencil('#98dcc1');maps.add(safeMap);
- const alert=new T.MeshBasicMaterial({map:alertMap,color:0xffffff,transparent:true,opacity:.82,side:T.DoubleSide,depthWrite:false});
- const safe=new T.MeshBasicMaterial({map:safeMap,color:0xffffff,transparent:true,opacity:.8,side:T.DoubleSide,depthWrite:false});
  const warning=new T.PlaneGeometry(2,2);
+ const foamMat=new T.MeshBasicMaterial({map:foam,transparent:true,opacity:.7,depthWrite:false,side:T.DoubleSide});
+ materials.add(foamMat);
  const objects=run.hazards.map(h=>{
    const base=new T.Group(),body=new T.Group(),r=h.radius-.5;
    base.add(body);root.add(base);base.rotation.y=frames[h.i].dir;
-   const mark=new T.Mesh(warning,alert);mark.scale.set(h.radius*1.8,h.radius*1.5,1);mark.position.y=.055;mark.rotation.x=-Math.PI/2;base.add(mark);
+   h.frame=frames[h.i];
+   const mark=new T.Mesh(warning,foamMat);
+   if(!h.bounds.solid){
+     h.bounds.w=Math.min(3.6,r);
+     h.bounds.depth=2.6;
+     h.bounds.bottom=-.6;
+     h.bounds.top=1.5;
+   }
+   mark.scale.set(h.bounds.w,h.bounds.depth,1);mark.rotation.x=-Math.PI/2;base.add(mark);
    const draw=(...a)=>part(body,...a);
    const type=h.type;
    if(['raft','ship','cart','sail'].includes(type)){
@@ -372,11 +387,11 @@ export function buildWorld(run,water){
      for(const s of [-1,1])draw(pole,light,s*r*.73,1,0,1.27,.32,1.27,Math.PI/2);
    }else if(type==='jet')for(let j=-2;j<=2;j++)draw(cone,lava?0xff5814:0x65ffff,j,2,0,.83,6,.85,-j*.14);
    else draw(type==='ball'?orb:chunk,ice?0xc6ecff:type==='fall'?0xef7130:rock,0,1,0,r,r,r);
-   if (['fall','hammer','reef'].includes(type)) h.surface=rockSurface(body);
+   if(h.bounds.solid)h.surface=rockSurface(body);
    return {base,body,h,mark};
  });
  const obstacleModels={ship:ice?'boat_ship':'yacht',raft:'skiff',sail:'boat_ship',cart:lava?'props/lava_roller':'boat_ship',
-   beast:'props/pet_whale',jelly:'props/pet_whale',duck:'pet_otter',crab:'hazards/hazard_bot',
+   beast:'props/pet_whale',jelly:'props/pet_whale',duck:'props/pet_otter',crab:'hazards/hazard_bot',
    ball:ice?'props/iceberg_small':'props/rock_hazard_a',reef:ice?'props/iceberg_small':'props/sea_eroded_pillar',
    fall:ice?'props/iceberg_large':'props/rock_hazard_b',
    wheel:'props/rotating_obstacle',hammer:lava?'props/lava_roller':'props/rock_hazard_b',
@@ -387,23 +402,43 @@ export function buildWorld(run,water){
  const sharedModels=new Map(),modelTypes=new Map();
  for(const item of objects){const path=obstacleModels[item.h.type];if(path){if(!modelTypes.has(path))modelTypes.set(path,[]);modelTypes.get(path).push(item)}}
  for(const [path,items] of modelTypes){
-   loader.load('/models/'+path+'.glb',({scene})=>{
+   loader.load(raceAsset(path),({scene})=>{
      if(disposed){freeModel(scene);return}
  scene.traverse(o=>{if(o.isMesh){o.castShadow=false;o.receiveShadow=true}});
      const bounds=new T.Box3().setFromObject(scene),center=bounds.getCenter(new T.Vector3()),size=bounds.getSize(new T.Vector3());
+     const surfaces=new Map();
      for(const item of items){
        const h=item.h,model=scene.clone(true);
-       const scale=Math.min((h.bounds.w*2.1)/Math.max(size.x,.01),(h.bounds.depth*2.05)/Math.max(size.z,.01),(h.bounds.top-h.bounds.bottom)/Math.max(size.y,.01));
-       model.position.set(-center.x*scale,(h.bounds.bottom-bounds.min.y)*scale,-center.z*scale);
-       model.scale.setScalar(scale);item.body.add(model);
-       for(const child of item.body.children)if(child!==model)child.visible=false;
-       if(h.surface) h.surface=rockSurface(item.body);
+       const across=size.z>size.x && ['ship','raft','sail','log','bar','beam','gate','roller'].includes(h.type);
+       const width=across?size.z:size.x, depth=across?size.x:size.z;
+       const scale=Math.min(h.bounds.w*2/Math.max(width,.01),Math.max(2*h.bounds.depth,h.bounds.w*1.3)/Math.max(depth,.01),
+         (h.bounds.top-h.bounds.bottom)*1.45/Math.max(size.y,.01));
+       const mount=new T.Group();
+       mount.rotation.y=across?Math.PI/2:0;
+       model.position.set(-center.x,-bounds.min.y,-center.z);
+       mount.scale.setScalar(scale);
+       mount.position.y=Math.max(h.bounds.bottom,-size.y*scale*.21);
+       mount.add(model);
+       for(const child of item.body.children)child.visible=false;
+       item.body.add(mount);
+       if(!h.bounds.solid){
+         mount.position.y=.12;
+         h.bounds.w=Math.min(h.bounds.w,width*scale/2);
+         h.bounds.depth=Math.min(h.bounds.depth,depth*scale/2);
+         item.mark.scale.set(h.bounds.w,h.bounds.depth,1);
+       }
+       if(h.bounds.solid){
+         const key=[scale,across,mount.position.y].join('/');
+         if(!surfaces.has(key))surfaces.set(key,rockSurface(item.body));
+         h.surface=surfaces.get(key);
+         item.mark.scale.set(width*scale*.53,depth*scale*.6,1);
+       }
      }
      sharedModels.set(path,scene);
    },undefined,()=>console.warn('障碍模型加载失败',path));
  }
  root.add(new T.HemisphereLight(0xfdf6e4,0x759fb0,.9));
- const chunks=root.children.filter(m=>m.isInstancedMesh);
+ const chunks=root.children.filter(m=>m.isInstancedMesh && m.frustumCulled);
  let disposed=false;
  function pool(proto,list,isTree){
    if(!list.length||!proto||disposed)return;
@@ -427,7 +462,7 @@ export function buildWorld(run,water){
  if(trees.length)loadPineVariants().then(v=>{if(v?.length)pool(v[0],trees,true)});
  loadBoulderVariant().then(v=>pool(v,stones,false));
  const models={
-   canyon:['props/fantasy_island','canyon/arch'],lake:['yacht','lighthouse'],
+   canyon:['props/fantasy_island','canyon/arch'],lake:['yacht','lighthouse','props/skytower_sakura_shrine','props/skytower_sakura_festival'],
    ocean:['canyon/cliff','props/sea_eroded_pillar'],palace:['coral_palace','shipwreck','generated/generated-02'],
    tide:['props/iceberg_large','props/iceberg_small','generated/generated-04','generated/generated-01'],
    magma:['props/volcano_cone','magma/volcanic_pillar','generated/generated-03']
@@ -451,7 +486,7 @@ export function buildWorld(run,water){
    scene.position.sub(new T.Vector3(center.x,bounds.min.y,center.z));
    holder.scale.setScalar(span/Math.max(size.x,size.y,size.z,.1));
    for(let k=0;k<(supplied ? 1 : 5);k++){
-     let i=3+j*19+40*k;
+     let i=lake&&supplied?(j===2?158:187):3+j*19+40*k;
      if(supplied){
        const first = i;
        while(clear(i) && i < Math.min(frames.length - 1, first + 20)) i++;
@@ -473,23 +508,24 @@ export function buildWorld(run,water){
  return {
    update(t,i,lap){
      const p=frames[i]||frames[0];
+     lakeScene?.update(t,i,p);
+     const low=track.opts?.raceQuality?.()==='low';
      for(const m of chunks){
        const {center,radius}=m.boundingSphere;
-       m.visible=Math.hypot(center.x-p.x,center.z-p.z)<radius+(m.userData.borrowed?165:radius>130?1050:340);
+       m.visible=Math.hypot(center.x-p.x,center.z-p.z)<radius+(m.userData.borrowed?(low?115:165):radius>130?1050:low?205:340);
      }
      for(const m of landmarks)m.visible=Math.hypot(m.position.x-p.x,m.position.z-p.z)<320;
      for(const {base,body,h,mark} of objects){
-       base.visible=Math.hypot(p.x-frames[h.i].x,p.z-frames[h.i].z)<390;
+       base.visible=Math.hypot(p.x-frames[h.i].x,p.z-frames[h.i].z)<(low?180:320);
        if(!base.visible)continue;
-       const {side,lift,open,a}=obstacle(h,t);
+       const {side,lift,open,a,roll,waterline=0}=obstacle(h,t);
        base.position.set(...point(h.i,side));
-       body.position.y=h.surface?lift:lift+.14*Math.sin(t*3+h.i);
-       if(['wheel','wind','vortex'].includes(h.type)){
-         body.position.y+=2;body.rotation.z=a;
-         if(h.type==='vortex')body.rotation.x=Math.PI/2;
-       }
-       if(h.type==='ball')body.rotation.x=a;
-       mark.material=open?safe:alert;
+       body.position.y=lift;
+       if(!h.bounds.solid)body.visible=!open;
+       body.rotation.z=roll||0;
+       if(h.type==='wind'||h.type==='vortex')body.rotation.y=a;
+       mark.visible=!open;
+       mark.position.y=waterline+.12;
      }
    },
    dispose(){
@@ -503,7 +539,7 @@ export function buildWorld(run,water){
        if(o.material&&o.material!==water)materials.add(o.material);
        if(o.isInstancedMesh)o.dispose();
      });
-     for(const resource of new Set([...materials,...geometries,...maps,cards,foliage,moss,wood,bark,mat,glow,terrain,alert,safe,warning,rail,gem,orb,chunk,ring,box,peak,pole,cone,lantern,silk]))resource.dispose();
+     for(const resource of new Set([...materials,...geometries,...maps,cards,foliage,moss,wood,bark,mat,glow,terrain,warning,rail,gem,orb,chunk,ring,box,peak,pole,cone,lantern,silk]))resource.dispose();
    }
  };
 }

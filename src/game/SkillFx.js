@@ -48,6 +48,17 @@ const TEX = {
   spark: '/effects/Basic/Texture/Particle01.png',
 };
 
+function combatTexture(visual) {
+  switch (visual) {
+    case 'ice': return 'snow';
+    case 'water': return 'spray';
+    case 'blood': return 'mist';
+    case 'thunder': return 'fork';
+    case 'holy': return 'glint';
+    default: return 'flame';
+  }
+}
+
 const PALETTE = {
   fire: { color: 0xff8a33, tint: 0xffd08a, size: 3.2, speed: 20 },
   ice: { color: 0x9fe8ff, tint: 0xffffff, size: 2.6, speed: 13 },
@@ -64,7 +75,8 @@ const PALETTE = {
  * 只负责画面表现，不参与任何命中判定。
  */
 export class SkillFx {
-  constructor(scene) {
+  constructor(scene, { combat = false } = {}) {
+    this.combat = combat;
     this.scene = scene;
     this.loader = new THREE.TextureLoader();
     this.tex = {};
@@ -73,6 +85,18 @@ export class SkillFx {
     }
     // 雪花用六角雪片贴图：喷出去是一粒一粒的雪，不再是 Cloud01 那种糊成一片的雾
     this.tex.snow = getFlakeSprite();
+    if (combat) {
+      for (const name of ['pyre','rime','glint','spray','trail','flare','plume','veil','fault']) this.tex[name] = astralMap(name);
+      const art = '/effects/EffectMaterials/Textures/';
+      this.tex.fork = this.loader.load(art + 'tx_lightning06_128x256.png');
+      this.tex.mist = this.loader.load(art + 'tx_smoke02_256.png');
+      this.tex.shear = this.loader.load(art + 'tx_trail03_256.png');
+      this.tex.fissure = this.loader.load(art + 'tx_crack02_256.png');
+      this.tex.cinder = this.loader.load(art + 'tx_crack01_256.png');
+      this.tex.spark = this.tex.glint;
+      this.tex.flame = this.tex.pyre;
+      this.tex.cloud = this.tex.mist;
+    }
     this.particles = [];
     this.streams = [];
     this.charges = [];
@@ -127,6 +151,10 @@ export class SkillFx {
   hitShape(kind, { x, y = 1.25, z, color = 0xffd28a, scale = 1 } = {}) {
     if (this.shapes.length >= this.maxShapes) return;
     const k = String(kind || 'star');
+    if (this.combat) {
+      this.impact(k === 'shatter' ? 'ice' : k === 'slash' ? 'thunder' : 'holy', x, y, z, scale * 1.9);
+      return;
+    }
     if (k === 'slash') {
       const geo = new THREE.TorusGeometry(1, 0.075, 5, 20, Math.PI * 1.12);
       const mat = new THREE.MeshBasicMaterial({
@@ -201,7 +229,7 @@ export class SkillFx {
   }
 
   /** D1 命中残留：按 token 留一圈短促元素残迹（元素色，低量；ring 不做常驻）。 */
-  residue(token, { x, z, scale = 1, color = null } = {}) {
+  residueToken(token, { x, z, scale = 1, color = null } = {}) {
     const map = {
       shadowMist: { visual: 'blood', count: 7, up: 2.2, radius: 0.55 },
       frostMist: { visual: 'ice', count: 9, up: 2.6, radius: 0.6 },
@@ -224,7 +252,7 @@ export class SkillFx {
       opacity,
       depthWrite: false,
       // 雪片走普通混合：加法混合会把白雪花叠成一团发光雾，反而更像“雾”
-      blending: kind === 'snow' ? THREE.NormalBlending : THREE.AdditiveBlending,
+      blending: ['snow', 'mist', 'flame', 'rime'].includes(kind) && (this.combat || kind === 'snow') ? THREE.NormalBlending : THREE.AdditiveBlending,
     });
     const sprite = new THREE.Sprite(mat);
     sprite.scale.setScalar(size);
@@ -246,12 +274,12 @@ export class SkillFx {
     this.streams.push({
       visual, x, y, z, dx, dz,
       half: (angle * Math.PI) / 180 / 2,
-      range, t: 0, duration, rate: icy ? 320 : 150, acc: 0,
+      range, t: 0, duration, rate: this.combat ? (icy ? 145 : 74) : icy ? 320 : 150, acc: 0,
       color: icy ? 0xeaf8ff : p.color, size: icy ? 0.34 : p.size, speed,
       // 雪片要“一粒一粒”落下去，不能像云一样越吹越大
       grow: icy ? 0.08 : 2.4,
       life: Math.min(0.95, Math.max(0.42, range / Math.max(1, speed) * 1.55)),
-      tex: icy ? 'snow' : 'flame',
+      tex: this.combat ? combatTexture(visual) : icy ? 'snow' : 'flame',
     });
   }
 
@@ -270,7 +298,7 @@ export class SkillFx {
       const a = Math.random() * Math.PI * 2;
       const sp = spread * (0.5 + Math.random());
       this.#push({
-        tex: 'spark', color, size: 1.1 + Math.random() * 0.9,
+        tex: 'spark', color, size: (this.combat ? .55 : 1) * (1.1 + Math.random() * .9),
         x, y, z,
         vx: Math.sin(a) * sp, vy: up * (0.5 + Math.random()), vz: Math.cos(a) * sp,
         life: 0.28 + Math.random() * 0.22, t: 0,
@@ -278,11 +306,16 @@ export class SkillFx {
     }
   }
 
-  /** 一圈向外扩散的粒子 + 贴水冲击环（光环是技能落点/范围的主要可视反馈）
+  /** 扩散粒子。怪物和海克斯的命中闪光与地面预警分开。
    *  color：可选覆盖色，变身演出用它强制上元素色（冰/雷的默认白会把演出洗白） */
   ringBurst(visual, { x, z, radius = 16, count = 48, up = 6, ring = true, color = null }) {
     const p = PALETTE[visual] || PALETTE.water;
     const icy = visual === 'ice';
+    if (this.combat) {
+      if (ring) this.impact(visual, x, 1.35, z, Math.min(6, radius * .55));
+      count = Math.min(count, 24);
+      ring = false;
+    }
     // 贴水冲击环：标出这一下打在哪里、范围多大。
     // 之前把光环一起去掉后，远距离技能只剩几粒火星，玩家根本看不出被什么打到。
     if (ring) {
@@ -305,10 +338,10 @@ export class SkillFx {
       const sp = p.speed * (0.55 + Math.random() * 0.6);
       this.#push({
         // 冰系爆点也用雪片，不然一圈 Cloud01 又是一团雾
-        tex: icy ? 'snow' : visual === 'fire' ? 'flame' : 'splash',
+        tex: icy ? 'snow' : this.combat ? (i % 4 ? 'spark' : combatTexture(visual)) : visual === 'fire' ? 'flame' : 'splash',
         color: color ?? (icy ? 0xeaf8ff : p.tint),
         size: icy ? 0.55 + Math.random() * 0.35 : p.size * (0.6 + Math.random() * 0.7),
-        grow: icy ? 0.1 : 1.6,
+        grow: icy ? 0.1 : this.combat ? -.35 : 1.6,
         x: x + Math.sin(a) * Math.min(2.5, radius * 0.15),
         y: 0.9 + Math.random() * 1.2,
         z: z + Math.cos(a) * Math.min(2.5, radius * 0.15),
@@ -320,14 +353,16 @@ export class SkillFx {
 
   /** 落雷：竖直闪电贴图 + 折线电弧 + 地面闪光 */
   bolt({ x, z, height = 26, color = 0xbfd4ff }) {
-    const sprite = this.#sprite('thunder', color, 9, 0.95);
+    if (this.combat && this.flashes.length >= 64) return;
+    const sprite = this.#sprite(this.combat ? 'fork' : 'thunder', color, 9, 0.95);
     sprite.position.set(x, height * 0.5, z);
-    sprite.scale.set(3.2, height, 1);
+    sprite.scale.set(this.combat ? height * .44 : 3.2, height, 1);
     this.scene.add(sprite);
     this.flashes.push({ mesh: sprite, t: 0, life: 0.3, mode: 'fade', base: 0.95 });
 
-    // 折线电弧：两三条分叉，短促闪烁
-    for (let b = 0; b < 2; b++) {
+    // The textured forks replace hard, straight line segments in PvE.
+    if (this.combat) this.impact('thunder', x, 1.4, z, 3.4);
+    for (let b = 0; !this.combat && b < 2; b++) {
       const pts = [];
       let px = x + (Math.random() - 0.5) * 2;
       let pz = z + (Math.random() - 0.5) * 2;
@@ -352,7 +387,7 @@ export class SkillFx {
       const a = Math.random() * Math.PI * 2;
       const sp = 6 + Math.random() * 12;
       this.#push({
-        tex: 'spark', color, size: 1.8 + Math.random(),
+        tex: 'spark', color, size: this.combat ? .35 + Math.random() * .45 : 1.8 + Math.random(),
         x, y: 1.2, z,
         vx: Math.sin(a) * sp, vy: 4 + Math.random() * 9, vz: Math.cos(a) * sp,
         life: 0.35 + Math.random() * 0.25, t: 0,
@@ -382,6 +417,10 @@ export class SkillFx {
    */
   vortex(visual, { x, z, radius = 40, height = 10, duration = 2.6, rate = 170 }) {
     const p = PALETTE[visual] || PALETTE.blood;
+    if (this.combat) {
+      this.vortices.push({ visual, x, z, radius, height, duration, t: 0, acc: 0, rate: Math.min(rate, 95), ring: null });
+      return;
+    }
     const ring = runeBand(
       bandGeometry(Math.max(0.6, radius * 0.9), Math.max(1, radius), 96),
       new THREE.MeshBasicMaterial({
@@ -402,34 +441,124 @@ export class SkillFx {
    *  color：可选覆盖色（变身演出的主题色；默认按元素 tint） */
   pillar(visual, { x, z, radius = 6, height = 22, duration = 1.1, color = null }) {
     const p = PALETTE[visual] || PALETTE.water;
-    const geo = new THREE.CylinderGeometry(radius * 0.45, radius * 0.85, height, 18, 1, true);
-    geo.translate(0, height / 2, 0);
-    const mat = new THREE.MeshBasicMaterial({
-      color: color ?? p.tint, transparent: true, opacity: 0.82,
-      side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x, 0.25, z);
-    mesh.frustumCulled = false;
-    this.scene.add(mesh);
-    this.pillars.push({ mesh, mat, t: 0, life: duration });
-    for (let i = 0; i < 56; i++) {
+    const art = { fire: 'pyre', water: 'spray', thunder: 'fork', ice: 'rime', holy: 'flare', blood: 'mist' };
+    const texture = art[visual] || 'spray';
+    const tint = color ?? (visual === 'fire' ? 0xffffff : p.color);
+    // Uneven tongues break up the wave front. Anchor each plume at the waterline.
+    for (let i = -1; i <= 1; i++) {
+      const h = height * (i ? .44 + Math.random() * .36 : .84 + Math.random() * .22);
+      const mesh = this.#sprite(texture, visual === 'fire' && i ? 0xff9b53 : tint, 1, 0);
+      mesh.center.y = 0;
+      mesh.position.set(x + i * radius * .56, .15, z + (Math.random() - .5) * radius);
+      mesh.material.rotation = -i * .23;
+      mesh.material.blending = visual === 'fire' || visual === 'ice' ? THREE.NormalBlending : THREE.AdditiveBlending;
+      this.scene.add(mesh);
+      this.pillars.push({ mesh, mat: mesh.material, t: 0, life: duration * (i ? .78 : 1),
+        width: radius * (i ? 1.2 : 1.8), height: h, lean: -i * .23 + (Math.random() - .5) * .32, phase: Math.random() * 6 });
+    }
+    for (let i = 0; i < 12; i++) {
       const a = Math.random() * Math.PI * 2;
-      const r = Math.sqrt(Math.random()) * radius * 0.85;
+      const r = Math.random() * radius;
       this.#push({
-        tex: 'splash', color: i % 3 === 0 ? 0xffffff : (color ?? p.tint),
-        size: p.size * (0.7 + Math.random() * 0.7),
-        x: x + Math.sin(a) * r, y: 0.6 + Math.random() * height * 0.65, z: z + Math.cos(a) * r,
-        vx: Math.sin(a) * 1.5, vy: 12 + Math.random() * 16, vz: Math.cos(a) * 1.5,
-        life: 0.6 + Math.random() * 0.4, t: 0, grow: 0.8,
+        tex: i < 2 ? 'mist' : visual === 'ice' ? 'snow' : visual === 'water' ? 'spray' : 'spark',
+        color: i < 2 ? p.color : p.tint, opacity: i < 2 ? .36 : .85,
+        size: i < 2 ? radius : .35 + Math.random() * .7,
+        x: x + Math.sin(a) * r, y: .5 + Math.random() * height * .4, z: z + Math.cos(a) * r,
+        vx: Math.sin(a) * 2.5, vy: height * (.35 + Math.random() * .7), vz: Math.cos(a) * 2.5,
+        life: duration * (.55 + Math.random() * .48), t: 0, grow: i < 2 ? .7 : -.45,
       });
     }
   }
 
-  /**
-   * 扩散浪：从 (x,z) 向外的圆环波。返回对象里带 radius，
-   * BossMode 用它做"浪经过船时"的逐帧判定（视觉与判定同源）。
-   */
+  impact(visual, x, y, z, size = 2.4) {
+    const pal = PALETTE[visual] || PALETTE.holy;
+    const electric = visual === 'thunder';
+    const art = { fire:'pyre', ice:'rime', water:'spray', blood:'mist', holy:'glint', thunder:'fork' };
+    const layers = electric ? 4 : 2;
+    if (this.flashes.length + layers > 64) return;
+    for (let i = 0; i < layers; i++) {
+      const tex = i === 0 ? 'glint' : art[visual] || 'glint';
+      const mesh = this.#sprite(tex, i === 0 ? pal.tint : visual === 'fire' ? 0xffffff : pal.color, size, .9);
+      mesh.position.set(x, y, z);
+      mesh.scale.set(size * (i ? 1.25 : 2), size * (i ? 1.8 : .38), 1);
+      mesh.material.rotation = i ? i * 1.08 + Math.random() * .4 : -.13;
+      if (electric && i) mesh.material.color.setHex(i === 2 ? 0xc182ff : 0x80b8ff);
+      this.scene.add(mesh);
+      this.flashes.push({mesh, t:0, life:i ? .31 : .18, mode:'fade', base:.9});
+    }
+  }
+
+  // Curved blade strokes. Each edge tapers to a point and banks through
+  // the swing. The return stroke can travel in the opposite direction.
+  slash(visual, { x, y, z, heading, angle, range, reverse = false, delay = 0 }) {
+    if (!this.combat || this.flashes.length > 60) return;
+    const pal = PALETTE[visual] || PALETTE.fire;
+    const arc = THREE.MathUtils.degToRad(angle);
+    const sign = reverse ? -1 : 1;
+    for (let layer = 0; layer < 2; layer++) {
+      const pos = [], uv = [], indices = [];
+      for (let i = 0; i <= 32; i++) {
+        const u = i / 32;
+        const a = (u - .5) * arc;
+        const taper = Math.sin(Math.PI * u);
+        for (const edge of [-1, 1]) {
+          const width = edge * taper * (layer ? .055 : .24);
+          const r = range * (.79 + width + layer * .17);
+          pos.push(Math.sin(a) * r, sign * (u - .5 + width) * Math.min(y * 1.25, 6), Math.cos(a) * r);
+          uv.push(u, (edge + 1) / 2);
+        }
+        const j = i * 2;
+        if (i) indices.push(j-2,j-1,j, j,j-1,j+1);
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.setIndex(indices);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+        map: this.tex.shear, color: layer ? pal.tint : pal.color,
+        transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending, toneMapped: false, forceSinglePass: true,
+      }));
+      mesh.position.set(x, y, z);
+      this.scene.add(mesh);
+      this.flashes.push({ mesh, t: -delay, life: .48, mode: 'slash', heading, sign, arc });
+    }
+  }
+
+  fracture(visual, x, z, radius) {
+    if (!this.combat || this.flashes.length >= 64) return;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(radius * 2, radius * 2),
+      new THREE.MeshBasicMaterial({
+        map: visual === 'fire' ? this.tex.cinder : this.tex.fissure,
+        color: visual === 'fire' ? 0xffffff : PALETTE[visual].color,
+        transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+      }));
+    mesh.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI);
+    mesh.position.set(x, .48, z);
+    mesh.scale.setScalar(.15);
+    this.scene.add(mesh);
+    this.flashes.push({ mesh, t: 0, life: .78, mode: 'fracture' });
+  }
+
+  // Only spawn in the final fraction of the countdown, even for multi-wave rain.
+  falling(visual, x, z, remaining) {
+    if (!this.combat || this.flashes.length >= 64) return;
+    const blade = visual === 'blood';
+    const mesh = this.#sprite(blade ? 'plume' : 'pyre', blade ? 0xff759a : 0xffbc68, 1, .92);
+    mesh.center.y = 0;
+    mesh.position.set(x + (blade ? 0 : 6), 24, z);
+    mesh.scale.set(blade ? 3 : 3.6, blade ? 14 : 7, 1);
+    this.scene.add(mesh);
+    this.flashes.push({ mesh, t: 0, life: remaining, mode: 'fall', x, drift: blade ? 0 : 6 });
+  }
+
+  mistTrail(pos, y, dir) {
+    this.#push({tex:'mist', color:0x7aabff, size:1.7, opacity:.48,
+      x:pos.x, y:y+.86, z:pos.z, vx:-dir.x*2, vy:.6, vz:-dir.z*2, life:.24, grow:.5, t:0});
+    this.#push({tex:'glint', color:0xa4edff, size:.54, x:pos.x, y:y+.62, z:pos.z,
+      vx:-dir.x*4, vy:1.4, vz:-dir.z*4, life:.19, grow:-.8, t:0});
+  }
+
   shockwave(visual, { x, z, speed = 24, maxRadius = 92, band = false }) {
     const p = PALETTE[visual] || PALETTE.water;
     const ring = runeBand(
@@ -491,13 +620,15 @@ export class SkillFx {
   }
 
   /** 残影：瞬移起点留下的暗色雾团（不是新模型，避免 clone 骨骼动画的开销） */
-  residue(visual, { x, z, height = 8, count = 34 }) {
+  residue(visual, options) {
+    if (!PALETTE[visual]) return this.residueToken(visual, options);
+    const { x, z, height = 8, count = 34 } = options;
     const p = PALETTE[visual] || PALETTE.blood;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
       const r = Math.random() * 3.2;
       this.#push({
-        tex: 'flame', color: i % 4 === 0 ? p.tint : p.color,
+        tex: this.combat ? combatTexture(visual) : 'flame', color: i % 4 === 0 ? p.tint : p.color,
         size: 2.2 + Math.random() * 2.4,
         x: x + Math.sin(a) * r, y: 0.8 + Math.random() * height, z: z + Math.cos(a) * r,
         vx: Math.sin(a) * 1.2, vy: 1.5 + Math.random() * 3, vz: Math.cos(a) * 1.2,
@@ -511,6 +642,7 @@ export class SkillFx {
   }
 
   #push(p) {
+    if (this.combat && this.particles.length >= 300) return;
     const sprite = this.#sprite(p.tex, p.color, p.size);
     sprite.position.set(p.x, p.y, p.z);
     this.scene.add(sprite);
@@ -555,7 +687,7 @@ export class SkillFx {
       c.t += dt;
       c.acc += c.rate * dt;
       const pal = PALETTE[c.visual] || PALETTE.fire;
-      const tex = c.visual === 'ice' ? 'snow'
+      const tex = this.combat ? combatTexture(c.visual) : c.visual === 'ice' ? 'snow'
         : c.visual === 'thunder' ? 'spark'
         : c.visual === 'water' ? 'splash' : 'flame';
       while (c.acc >= 1) {
@@ -586,7 +718,7 @@ export class SkillFx {
       v.t += dt;
       v.acc += (v.rate || 160) * dt;
       const pal = PALETTE[v.visual] || PALETTE.blood;
-      const tex = v.visual === 'ice' ? 'snow' : v.visual === 'water' ? 'splash' : 'flame';
+      const tex = this.combat ? combatTexture(v.visual) : v.visual === 'ice' ? 'snow' : v.visual === 'water' ? 'splash' : 'flame';
       while (v.acc >= 1) {
         v.acc -= 1;
         const a = Math.random() * Math.PI * 2;
@@ -594,7 +726,7 @@ export class SkillFx {
         const px = v.x + Math.sin(a) * r;
         const pz = v.z + Math.cos(a) * r;
         const py = 0.6 + Math.random() * v.height;
-        const inward = 16 + Math.random() * 10;
+        const inward = this.combat ? r * 1.55 : 16 + Math.random() * 10;
         const spin = 9 + Math.random() * 6;
         this.#push({
           tex,
@@ -625,18 +757,19 @@ export class SkillFx {
       }
     }
 
-    // 水柱：快速拔高，然后整根淡出
+    // 错开各层的上升、摆动与淡出，近镜头减弱遮挡。
     for (let i = this.pillars.length - 1; i >= 0; i--) {
       const p = this.pillars[i];
       p.t += dt;
       const k = Math.min(1, p.t / p.life);
-      p.mesh.scale.y = 0.22 + Math.min(1, p.t / 0.16) * 0.78;
-      p.mesh.scale.x = 1 - k * 0.25;
-      p.mesh.scale.z = 1 - k * 0.25;
-      p.mat.opacity = 0.82 * (1 - k) * (k < 0.25 ? k / 0.25 : 1);
+      const rise = Math.min(1, k * 5);
+      const sway = Math.sin(p.phase + k * 9);
+      p.mesh.scale.set(p.width * (1 + .12 * sway), p.height * (.18 + rise * .82) * (1 - .22 * k), 1);
+      p.mat.rotation = p.lean + sway * .09;
+      const distance = camera ? camera.position.distanceTo(p.mesh.position) : Infinity;
+      p.mat.opacity = .86 * Math.min(1, k * 9) * (1 - k * k) * Math.min(1, distance / 6);
       if (p.t >= p.life) {
         this.scene.remove(p.mesh);
-        p.mesh.geometry.dispose();
         p.mat.dispose();
         this.pillars.splice(i, 1);
       }
@@ -661,7 +794,7 @@ export class SkillFx {
           const a = Math.random() * Math.PI * 2;
           const r = w.radius + (Math.random() - 0.5) * 2.5;
           this.#push({
-            tex: 'splash', color: n % 3 === 0 ? 0xffffff : pal.tint,
+            tex: this.combat ? combatTexture(w.visual) : 'splash', color: n % 3 === 0 ? 0xffffff : pal.tint,
             size: pal.size * (0.7 + Math.random() * 0.6),
             x: w.x + Math.sin(a) * r, y: 0.7, z: w.z + Math.cos(a) * r,
             vx: Math.sin(a) * 7, vy: 6 + Math.random() * 9, vz: Math.cos(a) * 7,
@@ -760,7 +893,8 @@ export class SkillFx {
         if (d < 4.5) scale *= Math.max(0.22, d / 4.5);
       }
       p.sprite.scale.setScalar(scale);
-      p.sprite.material.opacity = 1 - k;
+      const fade = camera && this.combat ? Math.min(1, p.sprite.position.distanceTo(camera.position) / 4) : 1;
+      p.sprite.material.opacity = (p.opacity ?? 1) * (1 - k) * fade;
     }
 
     // 闪光/光环
@@ -768,7 +902,19 @@ export class SkillFx {
       const f = this.flashes[i];
       f.t += dt;
       const k = Math.min(1, f.t / f.life);
-      if (f.mode === 'ring') {
+      if (f.t < 0) continue;
+      if (f.mode === 'slash') {
+        const sweep = 1 - (1 - k) ** 3;
+        f.mesh.rotation.y = f.heading + f.sign * (sweep - .75) * f.arc * .31;
+        f.mesh.scale.setScalar(.48 + sweep * .52);
+        f.mesh.material.opacity = Math.min(1, k * 9) * (1 - k * k);
+      } else if (f.mode === 'fracture') {
+        f.mesh.scale.setScalar(Math.min(1, .15 + k * 5));
+        f.mesh.material.opacity = .88 * (1 - k);
+      } else if (f.mode === 'fall') {
+        f.mesh.position.y = .45 + 24 * (1 - k * k);
+        f.mesh.position.x = f.x + f.drift * (1 - k * k);
+      } else if (f.mode === 'ring') {
         f.mesh.scale.setScalar(1 + k * 0.25);
         f.mesh.material.opacity = (f.base ?? 0.7) * (1 - k);
       } else {
@@ -777,7 +923,7 @@ export class SkillFx {
       if (k >= 1) {
         this.scene.remove(f.mesh);
         f.mesh.material?.dispose();
-        f.mesh.geometry?.dispose();
+        if (!f.mesh.isSprite) f.mesh.geometry?.dispose();
         this.flashes.splice(i, 1);
       }
     }
@@ -805,7 +951,7 @@ export class SkillFx {
     for (const f of this.flashes) {
       this.scene.remove(f.mesh);
       f.mesh.material?.dispose();
-      f.mesh.geometry?.dispose();
+      if (!f.mesh.isSprite) f.mesh.geometry?.dispose();
     }
     for (const b of this.bolts) {
       this.scene.remove(b.line);
@@ -820,7 +966,6 @@ export class SkillFx {
     }
     for (const p of this.pillars) {
       this.scene.remove(p.mesh);
-      p.mesh.geometry.dispose();
       p.mat.dispose();
     }
     for (const w of this.waves) {
@@ -858,3 +1003,4 @@ export class SkillFx {
     this.shapes = [];
   }
 }
+

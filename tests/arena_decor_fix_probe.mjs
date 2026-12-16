@@ -103,33 +103,33 @@ try {
   await waitFor(`(function(){let n=0;for(const h of window.__game.track.group.children){if(h.userData.__arenaDecor==='ice')n++;}return n>=3;})()`, 30000, '冰丘散布完成');
   await wait(1200);
 
-  // ---------- ① 圆顶冰丘：数量 / 左右匀称 / 不在中路 / 半球白色半透明 ----------
+  // ---------- ① 圆顶冰丘：数量 / 左右匀称 / 不在中路 / 雪顶冰丘 GLB（缺资源时程序化兜底） ----------
   const ice = JSON.parse(await ev(`(function(){
     const g=window.__game, tr=g.track;
     const list=[];
     for(const h of tr.group.children){ if(h.userData.__arenaDecor!=='ice') continue;
+      const meshes=[]; h.traverse(o=>{ if(o.isMesh) meshes.push(o); });
       const m=h.children.find(c=>c.isMesh);
       const par=m?.geometry?.parameters||{};
+      const isProc=!!m?.geometry?.type?.includes('Sphere') && par.thetaLength>1.5 && par.thetaLength<1.8;
+      const isGlb=meshes.some(o=>o.material&&o.material.map);
       list.push({
         x:+h.position.x.toFixed(1), z:+h.position.z.toFixed(1), y:+h.position.y.toFixed(2),
-        dome:!!m?.geometry?.type?.includes('Sphere') && par.thetaLength>1.5 && par.thetaLength<1.8,
-        flat: +(m?.scale?.y||0).toFixed(2) < 1,
-        white: m?.material?.color?.getHex()===0xeaf4ff,
-        transparent: !!m?.material?.transparent && m.material.opacity<1,
+        dome: isGlb || (isProc && +(m?.scale?.y||0).toFixed(2) < 1),
       });
     }
     const inLane=list.filter(p=>Math.abs(p.x)<11.5).length;
     const radii=list.map(p=>Math.hypot(p.x,p.z));
     return JSON.stringify({count:list.length,inLane,left:list.filter(p=>p.x<0).length,right:list.filter(p=>p.x>0).length,
       maxR:+Math.max(0,...radii).toFixed(1), radius:tr.radius,
-      dome:list.every(p=>p.dome&&p.flat&&p.white&&p.transparent)});
+      dome:list.every(p=>p.dome)});
   })()`));
   console.log('① 圆顶冰丘：', JSON.stringify(ice));
   ok(ice.count === 4, '左右各 2 块圆顶冰丘');
   ok(ice.left === 2 && ice.right === 2, '左右数量匀称');
   ok(ice.inLane === 0, '不挡石板路/中路（|x|≥11.5）');
   ok(ice.maxR <= ice.radius, '全在岛面内');
-  ok(ice.dome, '白色半透明压扁上半球（非整块冰山 GLB）');
+  ok(ice.dome, '雪顶冰丘（arena_ice_dome.glb，缺资源退回程序化半球）');
 
   // ---------- ② 海草：120 株 / 深蓝 / 阴影 ----------
   const kelp = JSON.parse(await ev(`(function(){

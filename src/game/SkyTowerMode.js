@@ -127,6 +127,7 @@ export class SkyTowerMode {
 
     // 场景归本类；场地物理用 Game 创建的那一份（Game 每帧调 track.constrain 驱动边界/上楼）
     this.scenery = new SkyTowerScenery(this.scene, {
+      realSky: opts.realSky,
       weather: weatherForLayer(0, this.baseWeatherId),
     });
     this.arena = opts.arena;

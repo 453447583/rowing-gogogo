@@ -79,9 +79,10 @@ export class CameraRig {
     // 和云端爬升（63m）上会让镜头卡在崖顶，艇已经滑到几十米外变成一个小点 ——
     // 用户反馈"瀑布上的镜头根本看不见"就是这个。落差超过 4m 时把跟随速率提到 12/s，
     // 正常巡航仍是原来的平滑度，只有真出现大落差时才"咬住"。
-    const dyBoat = boat.pos.y - this.heightSmooth;
-    const heightRate = Math.abs(dyBoat) > 4 || Math.abs(boat.riverPitch || 0) > .1 ? 12 : 2.2;
-    this.heightSmooth = THREE.MathUtils.lerp(this.heightSmooth, boat.pos.y, 1 - Math.exp(-heightRate * dt));
+    const followY = boat.pos.y + (boat.airborne ? 0 : (boat.rampLift || 0) * .75);
+    const dyBoat = followY - this.heightSmooth;
+    const heightRate = boat.rampLift > .04 || Math.abs(dyBoat) > 4 || Math.abs(boat.riverPitch || 0) > .1 ? 12 : 2.2;
+    this.heightSmooth = THREE.MathUtils.lerp(this.heightSmooth, followY, 1 - Math.exp(-heightRate * dt));
 
     // 浪峰遮挡：同时采样机位、机位与船的中点、船位三处水面，
     // 取最高点让镜头压在浪尖之上（上抬快、回落慢，避免抖动）

@@ -229,7 +229,7 @@ let soloMapId = 'strait';
 let soloWeatherId = 'day';
 // 挑战模式（challenge）是单人专属：赛道/物理沿用竞速，只是场上有自己的影子。
 // 传给 Game 后会被归一化成 mode='race' + challenge=true（见 Game 构造函数）。
-let soloModeMode = 'race'; // race | item | launch | boss | arena | challenge
+let soloModeMode = 'race'; // race | item | launch | boss | arena | challenge | training
 let soloBossDifficulty = 'normal';
 // 怪物模式分支：classic = 闯关（现有玩法），hex = 海克斯（每关技能顺序随机）
 let soloBossVariant = 'classic';
@@ -1247,6 +1247,7 @@ function startSoloRace(opts = {}) {
   const laps = soloLaps || 3;
   // 挑战模式只跟影子跑：强制单人名次、强制 0 AI（大厅里的 AI 设置对它无效）
   const challenge = soloModeMode === 'challenge';
+  const driftTraining = soloModeMode === 'training';
   // 组队赛制对竞速 / 道具 / 弹射 / 云端天梯 / 大乱斗开放；怪物、挑战不参与
   // 2026-12-10：大乱斗组队开放（2v2 / 3v3），个人赛固定 1v1。
   const towerTeam = soloModeMode === 'skytower' && soloFormat === 'team';
@@ -1255,7 +1256,7 @@ function startSoloRace(opts = {}) {
   // 天梯一层一局，整场只打一次；不能沿用竞速的三局两胜
   const rounds = towerTeam ? 1 : (teamPlayable ? (soloMatchFormat === 'single' ? 1 : 3) : 1);
   // 怪物模式也能带 AI 陪练；组队练习最多 5 个 AI（1 真人 + 5 AI = 3v3）
-  let aiCount = challenge ? 0 : Math.max(0, Math.min(5, soloAi | 0));
+  let aiCount = challenge || driftTraining ? 0 : Math.max(0, Math.min(5, soloAi | 0));
   // 大乱斗：个人赛固定 1v1（1 真人 + 1 AI 敌手）；组队赛用大厅选的 AI 数（1/3/5 → 2v2/3v3）
   if (soloModeMode === 'arena') {
     aiCount = soloFormat === 'team' ? Math.max(1, Math.min(5, aiCount)) : 1;
@@ -1331,7 +1332,8 @@ function startSoloRace(opts = {}) {
     rounds,
     weather: weatherId,
     order,
-    mode: soloModeMode,
+    mode: driftTraining ? 'race' : soloModeMode,
+    driftTraining,
     format: soloMatch.format,
     teamNames: soloMatch.teamNames,
     matchFormat: soloMatch.matchFormat,
@@ -2309,7 +2311,7 @@ function renderLobbyPick() {
         <div class="lp-route"><canvas></canvas></div>
         <div class="lp-detail-head">
           <b>${map.icon || '🏁'} ${map.name}</b>
-          <span>${'★'.repeat(meta.stars)}${'☆'.repeat(3 - meta.stars)} 难度</span>
+          <span>${UI.mapDifficultyLabel(meta.stars)} 难度</span>
         </div>
         <p class="lp-desc">${map.desc || ''}</p>
         <div class="lp-map-meta">
@@ -2418,6 +2420,10 @@ function renderLobbyPick() {
         <span class="lp-boss-text"><b>挑战模式 · 影子对战</b><small>${shadowNote}</small></span>
       </button>
       <p class="lp-note" style="margin:6px 0 2px">单人计时玩法：赛道上会放一辆你在这张图 × 这条船上最快的「影子」，没有 AI 对手，破纪录后影子当场升级。</p>
+      <button class="lp-boss-card${soloModeMode === 'training' ? ' selected' : ''}" data-mode="training" type="button"${soloMode ? '' : ' disabled title="漂移训练只支持单人练习"'}${soloMode ? ' style="margin-top:8px"' : ' style="margin-top:8px;opacity:.5;cursor:not-allowed"'}>
+        <span class="lp-boss-icon">🌊</span>
+        <span class="lp-boss-text"><b>漂移训练 · 技巧教学</b><small>沿用当前赛艇与地图 · 拖漂、双喷、反向喷、落地喷</small></span>
+      </button>
       <div class="lp-divider"><span>独立玩法</span></div>
       <button class="lp-boss-card${bossMode && bossVariant === 'classic' ? ' selected' : ''}" data-mode="boss" type="button"${!canPickMap() ? ' disabled' : ''}>
         ${iconImg('modeMonster', 'lp-boss-art') || '<span class="lp-boss-icon">🐉</span>'}

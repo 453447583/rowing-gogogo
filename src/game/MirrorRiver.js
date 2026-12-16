@@ -65,7 +65,8 @@ export function buildMirrorRiver(track, water){
       const u=first+k/steps,i=Math.floor(u)%n,j=(i+1)%n,t=u%1;
       if(k)dist+=Math.hypot(frame[i].x-frame[(i+n-1)%n].x,frame[i].z-frame[(i+n-1)%n].z)/steps;
       cols.forEach(([side,h],c)=>{
-        const a=point(i,side,h),b=point(j,side,h);
+        const offset=k=>side*((track.map?.widths?.[k]??11)/11);
+        const a=point(i,offset(i),h),b=point(j,offset(j),h);
         const idx=pos.length/3;
         pos.push(...a.map((v,l)=>v+(b[l]-v)*t));
         uv.push((side+h)/8,dist/8);

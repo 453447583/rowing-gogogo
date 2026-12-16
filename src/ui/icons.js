@@ -1,6 +1,6 @@
 // 全量图标表（明亮赛博 Q 版，原 1024² 透明 PNG 已压成 WebP：大图 512 / 小图 256）
 //
-// 22 枚道具图标在 public/icons/items/，其余 67 枚按类别分在 mob_items / weapons /
+// 25 枚道具图标在 public/icons/items/，其余 67 枚按类别分在 mob_items / weapons /
 // modes / weather / maps / boss / mobs / status / ui 下。
 // 用法：
 //   iconImg('modeRace', 'lp-icon')        → '<img class="lp-icon" src="...">'
@@ -142,7 +142,7 @@ export const ICONS = {
   stEvPaint: '/icons/tower/130_st_ev_paint.webp',
 };
 
-/** 22 枚道具图标：按**道具名**索引（ITEM_DEFS / BOSS_ITEM_DEFS 共用一份） */
+/** 25 枚道具图标：按**道具名**索引（ITEM_DEFS / BOSS_ITEM_DEFS 共用一份） */
 export const ITEM_ART = {
   '氮气瓶': '/icons/items/01_nitro.webp',
   '深水炸弹': '/icons/items/02_depth_charge.webp',
@@ -166,6 +166,9 @@ export const ITEM_ART = {
   '剑刃风暴': '/icons/items/20_blade_storm.webp',
   '圣域': '/icons/items/21_sanctuary.webp',
   '护盾墙': '/icons/items/22_shield_wall.webp',
+  '冰封弹': '/icons/items/23_ice_cage.webp',
+  '协同信标': '/icons/items/24_synergy_beacon.webp',
+  '水幕护墙': '/icons/items/25_water_barrier.webp',
   // 怪物模式专属 5 件（23~27）
   '破甲标枪': '/icons/mob_items/23_armor_harpoon.webp',
   '深海鱼叉': '/icons/mob_items/24_deep_harpoon.webp',

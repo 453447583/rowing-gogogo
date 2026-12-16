@@ -18,7 +18,15 @@ export function rockSurface(body) {
     for (let i = 0; i < (index || position).count; i++)
       triangles.push(vertices[index ? index.getX(i) : i]);
   });
-  return { bounds, triangles };
+  // Reject entire mesh blocks before testing individual triangles. GLB index buffers
+  // typically group neighbouring triangles together after meshopt encoding.
+  const blocks=[];
+  for(let start=0;start<triangles.length;start+=192){
+    const box=new Box3(),end=Math.min(start+192,triangles.length);
+    for(let i=start;i<end;i++)box.expandByPoint(triangles[i]);
+    blocks.push({box,start,end});
+  }
+  return { bounds, triangles, blocks };
 }
 
 const axes = [new Vector3(1,0,0), new Vector3(0,1,0), new Vector3(0,0,1)];
@@ -26,15 +34,23 @@ const axes = [new Vector3(1,0,0), new Vector3(0,1,0), new Vector3(0,0,1)];
 // against the moving surface, keeping the same time interval on every axis.
 export function sweepRock(boat, f, surface, old, now) {
   const { bounds, triangles } = surface;
-  if (bounds.max.y + now.lift <= 0 || bounds.min.y + now.lift > boat.pos.y - f.y + .65) return;
+  const waterline = now.waterline || 0;
+  const angle = now.roll || 0;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const top = Math.max(bounds.min.x*sin,bounds.max.x*sin)+Math.max(bounds.min.y*cos,bounds.max.y*cos);
+  const bottom = Math.min(bounds.min.x*sin,bounds.max.x*sin)+Math.min(bounds.min.y*cos,bounds.max.y*cos);
+  if (top + now.lift <= waterline || bottom + now.lift > Math.max(waterline,boat.pos.y-f.y)+.65) return;
   function local(p, state) {
     const x = p.x-f.x, z = p.z-f.z;
-    return new Vector3(x*f.dz-z*f.dx-state.side, Math.max(0,p.y-f.y)+.325-state.lift, x*f.dx+z*f.dz);
+    return new Vector3(x*f.dz-z*f.dx-state.side, Math.max(state.waterline||0,p.y-f.y)+.325-state.lift, x*f.dx+z*f.dz);
   }
   const start = local(boat.prevPos || boat.pos, old), end = local(boat.pos, now);
   const half = new Vector3(1.15,.325,1.15);
   const path = new Box3().expandByPoint(start).expandByPoint(end).expandByVector(half);
-  if (!path.intersectsBox(bounds)) return;
+  if (!angle && !path.intersectsBox(bounds)) return;
+  if(angle && (path.max.z<bounds.min.z||path.min.z>bounds.max.z))return;
+  const rotated=[new Vector3(),new Vector3(),new Vector3()];
+  function rotate(v,k){return rotated[k].set(v.x*cos-v.y*sin,v.x*sin+v.y*cos,v.z)}
   const delta = end.clone().sub(start), edge = new Vector3(), axis = new Vector3();
   let first = Infinity, lo, hi;
   function overlaps(n,a,b,c) {
@@ -46,17 +62,25 @@ export function sweepRock(boat, f, surface, old, now) {
     hi=Math.min(hi,(speed>0?max:min)/speed);
     return lo<=hi;
   }
-  faces: for (let i=0; i<triangles.length; i+=3) {
-    const a=triangles[i], b=triangles[i+1], c=triangles[i+2];
+  for(const block of surface.blocks){
+   if(!angle&&!block.box.intersectsBox(path))continue;
+   faces: for (let i=block.start; i<block.end; i+=3) {
+    const a=angle?rotate(triangles[i],0):triangles[i];
+    const b=angle?rotate(triangles[i+1],1):triangles[i+1];
+    const c=angle?rotate(triangles[i+2],2):triangles[i+2];
+    if(Math.max(a.y,b.y,c.y)+now.lift<=waterline)continue;
+    if(Math.max(a.z,b.z,c.z)<path.min.z||Math.min(a.z,b.z,c.z)>path.max.z)continue;
     lo=0; hi=Math.min(first,1);
     for (const n of axes) if (!overlaps(n,a,b,c)) continue faces;
     if (!overlaps(axis.subVectors(b,a).cross(edge.subVectors(c,a)),a,b,c)) continue;
     for (let j=0; j<3; j++) {
-      edge.subVectors(triangles[i+j],triangles[i+(j+1)%3]);
+      edge.subVectors(j===0?a:j===1?b:c,j===0?b:j===1?c:a);
       for (const n of axes) if (!overlaps(axis.crossVectors(edge,n),a,b,c)) continue faces;
     }
     first=lo;
     if (!first) break;
+  }
+   if(!first)break;
   }
   if (!Number.isFinite(first)) return;
   const p=start.addScaledVector(delta,first);
@@ -117,7 +141,7 @@ export function sweep(boat,f,bounds,old,now,pad=1.15){
   return {nx,nz,x:f.x+lateral*f.dz+along*f.dx,z:f.z-lateral*f.dx+along*f.dz};
 }
 
-export function deflect(boat,hit,f,side){
+export function deflect(boat,hit,f,side,elasticity=.14){
   const {nx,nz,x,z}=hit;
   const dx=boat.pos.x-x,dz=boat.pos.z-z;
   const distance=dx*nx+dz*nz;
@@ -125,7 +149,7 @@ export function deflect(boat,hit,f,side){
   boat.pos.z=z+dz-distance*nz+.012*nz;
   const dot=boat.vel.x*nx+boat.vel.y*nz;
   if(dot<0){
-    boat.vel.x-=dot*1.14*nx;boat.vel.y-=dot*1.14*nz;
+    boat.vel.x-=dot*(1+elasticity)*nx;boat.vel.y-=dot*(1+elasticity)*nz;
     const sign=Math.abs(nx*f.dz-nz*f.dx)>.1?Math.sign(nx*f.dz-nz*f.dx):side<0?1:-1;
     const glide=Math.min(8,-dot*.42)*sign;
     boat.vel.x+=glide*f.dz;boat.vel.y-=glide*f.dx;

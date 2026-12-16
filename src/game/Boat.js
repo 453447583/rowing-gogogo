@@ -530,6 +530,7 @@ export class Boat {
     this.driftCollided = false;  // 碰撞中断的漂移不能获得出弯小喷
     this.prevDriftKey = false;   // 上一帧 Shift 是否按下（检测新按键）
     this.driftDir = 0;           // 漂移方向（-1 左 / +1 右，跟着方向键连续更新）
+    this.driftReversed = false;  // 本次漂移内是否完成反打
     this.wasDrifting = false;    // 上一帧是否漂移（检测出弯瞬间）
     this.driftPhase = 0;
     this.driftCharge = 0;
@@ -2226,10 +2227,33 @@ export class Boat {
     const n = driftBoostCount(held, peak);
     if (n === 0) return 0;
     this.miniBoostQueue = Math.max(this.miniBoostQueue, n);
+    this.miniBoostTotal = n;
+    this.miniBoostFired = 0;
+    this.miniBoostReversed = !!this.driftReversed;
     this.miniBoostGap = 0;
     this.driftBoostCd = DRIFT_TUNING.boostCooldown;
     this.driftPhase = 2;
-    if (this.isLocal) audio.play(n > 1 ? 'drift_boost2' : 'drift_boost');
+    if (this.isLocal) {
+      // Give every hull a readable water jet at release, including boats whose
+      // model has no authored nitro nozzle anchors.
+      if (this.detail && this.splashPool?.length) {
+        const fx = Math.sin(this.heading), fz = Math.cos(this.heading);
+        const sternX = this.pos.x - fx * this.def.hull.length * 0.36;
+        const sternZ = this.pos.z - fz * this.def.hull.length * 0.36;
+        const count = n > 1 ? 18 : 11;
+        for (let i = 0; i < count; i++) {
+          const spread = (Math.random() - 0.5) * (n > 1 ? 1.9 : 1.25);
+          const sideX = Math.cos(this.heading), sideZ = -Math.sin(this.heading);
+          this.#emitDrop(
+            sternX + sideX * spread, sternZ + sideZ * spread,
+            -fx * (7 + Math.random() * 5) + sideX * spread * 1.8,
+            -fz * (7 + Math.random() * 5) + sideZ * spread * 1.8,
+            n > 1 ? 4.8 + Math.random() * 3.2 : 3.6 + Math.random() * 2.8,
+            n > 1 ? 0.95 : 0.78,
+          );
+        }
+      }
+    }
     // 只在"授予"这一刻通知一次：双喷的两次喷是排队连续触发的，
     // 挂到队列里每一喷都报一次会变成"双喷成功 ×2"。
     if (this.onDriftBoost) this.onDriftBoost(n);
@@ -2665,6 +2689,7 @@ export class Boat {
         }
         this.driftChain = 0;
         this.driftCollided = false;
+        this.driftReversed = false;
         this.drifting = true;
         this.driftPhase = 1;
         this.#clearDriftOverlay();
@@ -2686,6 +2711,9 @@ export class Boat {
       if (steerActive) {
         // 方向键决定漂移方向与角度（含符号）：按住就一直漂那一侧。
         // 目标值可以阶跃（反打时直接翻到另一侧），真正防抽的是下面的一阶限速。
+        if (this.driftDir && Math.sign(steerTarget) !== this.driftDir && Math.abs(this.driftAngle) > 0.12) {
+          this.driftReversed = true;
+        }
         this.driftDir = Math.sign(steerTarget);
         this.driftWant = this.driftDir * maxAng
           * (0.70 + 0.30 * Math.min(1, Math.abs(steerTarget)));
@@ -2754,8 +2782,13 @@ export class Boat {
     if (this.miniBoostQueue > 0 && this.miniBoostTimer <= 0) {
       if (this.miniBoostGap <= 0) {
         this.miniBoostQueue--;
+        this.miniBoostFired = (this.miniBoostFired || 0) + 1;
         this.miniBoostTimer = 0.55;
         this.miniBoostGap = 0.75;
+        if (this.isLocal) {
+          // 每次实际喷射各有一次清晰的起音，双喷自然形成两拍反馈。
+          audio.play('drift_boost', { gap: 0, vol: this.miniBoostTotal > 1 ? 0.86 : 0.76 });
+        }
         // 瞬时速度脉冲（沿船头）
         const pfx = Math.sin(this.heading);
         const pfz = Math.cos(this.heading);
@@ -2765,6 +2798,13 @@ export class Boat {
         this.vel.x = pfx * vf0 + pfz * vl0;
         this.vel.y = pfz * vf0 - pfx * vl0;
         this.#splashBurst();
+        // 教学和表现事件跟随每一次真正触发的喷射，避免队列刚入列就误报双喷完成。
+        this.onDriftJet?.({
+          total: this.miniBoostTotal || 1,
+          fired: this.miniBoostFired,
+          reversed: !!this.miniBoostReversed,
+          complete: this.miniBoostFired >= (this.miniBoostTotal || 1),
+        });
       } else {
         this.miniBoostGap -= dt;
       }
@@ -3605,6 +3645,7 @@ export class Boat {
 
   /** 应用波浪浮沉 + 姿态（潜行区平滑下潜/上浮） */
   #applyPose(t, input = null) {
+    const poseDt = THREE.MathUtils.clamp(t - (this.lastPoseT ?? t) || 1 / 60, .001, .08);
     this.lastPoseT = t;
     const x = this.pos.x;
     const z = this.pos.z;
@@ -3626,8 +3667,11 @@ export class Boat {
       // 单帧修正上限 3m：正常爬坡每帧只差 0.2~0.4m，根本不会碰到这个上限；
       // 但"从瀑布崖口飞出去、落在坡下"这种十几米的落差如果按 0.34 一帧拉满，
       // 就是一次肉眼可见的瞬移（相机也会被甩到船下面）。夹一下变成几帧滑上去。
-      const dy = (this.diveTargetY - this.pos.y) * (climbing ? 0.34 : 0.045);
+      const ramp = this.riverPitch != null && this.diveTargetY > 0 && this.floatFloorY != null;
+      const targetY = ramp ? Math.max(this.floatFloorY, this.diveTargetY) : this.diveTargetY;
+      const dy = (targetY - this.pos.y) * (ramp ? 1 - Math.exp(-30 * poseDt) : climbing ? 0.34 : 0.045);
       this.pos.y += THREE.MathUtils.clamp(dy, -3, 3);
+      if (ramp && this.rampLift > 0 && targetY - this.pos.y < 2) this.pos.y = Math.max(this.pos.y, targetY);
       this.diveVel = THREE.MathUtils.clamp(this.diveTargetY - this.pos.y, -3, 3);
     } else {
       // 大浪里船要"贴着浪面"走，但不能被浪挡住船身：
@@ -3698,7 +3742,7 @@ export class Boat {
       const wavePitch = (-sz * Math.cos(this.heading) - sx * Math.sin(this.heading)) * 0.8;
       this.group.rotation.x = THREE.MathUtils.lerp(
         this.group.rotation.x,
-        THREE.MathUtils.clamp(wavePitch, -0.6, 0.6) + accelPitch + boostPitch + divePitch + (this.stunTimer > 0 ? 0.15 : 0),
+        THREE.MathUtils.clamp(wavePitch, -0.6, 0.6) * (this.rampLift > .1 ? .18 : 1) + accelPitch + boostPitch + divePitch + (this.stunTimer > 0 ? 0.15 : 0),
         0.13,
       );
       // 漂移侧倾：整个船体向漂移内侧压过去（QQ 飞车漂移压弯手感）

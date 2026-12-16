@@ -398,7 +398,13 @@ const MAP_ALBUMS = {
   tide: '深海专辑',
 };
 
+export function mapDifficultyLabel(stars) {
+  const rating = Math.min(5, Math.max(0, Math.trunc(stars) || 0));
+  return '★'.repeat(rating).padEnd(5, '☆');
+}
+
 function mapStars(map) {
+  if (map.difficulty) return map.difficulty;
   const scCount = (map.shortcuts || []).length;
   return scCount >= 2 ? 3 : (map.gateWidth <= 12 ? 3 : 2);
 }
@@ -802,7 +808,7 @@ export function renderMapPreview(mapId, anchor) {
     const stars = mapStars(map);
     // 版式按参考图：星级在最上，名字单独一行（不再和图标/星级挤一行被挤断字）
     brief.innerHTML = `
-      <div class="mcb-diff">${'★'.repeat(stars)}${'☆'.repeat(5 - stars)}</div>
+      <div class="mcb-diff">${mapDifficultyLabel(stars)}</div>
       <div class="mcb-name">${iconImg(MAP_ICON[map.id], 'mcb-ico') || map.icon} ${map.name}</div>
       <div class="mcb-desc">${map.desc}</div>
       <div class="mcb-stats">
@@ -1955,15 +1961,15 @@ function renderArenaExtras(d, on) {
     if (lane) {
       const foeHp = Math.max(0, Math.min(1, Number(lane.nexusHpFoe) || 0));
       const myHp = Math.max(0, Math.min(1, Number(lane.nexusHpMe) || 0));
-      // 得分显示成水晶剩余百分比，直观读"还要打掉多少"
-      setScores(Math.round(foeHp * 100), Math.round(myHp * 100));
-      // 进度条：从我方满格往敌方减少方向推进
-      setFill(0, (1 - foeHp) * 100, true);
+      setScores(Number(d.arenaScoreMe) || 0, Number(d.arenaScoreFoe) || 0);
+      setFill(0, foeHp * 100, false);
       if (hint) {
         const tw = Number(lane.towersFoe) || 0;
         const tm = Number(lane.towersMe) || 0;
         const wave = Number(lane.wave) || 0;
-        hint.textContent = `第 ${wave} 波 · 敌塔 ${tw} / 我塔 ${tm} · 摧毁敌方水晶获胜`;
+        const elapsed = Math.max(0, Math.floor(Number(d.arenaElapsed) || 0));
+        const clock = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+        hint.textContent = `击杀　·　水晶 ${Math.round(myHp * 100)}% / ${Math.round(foeHp * 100)}%　·　波 ${wave}　·　塔 ${tm}:${tw}　·　${clock}`;
       }
     } else {
       setScores(Number(d.arenaScoreMe) || 0, Number(d.arenaScoreFoe) || 0);
@@ -2371,6 +2377,81 @@ function renderBossWarn(w, isBoss) {
   if (dist) dist.textContent = `${w.dist || 0}m`;
 }
 
+const ARENA_PVP_FIGHTERS = {
+  girl01: ['樱桃', '/icons/avatars/char_cherry_v2.webp'],
+  boy01: ['银临', '/icons/avatars/char_yinlin_v2.webp'],
+  tank01: ['铁卫', '/icons/avatars/char_tank.webp'],
+  yaoshi01: ['玲珑', '/icons/avatars/char_linglong_v2.webp'],
+  shushi01: ['术士', '/icons/avatars/char_warlock.webp'],
+};
+
+function renderArenaPvpFeedback(d, active) {
+  const hud = $('hud');
+  if (!hud) return;
+  let card = hud.querySelector('#arena-fighter-card');
+  let feed = hud.querySelector('#arena-kill-feed');
+  let hit = hud.querySelector('#arena-hit-feedback');
+  if (!active) {
+    card?.remove();
+    feed?.remove();
+    hit?.remove();
+    return;
+  }
+  const fighter = ARENA_PVP_FIGHTERS[d.char] || ['浪客', '/icons/avatars/av_wave.webp'];
+  if (!card) {
+    card = document.createElement('section');
+    card.id = 'arena-fighter-card';
+    hud.appendChild(card);
+  }
+  const hp = Math.max(0, Math.min(1, (d.playerHp || 0) / Math.max(1, d.playerMaxHp || 1)));
+  const mp = Math.max(0, Math.min(1, (d.arenaMana || 0) / Math.max(1, d.arenaMaxMana || 1)));
+  card.innerHTML = '<img class="afc-face" src="' + fighter[1] + '" alt="">'
+    + '<div class="afc-body"><div class="afc-head"><b>' + escHtml(fighter[0]) + '</b>'
+    + '<small>' + Math.max(0, Number(d.arenaScoreMe) || 0) + ' / '
+    + Math.max(0, Number(d.arenaDeaths) || 0) + ' K/D</small></div>'
+    + '<div class="afc-bar afc-hp"><i style="transform:scaleX(' + hp + ')"></i><span>'
+    + Math.round(d.playerHp || 0) + ' / ' + Math.round(d.playerMaxHp || 0)
+    + '</span></div><div class="afc-bar afc-mp"><i style="transform:scaleX(' + mp + ')"></i></div></div>';
+  const growth = hud.querySelector('#arena-growth-hud');
+  if (growth && growth.parentElement !== card) card.appendChild(growth);
+
+  if (!feed) {
+    feed = document.createElement('div');
+    feed.id = 'arena-kill-feed';
+    hud.appendChild(feed);
+  }
+  const kills = Array.isArray(d.killFeed) ? d.killFeed.slice(0, 3) : [];
+  const feedSig = kills.map((e) => String(e.killer || '') + '>' + String(e.victim || '')).join('|');
+  if (feed.dataset.sig !== feedSig) {
+    feed.dataset.sig = feedSig;
+    feed.replaceChildren(...kills.map((e) => {
+      const row = document.createElement('div');
+      row.className = 'akf-row' + (e.killer === d.arenaNameMe ? ' akf-me' : '');
+      row.innerHTML = '<b>' + escHtml(e.killer || '玩家') + '</b><span>✦</span><b>'
+        + escHtml(e.victim || '对手') + '</b>';
+      return row;
+    }));
+  }
+
+  if (!hit) {
+    hit = document.createElement('div');
+    hit.id = 'arena-hit-feedback';
+    hud.appendChild(hit);
+  }
+  const combo = d.arenaPvpFeedback || {};
+  const sig = [Number(combo.hits) || 0, Number(combo.damage) || 0, combo.skillId || ''].join(':');
+  if (hit.dataset.sig !== sig) {
+    hit.dataset.sig = sig;
+    hit.classList.remove('on');
+    if (combo.hits > 0 && combo.t > 0) {
+      hit.innerHTML = '<strong>' + (combo.hits > 1 ? combo.hits + ' HIT' : '命中') + '</strong>'
+        + '<span>+' + Math.round(combo.damage || 0) + ' 伤害</span>';
+      requestAnimationFrame(() => hit?.classList.add('on'));
+    } else hit.replaceChildren();
+  }
+  hit.classList.toggle('on', Number(combo.t) > 0 && Number(combo.hits) > 0);
+}
+
 export function updateHud(d) {
   const isBoss = d.mode === 'boss';
   // 竞技场：沿用同一套骨架，但「圈数/名次/赛道进度」全部无意义，
@@ -2379,6 +2460,31 @@ export function updateHud(d) {
   const isTower = d.mode === 'skytower';
   // boss-mode：底部重复的 BOSS 血量条、残留的 0 KM/H 都由这个类统一收掉
   const hudRoot = $('hud');
+  if (hudRoot) {
+    let trainer = hudRoot.querySelector('.drift-training-hud');
+    if (d.driftTraining) {
+      if (!trainer) {
+        trainer = document.createElement('section');
+        trainer.className = 'drift-training-hud';
+        trainer.setAttribute('aria-live', 'polite');
+        hudRoot.appendChild(trainer);
+      }
+      const step = Math.min(3, d.driftTraining.step || 0);
+      if (trainer.dataset.step !== String(step)) {
+        trainer.dataset.step = String(step);
+        const [title, help] = [
+          ['拖漂入门', '按住漂移键转弯，松开方向回正出喷'],
+          ['双喷挑战', '漂到 30° 再回正，完成两段喷射'],
+          ['反向漂移喷', '漂移中反打方向，再回正出喷'],
+          ['训练完成', '三项技巧已掌握，继续自由练习'],
+        ][step];
+        trainer.innerHTML = `<div class="dth-top"><b>${title}</b><span>${step === 3 ? '完成' : '0' + (step+1) + ' / 03'}</span></div>
+          <p>${help}</p><div class="dth-meter"><i></i></div>`;
+      }
+      const charge = step === 3 ? 1 : Math.max(0, Math.min(1, d.driftTraining.charge || 0));
+      trainer.querySelector('i').style.transform = 'scaleX(' + charge + ')';
+    } else trainer?.remove();
+  }
   renderInfernoTask(isBoss ? d.boss?.trial : null);
   if (hudRoot) {
     hudRoot.classList.toggle('race-mode', !isBoss && !isArena && !isTower);
@@ -2659,6 +2765,7 @@ export function updateHud(d) {
 
   // ---------- 竞技场：潮汐核心 + 固定技能 ----------
   renderArenaExtras(d, isArena);
+  renderArenaPvpFeedback(d, !!(isArena && d.arenaPvp));
   // ---------- 云端天梯：层/分/货 + 冲刺能量 ----------
   renderTowerExtras(d, isTower);
 

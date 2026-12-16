@@ -1,3 +1,4 @@
+import { CLOUD_UV } from './RealSky.js';
 import * as THREE from 'three';
 import { waveUniforms, waveAmpSum, WAVE_AMP_SUM, clampWaveScale, waveHeight } from '../utils/waves.js';
 import { faultRects } from '../utils/faults.js';
@@ -387,6 +388,11 @@ export class Water {
       uReflBlur: { value: 1 },
       // 天空反射里的云：让远处水面映出蓝天白云，而不是一块纯色
       uCloudAmt: { value: 0 },
+      uCloudDetail: { value: 0 },
+      uSunTransmission: { value: 1 },
+      uCloudMapA: { value: null },
+      uCloudOffsetA: { value: new THREE.Vector2() },
+      uCloudCover: { value: 0 },
       uCloudColor: { value: new THREE.Color(0xd8e4ef) },
       // 环境反射：把天空穹顶（含云、地平线、远山）烘成一张 cubemap 再采样。
       // 解析式 skyColor() 只能给渐变 + 一小段云带，掠射角下还会被透视压成白纹，
@@ -622,7 +628,10 @@ export class Water {
         uniform int uWaveCount;
         uniform vec4 uWaves[${MAX_WAVES}];
         uniform float uSpeeds[${MAX_WAVES}];
+        ${CLOUD_UV}
         uniform float uCloudAmt;
+        uniform float uCloudDetail;
+        uniform float uSunTransmission;
         uniform vec3 uCloudColor;
         uniform sampler2D uShoreShadow;
         uniform vec4 uShoreArea;
@@ -739,20 +748,9 @@ export class Water {
         vec3 skyColor(vec3 rd) {
           float t = pow(clamp(rd.y, 0.0, 1.0), 0.55);
           vec3 sky = mix(uSkyBottom, uSkyTop, t);
-          // 云：把反射方向投到高空平面，两层噪声拼出成团的积云/条状云
-          if (uCloudAmt > 0.001) {
-            // 云的倒影只出现在接近地平线的反射里（正视水面几乎看不到云），
-            // 否则高空平面的透视压缩会把噪声拉成一条条白纹，整片水被洗白
-            float up = max(rd.y, 0.05);
-            vec2 cp = rd.xz / (up + 0.5) + vec2(uTime * 0.006, -uTime * 0.004);
-            float n = vnoise(cp * 0.35) * 0.6 + vnoise(cp * 0.9 + 13.1) * 0.4;
-            float band = smoothstep(0.03, 0.16, rd.y) * (1.0 - smoothstep(0.30, 0.70, rd.y));
-            float cloud = smoothstep(0.58, 0.86, n) * band * uCloudAmt;
-            sky = mix(sky, mix(sky, uCloudColor, 0.7), cloud);
-          }
           // 太阳光晕（倒影中的光源）
           float sunAmt = max(dot(rd, uSunDir), 0.0);
-          sky += uSunColor * (pow(sunAmt, 60.0) * 0.5 + pow(sunAmt, 6.0) * 0.12);
+          sky += uSunTransmission * uSunColor * (pow(sunAmt, 60.0) * 0.5 + pow(sunAmt, 6.0) * 0.12);
           return sky;
         }
 
@@ -901,6 +899,13 @@ export class Water {
             }
             skyLit = mix(skyLit, min(env, vec3(uEnvMax)), uEnvAmt);
           }
+          // Reuse the sky's large shapes after the static environment lookup.
+          // A blurred mip keeps wave normals from breaking bright clouds into speckles.
+          if (uCloudDetail > 0.5 && uCloudAmt > 0.0 && reflDir.y > 0.0) {
+            float cloud = coverage(textureLod(uCloudMapA, weatherUV(reflDir), 3.0).r);
+            float weight = smoothstep(0.02, 0.18, reflDir.y) * cloud * uCloudAmt;
+            skyLit = mix(skyLit, uCloudColor, weight);
+          }
           // 天空色只掺一点深水（0.18 → 0.10）：倒影越"纯"，越像水而不是磨砂塑料
           vec3 sky = mix(skyLit * uExposure, uColorDeep * uExposure * 0.85, 0.10);
           float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(viewDir, normal), 0.0, 1.0), 5.0);
@@ -980,7 +985,7 @@ export class Water {
           // 宽瓣同步砍半（0.105 → 0.055）：它负责把光路两侧铺开，
           // 旧值在削峰后仍会把整片中景抬成一团灰白，光路反而糊掉。
           float wide = pow(ndh, 26.0) * 0.055;
-          col += uSunColor * (spec + wide) * (0.35 + 0.65 * shadowMask);
+          col += uSunTransmission * uSunColor * (spec + wide) * (0.35 + 0.65 * shadowMask);
 
           // ================= 泡沫场 =================
           // 260 米外的泡沫早被雾吞掉了，肉眼看不见：整块跳过，
@@ -1501,6 +1506,13 @@ export class Water {
   }
 
   /** 画质档位降级：低画质只留 4 段尾迹、关掉细气泡噪声，中画质减到 7 段 */
+  bindClouds(sky) {
+    for (const key of ['uCloudMapA', 'uCloudOffsetA', 'uCloudCover', 'uCloudDetail', 'uSunTransmission']) {
+      this.mesh.material.uniforms[key] = this.uniforms[key] = sky[key];
+    }
+    this.uniforms.uCloudAmt.value = this.cloudStrength ?? 0;
+  }
+
   setQuality(q) {
     this.quality = q;
     this.#segCap = q === 'low' ? 4 : q === 'medium' ? 7 : MAX_TRAIL_SEG;
@@ -1525,9 +1537,8 @@ export class Water {
     const rich = q !== 'low';
     this.glintBase = rich ? 1 : 0;
     this.uniforms.uGlint.value = this.glintBase;
-    // 程序化云影没有真实的云形状，只会在水面反射上糊出一层灰白斑；
-    // 云倒影统一交给天空 cubemap（烘图时已把云压到 18%），这里彻底关掉。
-    this.uniforms.uCloudAmt.value = 0;
+    this.cloudStrength = rich ? 0.23 : 0;
+    this.uniforms.uCloudAmt.value = this.uniforms.uCloudMapA.value ? this.cloudStrength : 0;
     // 低画质：高光瓣加粗一档（细碎闪点在低分辨率下会抖成噪点），总强度收一点
     this.uniforms.uRough.value = rich ? 1 : 1.5;
     this.qSpec = rich ? 1 : 0.7;

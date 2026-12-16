@@ -1,3 +1,4 @@
+import { RaceDistrict, themes } from './RaceDistrict.js';
 import { wakeMap } from './RaceMarkings.js';
 import { sweep, deflect } from './VoyageContact.js';
 import * as THREE from 'three';
@@ -790,6 +791,7 @@ export class Track {
         ? Float32Array.from(this.gateHeights)
         : this.#computeGateY();
 
+    if (!mapDef.voyage && themes[mapDef.id] && mapDef.widths) this.district=new RaceDistrict(this);
     if (this.openTrack || mapDef.voyage) {
       if (mapDef.voyage) {
         this.voyage=new Voyage(this,this.#findGameWaterMaterial());
@@ -3933,7 +3935,7 @@ export class Track {
 
     // 等距偏移线：直段平移 halfW，拐角用半径 halfW 的圆弧收口（round join），
     // 圆弧与相邻段天然不相交，凹角也不会互穿。
-    const buildDense = (pts, halfW, side, closed, turns, gaps, keepFn) => {
+    const buildDense = (pts, baseWidth, side, closed, turns, gaps, keepFn) => {
       const M = pts.length;
       const segCount = closed ? M : M - 1;
       const dirs = [], normals = [];
@@ -3946,6 +3948,7 @@ export class Track {
       }
       const cornerSets = [];
       for (let i = 0; i < M; i++) {
+        const halfW = closed && this.map.widths ? this.map.widths[i] - .6 : baseWidth;
         const v = pts[i], set = [];
         if (!closed && i === 0) {
           const n = normals[0];
@@ -5064,26 +5067,29 @@ export class Track {
     // 碰撞边界直接取浮桶中线（gateWidth - 0.6，见 #buildEdgeBuoys 的 off）：
     // 以前是 0.92×gateWidth，和浮桶差几厘米看不出来；但浮桶一旦按斜接点铺线，
     // 就必须与走廊用同一个半径，船贴边时船体才正好停在浮桶线上而不是穿过去。
+    const widths = this.map.widths;
+    const laneLimit = () => widths ? THREE.MathUtils.lerp(widths[bi], widths[(bi+1)%N], bt) - .6 : limit;
     const limit = Number.isFinite(this.edgeOffset) ? this.edgeOffset : this.gateWidth - 0.6;
 
     // 螺旋塔（同一片 x,z 上下叠着好几圈跑道）：纯 2D 最近点会挑到隔壁那一层，
     // 后果是船被拉向另一圈的中心线（横向空气墙）或高度瞬间跳到另一层。
     // 有门提示时只在 [hint−W, hint+W] 窗口里找；窗口里离得太远说明提示已过期
     // （刚重生 / 刚复位 / 远程艇乱飞），退回全局搜索，绝不把人卡死在窗口里。
-    if (hint != null && this.openTrack && segN > 2) {
-      const W = this.probeWindow || 7;
+    if (hint != null && (this.openTrack || this.map.voyage) && segN > 2) {
+      // Include the far end of the longest shortcut while the next gate is still its entrance.
+      const W = this.map.voyage ? 11 : (this.probeWindow || 7);
       const h = ((Math.round(hint) % N) + N) % N;
       for (let k = -W; k <= W; k++) {
         const i = (((h + k) % N) + N) % N;
         if (i >= segN) continue;
         scan(i);
       }
-      if (bestD <= this.gateWidth * 3.5) return { bestD, limit, px, pz, dx, dz, i: bi, t: bt };
+      if (bestD <= this.gateWidth * 3.5) return { bestD, limit: laneLimit(), px, pz, dx, dz, i: bi, t: bt };
       bestD = Infinity;
     }
 
     for (let i = 0; i < segN; i++) scan(i);
-    return { bestD, limit, px, pz, dx, dz, i: bi, t: bt };
+    return { bestD, limit: laneLimit(), px, pz, dx, dz, i: bi, t: bt };
   }
 
   // 近道走廊：投影必须落在折线内部，端部中线/宽度平滑过渡（进出无顿挫）；
@@ -7831,16 +7837,20 @@ export class Track {
       // lamp 提到 if 外面声明：rock 分支不走程序化几何体，但下面 push 时要带上这个字段
       let lamp = null;
       if (spec.visual === 'beacon') {
-        const geometry = mergeGeometries([
-          this.#paint(new THREE.CylinderGeometry(r * 0.87, r, 1.5, 16).translate(0, 0.42, 0), 0x192e3b),
-          this.#paint(new THREE.CylinderGeometry(r * 0.95, r * 0.95, 0.3, 16).translate(0, 0.82, 0), 0xff6321),
-          this.#paint(new THREE.CylinderGeometry(r * 0.44, r * 0.83, 1.32, 16).translate(0, 1.82, 0), 0xc6301d),
-          this.#paint(new THREE.CylinderGeometry(r * 0.62, r * 0.72, 0.28, 16).translate(0, 1.85, 0), 0xffdfaa),
-          this.#paint(new THREE.CylinderGeometry(r * 0.3, r * 0.42, 0.58, 16).translate(0, 2.76, 0), 0xffab19),
-        ]);
-        const beacon = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38 }));
-        beacon.castShadow = beacon.receiveShadow = true;
-        group.add(beacon);
+        const placeholder = new THREE.Group();
+        placeholder.visible = false;
+        group.add(placeholder);
+        loadMarineModel('/models/props/nav_buoy.glb').then((gltf) => {
+          if (!this.group?.parent) return;
+          const root = fitGlb(gltf.scene.clone(true), r * 2.2, 3.1, 0);
+          root.traverse((o) => {
+            if (!o.isMesh) return;
+            o.castShadow = true;
+            o.receiveShadow = true;
+          });
+          group.remove(placeholder);
+          group.add(root);
+        }).catch(() => { /* no untextured primitive fallback */ });
       } else if (spec.visual !== 'rock') {
         // P2 火山浮桶：GLB 到位后替换程序化桶体；加载失败仍有可见碰撞代理。
         const bodyMat = new THREE.MeshStandardMaterial({
@@ -7849,6 +7859,7 @@ export class Track {
         });
         const fallback = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.86, r, 2.6, 10), bodyMat);
         fallback.position.y = 1.1;
+        fallback.visible = false; // collision is handled by the separate hazard collider
         group.add(fallback);
         loadMarineModel(MAGMA_VISUAL_GLB.drum).then((gltf) => {
           if (!this.group?.parent) return;
@@ -7856,13 +7867,13 @@ export class Track {
           root.userData.propTag = 'lavaDrum';
           root.traverse((o) => {
             if (!o.isMesh) return;
-            o.castShadow = false;
-            o.receiveShadow = false;
+            o.castShadow = true;
+            o.receiveShadow = true;
             tuneMagmaMats(o);
           });
           group.remove(fallback);
           group.add(root);
-        }).catch(() => { /* 保留程序化桶体兜底 */ });
+        }).catch(() => { /* keep the invisible collision proxy */ });
       }
       group.position.set(pose.x, 0, pose.z);
       this.group.add(group);
@@ -8512,6 +8523,7 @@ export class Track {
     this.straitScenery?.update(t, this.mechColliders);
     this.river?.update(t);
     this.voyage?.update(t);
+    this.district?.update(t,this.district.index||0);
     // 回程堤岸的动态障碍：位置是 elapsed 的纯函数，碰撞点与视觉同帧回写
     // dt 用来推进机器人骨骼动画（mixer），位置仍由 t 决定，主机/客机一致
     this.#updateBakedHazards(t, dt);
@@ -8843,6 +8855,7 @@ export class Track {
 
   applyMechs(boat, dt) {
     this.voyage?.apply(boat,dt);
+    this.district?.apply(boat,true);
     // 加速带
     if (boat.padCooldown > 0) {
       boat.padCooldown -= dt;
@@ -9406,11 +9419,14 @@ export class Track {
   }
 
   /** 逆行检测 */
-  isWrongWay(pos, heading, gateIndex) {
+  isWrongWay(pos, heading, gateIndex, velocity = null) {
     const N = this.gates.length;
     if (N < 2) return false;
-    const fx = Math.sin(heading);
-    const fz = Math.cos(heading);
+    // Drift can point the bow away from the actual travel direction. Use the
+    // velocity vector when available so a controlled slide is not called wrong-way.
+    const moving = velocity && Math.hypot(velocity.x || 0, velocity.y || 0) > 2.5;
+    const fx = moving ? velocity.x / Math.hypot(velocity.x, velocity.y) : Math.sin(heading);
+    const fz = moving ? velocity.y / Math.hypot(velocity.x, velocity.y) : Math.cos(heading);
     const gi = ((Math.round(gateIndex) % N) + N) % N;
 
     // 近道内：船头是否背对近道自身的前进方向
@@ -9597,6 +9613,7 @@ export class Track {
     this.straitScenery?.dispose();
     this.river?.dispose();
     this.voyage?.dispose();
+    this.district?.dispose();
     this.scene.remove(this.group);
     this.group.traverse((obj) => {
       // 共享缓存资产（例如写实松树的几何体/材质）不属于本赛道，不能在这里释放

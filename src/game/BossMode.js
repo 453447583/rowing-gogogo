@@ -28,7 +28,6 @@ import {
   BOSS_CHARGE, BOSS_BLOOD_ALTAR, BOSS_PRESSURE, BOSS_CLOSE_PUNISH } from '../data/bosses.js';
 import { getBossTheme } from '../data/bossThemes.js';
 import { getBossAura } from '../data/bossAuras.js';
-import { getGlowTexture } from './BossAura.js';
 import { BOAT_DRIVER_SEATS, DEFAULT_CHARACTER_ID } from '../data/characters.js';
 import { HERO_SKILLS, HERO_BOW_SKILLS, HERO_STAFF_SKILLS, HERO_WARLOCK_SKILLS, HERO_TANK_SKILLS, heroUltFor } from './HeroSkills.js';
 import { ArrowFx } from './ArrowFx.js';
@@ -543,7 +542,7 @@ export class BossMode {
     this.camera = null;
     // 伤害飘字：逐字 PNG 拼字（霓虹电竞 C 方案），第一次命中时才建 DOM 层
     this.dmgFx = null;
-    this.skillFx = new SkillFx(opts.scene);
+    this.skillFx = new SkillFx(opts.scene, { combat: true });
     // 男角色箭矢飞行体：弓弦→BOSS 的物理弹道，命中回调里结算伤害。
     this.arrowFx = new ArrowFx(opts.scene, opts.fx);
     // 过量治疗护盾：纯 Three.js 绿色护罩（取代道具赛那颗 Barrior03 球）。
@@ -655,7 +654,6 @@ export class BossMode {
     // Game 已经按玩家建好 CharacterRig，这里只借用，不重复加载。
     this.charRigs = opts.characterRigs || new Map();
     this.footCd = 0;
-    this.footFx = [];
     // 下车角色六招：1-6 键，每招独立冷却。女角色近战剑六招 / 男角色远程箭六招，
     // 按本机账号角色选表；lastHeroFx 只给探针核对特效物理位置。
     const myRig = this.charRigs.get(this.myId);
@@ -1288,7 +1286,7 @@ export class BossMode {
     if (!previewed) {
       // 没有配置的老 BOSS 才走通用兜底
       const h = Math.max(2.5, (b.def?.height || 7) * 0.55);
-      const burst = { fire: 'fxEmberSlash', ice: 'fxMagic1Water', blood: 'fxMagicDark' }[theme] || 'fxEmberSlash';
+      const burst = { fire: 'fxEmberSlash', ice: 'minionIceHit', blood: 'fxMagicDark' }[theme] || 'fxEmberSlash';
       this.fx.play(burst, b.pos.x, h, b.pos.z, 2.0);
       this.skillFx.pillar(theme, {
         x: b.pos.x, z: b.pos.z, radius: 8, height: 26, duration: 1.4,
@@ -1404,7 +1402,6 @@ export class BossMode {
   }
 
   #resetPlayers() {
-    this.#clearFootFx();
     // 换关 / 复活：上一关艇毁下车的角色必须先回驾驶座，再清空 players 重建。
     // #resetPlayers 只把新玩家对象设成 onFoot:false，但不会动角色 rig —— 之前
     // rig 一直留在下车时的世界坐标，表现为「下一关角色静止在初始位置、只有
@@ -2118,40 +2115,12 @@ export class BossMode {
     return { x: net.x, z: net.z, h };
   }
 
-  /** 艇毁光效：一颗爆闪核心 + 两圈扩散光环，0.9 秒后自清。 */
   #spawnBoatDestroyFx(p) {
-    const x = p.boat.pos.x, z = p.boat.pos.z;
-    this.fx.play('fxSonicBoom', x, 1.4, z, 2.2);
-    this.fx.play('fxMagic2Holy', x, 2.2, z, 1.6);
+    const { x, z } = p.boat.pos;
+    this.fx.play('fxSonicBoom', x, 1.4, z, 1.25);
+    this.skillFx.impact('thunder', x, 1.8, z, 5);
+    this.skillFx.ringBurst('fire', { x, z, radius: 5, count: 22, up: 9 });
     audio.play('boss_damage_ranged', { gap: 0 });
-    const group = new THREE.Group();
-    group.position.set(x, 1.2, z);
-    const core = new THREE.Mesh(
-      new THREE.SphereGeometry(1.05, 16, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffe1a0, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
-    );
-    group.add(core);
-    const rings = [0, 1].map((i) => {
-      const ring = runeBand(
-        bandGeometry(1.22 + i * 0.55, 1.6 + i * 0.55, 64),
-        new THREE.MeshBasicMaterial({ color: i ? 0x8fe8d0 : 0xffc46b, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }),
-      );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.y = i * 0.35;
-      group.add(ring);
-      return ring;
-    });
-    this.scene.add(group);
-    this.footFx.push({ group, core, rings, t: 0, dur: 0.9 });
-  }
-
-  #clearFootFx() {
-    for (const fx of this.footFx) {
-      fx.group.removeFromParent();
-      fx.core.geometry.dispose(); fx.core.material.dispose();
-      for (const r of fx.rings) { r.geometry.dispose(); r.material.dispose(); }
-    }
-    this.footFx.length = 0;
   }
 
   /**
@@ -2210,7 +2179,7 @@ export class BossMode {
       const rig = this.charRigs.get(p.id);
       if (rig?.loaded && rig.currentKey !== msg.fp) {
         const once = !FOOT_BASE_POSES.has(msg.fp);
-        rig.play(msg.fp, { fade: once ? 0.08 : 0.16, once });
+        rig.play(msg.fp, { fade: once ? 0.08 : 0.16, once, rollGhost: false });
       }
     }
   }
@@ -2265,23 +2234,6 @@ export class BossMode {
   #updateFootFx(dt) {
     // 远端玩家的施法事件帧：房主也要看客机，所以这里不判断 isHost。
     this.#updateRemoteCasts(dt);
-    for (let i = this.footFx.length - 1; i >= 0; i--) {
-      const fx = this.footFx[i];
-      fx.t += dt;
-      const k = Math.min(1, fx.t / fx.dur);
-      fx.core.scale.setScalar(1 + k * 3.4);
-      fx.core.material.opacity = 0.9 * (1 - k);
-      fx.rings.forEach((r, j) => {
-        r.scale.setScalar(1 + k * (2.4 + j * 0.5));
-        r.material.opacity = 0.85 * (1 - k);
-      });
-      if (k >= 1) {
-        fx.group.removeFromParent();
-        fx.core.geometry.dispose(); fx.core.material.dispose();
-        for (const r of fx.rings) { r.geometry.dispose(); r.material.dispose(); }
-        this.footFx.splice(i, 1);
-      }
-    }
     // 箭矢飞行 / 光束 / 毒池：命中回调在这里触发伤害结算，视觉判定同源。
     this.arrowFx?.update(dt);
     // 毒箭 DoT：每 0.5s 跳一次伤，走既有权威伤害链路。
@@ -2639,7 +2591,9 @@ export class BossMode {
       // 翻滚期间锁住 WASD 与技能起手，避免"滚一半又挥刀"的发黏感。
       me.castLockT = Math.max(me.castLockT || 0, dodgeTime);
       me.footHeading = Math.atan2(dx, dz);
-      rig?.play('dodge', { once: true, fade: 0.05 });
+      // Full skeleton clones include attached equipment and can stall the input frame.
+      rig?.play('dodge', { once: true, fade: 0.05, rollGhost: false });
+      me.dodgeTrailT = 0;
       // 闪避音：布料 + 空气"嗖"，0.29s；和其它脚步音同族但更急促。
       audio.play('hero_common_dodge', { gap: 60, vol: 0.5 });
       // 完美闪避：按下的这一帧 BOSS 预警只剩 ≤0.2s 且人还在危险范围 → 给奖励 + 三段反馈
@@ -2666,7 +2620,12 @@ export class BossMode {
       dodgeMoving = true;
       const dir = me.footDodgeDir || { x: -Math.sin(me.footHeading), z: -Math.cos(me.footHeading) };
       const dist = FOOT_DODGE_DIST * this.#hexHeroMul(this.myId).speed;
-      const step = (dist / FOOT_DODGE_TIME) * dt;
+      const step = (dist / FOOT_DODGE_TIME) * Math.min(dt, me.footDodgeT);
+      me.dodgeTrailT = (me.dodgeTrailT || 0) - dt;
+      if (me.dodgeTrailT <= 0) {
+        this.skillFx.mistTrail(me.footPos, me.footY, dir);
+        me.dodgeTrailT = .065;
+      }
       me.footPos.x += dir.x * step;
       me.footPos.z += dir.z * step;
       me.footDodgeT = Math.max(0, me.footDodgeT - dt);
@@ -2885,10 +2844,10 @@ export class BossMode {
       rig?.play('attack2', { once: true });
       // 移动锁跟整段骨骼动作走，不再用写死的 0.45s（动作尾部还能滑步）。
       me.castLockT = Math.max(me.castLockT || 0, Number(rig?.current?.getClip?.()?.duration) || 0.45);
-      me.pendingAttack = { dmg: FOOT_ATTACK_DAMAGE, range: attackRange, stagger: 4, fx: 'fxMagic1Water', scale: 0.8 };
+      me.pendingAttack = { dmg: FOOT_ATTACK_DAMAGE, range: attackRange, stagger: 4, fx: 'minionIceHit', scale: 0.22 };
       me.attackHitT = 0.45;
       this.#sendHeroCast(
-        { id: 'footJ', clip: 'attack2', fx: '', hitFx: 'fxMagic1Water', color: 0x9fe8ff, multiHit: 1, plain: true, beatAt: 0.45 },
+        { id: 'footJ', clip: 'attack2', fx: '', hitFx: 'minionIceHit', color: 0x9fe8ff, multiHit: 1, plain: true, beatAt: 0.45 },
         me, rig, { kind: 'sword', style: 'melee', dx: Math.sin(me.footHeading), dz: Math.cos(me.footHeading), dist: attackRange },
       );
     }
@@ -5368,6 +5327,7 @@ export class BossMode {
       p.footPos.x += (dx / len) * 0.35;
       p.footPos.z += (dz / len) * 0.35;
     }
+    if (p.footPos) this.skillFx.impact('holy', p.footPos.x, (p.footY || 0) + 1.1, p.footPos.z, 1.65);
     if (p.id === this.myId) {
       this.hurtFlash = Math.max(this.hurtFlash, 0.45);
       this.#shakeCamera(0.26);
@@ -5566,7 +5526,7 @@ export class BossMode {
         case 'frost':
           // 霜雪/冰封：船体结霜发白 + 冰晶下坠（slow 由技能链路自己挂）
           p.boat.applyFx('frost', 2);
-          this.fx.play('fxMagic1Water', bx, 1.5, bz, 0.5);
+          this.skillFx.impact('ice', bx, 1.5, bz);
           break;
         // 冲锋/瞬影斩/近身反制：2026-11-22 移除掀翻 360° ——
         // 那个动作是 Boat.applyFx('capsize')，rotation.z 逐帧累加 ±π，看起来像整船翻一圈，
@@ -5604,7 +5564,7 @@ export class BossMode {
         case 'zonePoison':
         case 'zoneSpike': {
           // 铁钉圈/毒雾/尖刺：脚下持续色环只做警示，不控操作
-          const fx = hitKind === 'zoneFire' ? 'fxThunderRing'
+          const fx = hitKind === 'zoneFire' ? 'fxFireBurst'
             : hitKind === 'zonePoison' ? 'fxCosmicMist' : 'fxUpdraft';
           this.fx?.playAttached?.(`zoneRing:${id}`, fx, () => ({
             x: p.boat.pos.x, y: 0.45, z: p.boat.pos.z,
@@ -5651,7 +5611,7 @@ export class BossMode {
       p.invuln = Math.max(p.invuln || 0, 2.0);
       p.lastHit = null;
       p.deathHit = null;
-      this.fx.play('ring', p.boat.pos.x, 1.6, p.boat.pos.z, 2.4);
+      this.skillFx.impact('holy', p.boat.pos.x, 1.6, p.boat.pos.z, 2.4);
       if (id === this.myId) this.opts.onToast?.('🌀 逆流屏障生效：免死并回满生命（2 秒无敌）');
       return dmg;
     }
@@ -5662,7 +5622,7 @@ export class BossMode {
       p.invuln = Math.max(p.invuln || 0, 2);
       p.lastHit = null;
       p.deathHit = null;
-      this.fx.play('ring', p.boat.pos.x, 1.6, p.boat.pos.z, 3.0);
+      this.skillFx.impact('holy', p.boat.pos.x, 1.6, p.boat.pos.z, 3.0);
       // 时间·回溯：把 BOSS 血条回退到 10 秒前的快照
       if (this.hexMods.rewind && this.rewindSnap && this.boss && !this.boss.dead) {
         this.boss.hp = Math.max(this.boss.hp, this.rewindSnap.hp);
@@ -5777,7 +5737,7 @@ export class BossMode {
         const x = Math.cos(angle) * r;
         const z = Math.sin(angle) * r;
         p.boat.resetTo(x, z, Math.atan2(-x, -z));
-        this.fx.play('ring', x, 1.2, z);
+        this.skillFx.impact('holy', x, 1.2, z, 1.8);
       }
     }
     this.#exitFootMode(p);
@@ -6022,6 +5982,7 @@ export class BossMode {
       };
     }
     if (skill.kind === 'buff') {
+      this.skillFx.impact(this.boss.def?.fxTheme || 'fire', this.boss.pos.x, 3, this.boss.pos.z, 6);
       this.boss.rageMult = Math.min(1.35, (this.boss.rageMult || 1) * (skill.moveScale || 1.2));
       this.boss.animScale = Math.min(1.5, (this.boss.animScale || 1) * (skill.attackScale || 1.2));
       this.opts.onToast?.('👹 BOSS 进入狂怒！');
@@ -6183,7 +6144,7 @@ export class BossMode {
     const r = skill.spotRadius || 5.2;
     for (const s of spots) {
       // 水下先炸一圈水环，再立水柱：和第一关的喷火在观感上完全分开
-      this.fx?.play('fxMagic1Water', s.x, 0.5, s.z, 1.3);
+      this.skillFx.impact('water', s.x, 1, s.z, 4);
       this.fx?.play('fxUpdraft', s.x, 0.8, s.z, 0.8);
       this.skillFx.pillar('water', {
         x: s.x, z: s.z, radius: r, height: 16, duration: 1.2,
@@ -6247,9 +6208,9 @@ export class BossMode {
       // 原来想用 P2_GateOfCalve，但它在部分显卡上贴图上传会抛 texImage2D 异常，
       // 直接把整帧渲染打断，所以改成自绘门面（观感更可控，也零风险）。
       this.#openGateVisual(x, z, skill);
-      this.skillFx.pillar('fire', { x, z, radius: 5.2, height: 15, duration: 1.1 });
+      this.skillFx.pillar(skill.visual || 'fire', { x, z, radius: 5.2, height: 15, duration: 1.1 });
       // 只保留门和水花，不要门外那圈地面光环（用户要求）
-      this.skillFx.ringBurst('fire', { x, z, radius: 10, count: 40, up: 6, ring: false });
+      this.skillFx.ringBurst(skill.visual || 'fire', { x, z, radius: 10, count: 40, up: 6, ring: false });
       for (const g of (skill.spawns || [{ type: 'crab', count: 1 }, { type: 'jelly', count: 1 }])) {
         const n = Math.max(1, g.count || 1);
         for (let k = 0; k < n; k++) {
@@ -6444,6 +6405,7 @@ export class BossMode {
     const groupCells = skill.groupCells || Math.floor(cols / 2);
     // 熔火棋盘只是把同一套网格换成熔岩配色：亮格偏橙、格线偏暖白
     const fire = skill.theme === 'fire';
+    const surface = this.skillFx.tex[fire ? 'cinder' : 'fissure']?.image;
     const cellFill = fire ? 'rgba(255,150,70,0.9)' : 'rgba(168,236,255,0.9)';
     const cellLine = fire ? 'rgba(255,238,200,0.95)' : 'rgba(236,252,255,0.95)';
     const makeTex = (second) => {
@@ -6460,6 +6422,11 @@ export class BossMode {
           if (inA === second) continue;
           g.fillStyle = cellFill;
           g.fillRect(cx * cw + 1.5, cy * ch + 1.5, cw - 3, ch - 3);
+          if (surface?.width) {
+            g.globalAlpha = .68;
+            g.drawImage(surface, cx * cw, cy * ch, cw, ch);
+            g.globalAlpha = 1;
+          }
         }
       }
       // 格线：两组共用同一张网格，谁亮都能看出“一格一格”
@@ -6637,13 +6604,17 @@ export class BossMode {
     const reach = skill.reach || 88;
     const w = skill.beamWidth || 5;
     const group = new THREE.Group();
+    const flow = this.skillFx.tex[skill.visual === 'fire' ? 'plume' : 'veil'].clone();
+    flow.wrapT = THREE.RepeatWrapping;
+    flow.repeat.y = reach / 14;
+    flow.needsUpdate = true;
     const mat = new THREE.MeshBasicMaterial({
       // 颜色可由技能覆盖：血月=红，焚海龙息=橙金
-      color: skill.beamColor ?? 0xff2b4d, transparent: true, opacity: 0.5,
+      map: flow, color: skill.beamColor ?? 0xff2b4d, transparent: true, opacity: 0.5,
       side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
     });
     const core = new THREE.MeshBasicMaterial({
-      color: skill.coreColor ?? 0xffd0d8, transparent: true, opacity: 0.85,
+      map: flow, color: skill.coreColor ?? 0xffd0d8, transparent: true, opacity: 0.62,
       side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
     });
     // 贴海面的光带：负责让玩家看清“光束现在扫到哪”
@@ -6656,7 +6627,8 @@ export class BossMode {
     flatCore.translate(0, 0.34, reach / 2);
     group.add(new THREE.Mesh(flatCore, core));
     // 竖直光墙：远处也能读出光束的角度
-    const wall = new THREE.PlaneGeometry(reach, 3.4);
+    const wall = new THREE.PlaneGeometry(3.4, reach);
+    wall.rotateZ(-Math.PI / 2);
     wall.rotateY(Math.PI / 2);
     wall.translate(0, 1.7, reach / 2);
     group.add(new THREE.Mesh(wall, mat));
@@ -6664,7 +6636,7 @@ export class BossMode {
     const b = this.boss;
     group.position.set(b?.pos.x || 0, 0, b?.pos.z || 0);
     this.scene.add(group);
-    return { group, mats: [mat, core] };
+    return { group, flow, mats: [mat, core] };
   }
 
   #clearLaserSweep() {
@@ -6677,6 +6649,7 @@ export class BossMode {
       for (const m of grp.children) {
         m.geometry.dispose();
       }
+      ls.beam.flow.dispose();
       for (const mat of new Set(ls.beam.mats || [])) mat.dispose();
     }
     this.laserSweep = null;
@@ -6744,6 +6717,8 @@ export class BossMode {
       );
       const k = hit != null && hit < ls.reach ? Math.max(0.06, hit / ls.reach) : 1;
       ls.beam.group.scale.z = k;
+      ls.beam.flow.repeat.y = ls.reach * k / 14;
+      ls.beam.flow.offset.y = (ls.t * 1.9) % 1;
     }
     if (ls.t >= ls.duration) {
       this.#clearLaserSweep();
@@ -7187,9 +7162,9 @@ export class BossMode {
     ring.position.set(x, 0.35, z);
     this.scene.add(ring);
     this.shadowZone.ring = ring;
-    this.fx?.play('fxMagicDark', x, 1.4, z, skill.fxScale ?? 0.85);
+    this.fx?.play(skill.fx?.[0] || 'fxMagicDark', x, 1.4, z, skill.fxScale ?? 0.85);
     this.#shakeCamera(0.35);
-    if (this.isHost) this.opts.onToast?.('🩸 暗影缠触！跑出触手圈');
+    if (this.isHost) this.opts.onToast?.(skill.name + '！离开标记区域');
   }
 
   /** 收掉触手圈（换关/提前结束都要走这里，避免地标环留在场上） */
@@ -7213,9 +7188,12 @@ export class BossMode {
       zn.nextVisual = zn.t + 0.75;
       const a = Math.random() * Math.PI * 2;
       const r = Math.random() * (skill.radius || 13) * 0.72;
+      const x = zn.x + Math.cos(a) * r, z = zn.z + Math.sin(a) * r;
+      if (skill.id === 'abyssSpikes') this.skillFx.pillar('blood', { x, z, radius: 2, height: 9, duration: .55 });
+      else this.skillFx.impact('blood', x, 1.3, z, 4);
       this.fx?.play(
         skill.fx?.[0] || 'fxMagicDark',
-        zn.x + Math.cos(a) * r, 1.1, zn.z + Math.sin(a) * r,
+        x, 1.1, z,
         (skill.fxScale ?? 0.85) * 0.7,
       );
     }
@@ -7353,9 +7331,7 @@ export class BossMode {
     const mouth = (b.def.radius || 5) * 0.78;
     const mx = b.pos.x + dx * mouth;
     const mz = b.pos.z + dz * mouth;
-    this.skillFx.cone('holy', {
-      x: mx, y: h * 0.62, z: mz, dx, dz, angle: 130, range: (skill.radius || 11) * 0.95, duration: 0.55,
-    });
+    this.skillFx.slash('holy', { x: mx, y: h * .5, z: mz, heading, angle: 130, range: skill.radius || 11 });
     this.skillFx.ringBurst('holy', {
       x: b.pos.x + dx * 4, z: b.pos.z + dz * 4, radius: 5.5, count: 30, up: 9,
     });
@@ -7439,6 +7415,7 @@ export class BossMode {
     const z = Number.isFinite(d.z) ? d.z : 0;
     this.fx?.play('fxHolySandstorm', x, 2.6, z, 1.7);
     this.fx?.play('fxWaterImpact', x, 1.8, z, 1.7);
+    this.skillFx.fracture('holy', x, z, 9);
     this.skillFx.pillar('holy', { x, z, radius: 5.5, height: 18, duration: 0.9 });
     this.skillFx.ringBurst('holy', { x, z, radius: 9, count: 64, up: 8 });
     this.#shakeCamera(1.15);
@@ -7505,7 +7482,7 @@ export class BossMode {
     if (!b) return;
     this.#clearSeraphOrbs();
     const count = skill.orbCount || 12;
-    const glow = getGlowTexture();
+    const glow = astralMap('glint');
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
       const dist = 22 + Math.random() * 38;
@@ -7519,7 +7496,7 @@ export class BossMode {
       const halo = new THREE.Sprite(haloMat);
       halo.scale.setScalar(6.4);
       const coreMat = new THREE.SpriteMaterial({
-        map: glow, color: 0xfff6d0, transparent: true, opacity: 0.95,
+        map: astralMap('pyre'), color: 0xfff6d0, transparent: true, opacity: 0.95,
         blending: THREE.AdditiveBlending, depthWrite: false,
       });
       const core = new THREE.Sprite(coreMat);
@@ -7635,6 +7612,8 @@ export class BossMode {
       o.group.position.set(o.x, o.y, o.z);
       const pulse = 1 + Math.sin(o.t * 5 + o.phase) * 0.08;
       o.halo.scale.setScalar(6.4 * pulse);
+      o.halo.material.rotation = o.t * .8;
+      o.core.material.rotation = -o.t * 1.8;
     }
   }
 
@@ -7718,9 +7697,10 @@ export class BossMode {
         .concat(c.echoes.map((e) => ({ x: e.x, z: e.z })));
       const h = Math.max(3, (this.boss?.def.height || 8) * 0.62);
       for (const p of centers) {
-        this.skillFx.cone('holy', {
-          x: p.x, y: h, z: p.z, dx: 0, dz: 1, angle: 360, range: 11, duration: 0.5,
-        });
+        for (const side of [-1, 1]) {
+          this.skillFx.slash('holy', { x: p.x, y: h * .6, z: p.z, heading: side * Math.PI / 2,
+            angle: 160, range: 11, reverse: side < 0 });
+        }
         this.skillFx.ringBurst('holy', { x: p.x, z: p.z, radius: 11, count: 34, up: 8 });
         this.fx?.play('fxSwordSacred', p.x, h, p.z, 1.25);
       }
@@ -8024,15 +8004,16 @@ export class BossMode {
     const h = Math.max(3, b.def.height || 7);
     // 落地：雷柱 + 两圈地裂粒子（内圈更密，外圈更散）
     this.fx?.play(skill.hitFx || 'fxBoltStorm', info.x, 3.0, info.z, skill.hitFxScale ?? 1.3);
-    this.skillFx.bolt({ x: info.x, z: info.z, height: 30 });
-    this.skillFx.ringBurst('thunder', { x: info.x, z: info.z, radius: outer, count: 70, up: 9 });
-    this.skillFx.ringBurst('thunder', { x: info.x, z: info.z, radius: inner, count: 34, up: 15 });
-    this.skillFx.pillar('thunder', {
+    const element = skill.visual || 'thunder';
+    if (element === 'thunder') this.skillFx.bolt({ x: info.x, z: info.z, height: 30 });
+    this.skillFx.fracture(element, info.x, info.z, outer);
+    this.skillFx.ringBurst(element, { x: info.x, z: info.z, radius: outer, count: 22, up: 9 });
+    this.skillFx.pillar(element, {
       x: info.x, z: info.z, radius: inner * 0.55, height: h * 1.6, duration: 0.9,
     });
     this.#shakeCamera(1.15);
     this.hitStop = Math.max(this.hitStop, 0.07);
-    if (authoritative) this.opts.onToast?.('⚡ 裂地雷锤！继续往外跑，余波还在扩散');
+    if (authoritative) this.opts.onToast?.(skill.name + '！继续往外跑，余波还在扩散');
     // 余波：0.45 秒后扫第二圈，站在外圈边缘不动也会被补一刀
     this.delayedHits.push({
       kind: 'slamWave', skill, x: info.x, z: info.z, t: 0,
@@ -8077,8 +8058,8 @@ export class BossMode {
     const z0 = Number.isFinite(info?.z) ? info.z : (this.boss?.pos.z ?? 0);
     if (authoritative) this.rainHitCd.clear();
     // 整片区域的“天降火雨”演出 + 一圈外缘涟漪，让人一眼看出整块区域都在下
-    this.fx?.play('fxScaleRain', x0, 7, z0, skill.fxScale ?? 2.0);
-    this.skillFx.ringBurst('fire', { x: x0, z: z0, radius: area * 0.9, count: 34, up: 2 });
+    if (skill.visual !== 'blood') this.fx?.play('fxScaleRain', x0, 7, z0, skill.fxScale ?? 2.0);
+    this.skillFx.ringBurst(skill.visual, { x: x0, z: z0, radius: area * 0.9, count: 34, up: 2 });
     this.#shakeCamera(0.35);
     const startDelay = skill.startDelay ?? 0.15;
     const spacing = skill.spotDelay ?? 0.085;
@@ -8110,8 +8091,13 @@ export class BossMode {
   #resolveScaleHit(d) {
     const skill = d.skill;
     const radius = d.radius || 4.2;
-    this.fx?.play('fxFireRune', d.x, 0.35, d.z, Math.max(1.4, radius * 0.45));
-    this.fx?.play('fxFireBurst', d.x, 1.2, d.z, 1.2);
+    this.skillFx.fracture(skill.visual, d.x, d.z, radius);
+    if (skill.visual === 'blood') {
+      this.fx?.play('fxSwordSacred', d.x, 1.2, d.z, 1.4);
+      this.skillFx.impact('blood', d.x, 1.5, d.z, radius);
+    } else {
+      this.fx?.play('fxFireBurst', d.x, 1.2, d.z, 1.2);
+    }
     if (!d.authoritative) return;
     const hits = [];
     for (const p of this.players.values()) {
@@ -8143,7 +8129,13 @@ export class BossMode {
     for (let i = this.delayedHits.length - 1; i >= 0; i--) {
       const d = this.delayedHits[i];
       d.t += dt;
-      if (d.t < d.delay) continue;
+      if (d.t < d.delay) {
+        if (d.kind === 'scaleHit' && !d.falling && d.delay - d.t <= .36) {
+          d.falling = true;
+          this.skillFx.falling(d.skill.visual, d.x, d.z, d.delay - d.t);
+        }
+        continue;
+      }
       this.delayedHits.splice(i, 1);
       if (d.kind === 'slamWave') this.#resolveSlamWave(d);
       else if (d.kind === 'lavaWave') this.#startLavaWave(d.skill, d.x, d.z, d.heading);
@@ -8158,11 +8150,11 @@ export class BossMode {
   #resolveSlamWave(d) {
     const skill = d.skill;
     const radius = skill.waveRadius || 30;
-    this.skillFx.shockwave('thunder', {
+    this.skillFx.shockwave(skill.visual || 'thunder', {
       x: d.x, z: d.z, speed: Math.max(24, radius / 0.35), maxRadius: radius + 2,
     });
-    this.skillFx.ringBurst('thunder', { x: d.x, z: d.z, radius, count: 44, up: 4 });
-    this.fx?.play('fxArcBolt', d.x, 2.4, d.z, 2.2);
+    this.skillFx.ringBurst(skill.visual || 'thunder', { x: d.x, z: d.z, radius, count: 44, up: 4 });
+    if (skill.visual !== 'blood') this.fx?.play('fxArcBolt', d.x, 2.4, d.z, 2.2);
     if (!d.authoritative) return;
     const hits = [];
     for (const p of this.players.values()) {
@@ -8304,6 +8296,7 @@ export class BossMode {
     this.skillFx.ringBurst('fire', {
       x: d.x, z: d.z, radius, count: d.first ? 46 : 64, up: 5,
     });
+    this.skillFx.fracture('fire', d.x, d.z, radius);
     this.skillFx.shockwave('fire', { x: d.x, z: d.z, speed: 30, maxRadius: radius + 4 });
     if (d.first) {
       this.#shakeCamera(0.5);
@@ -8332,40 +8325,23 @@ export class BossMode {
 
   #spawnSafePillar(x, z, radius) {
     this.#clearSafePillar();
-    const h = 46;
     const group = new THREE.Group();
     group.position.set(x, 0, z);
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0x74e0ff, transparent: true, opacity: 0.4,
-      side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-    });
-    const geo = new THREE.CylinderGeometry(radius * 0.42, radius * 0.62, h, 24, 1, true);
-    geo.translate(0, h / 2, 0);
-    const column = new THREE.Mesh(geo, mat);
-    group.add(column);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xbdf6ff, transparent: true, opacity: 0.8,
-      side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-    });
-    const ringA = runeBand(bandGeometry(radius - 0.7, radius, 64), ringMat);
-    ringA.rotation.x = -Math.PI / 2;
-    ringA.position.y = 0.35;
-    group.add(ringA);
-    const ringB = runeBand(bandGeometry(radius * 0.36, radius * 0.46, 48), ringMat.clone());
-    ringB.rotation.x = -Math.PI / 2;
-    ringB.position.y = 1.1;
-    group.add(ringB);
+    const ringA = decal(radius, 'sanctum', 0x94ecff);
+    const ringB = crystal(4.8, 'frost');
+    ringB.position.y = 4;
+    group.add(ringA, ringB);
     this.scene.add(group);
-    this.safePillar = { x, z, radius, group, mat, ringA, ringB, t: 0 };
+    this.safePillar = { x, z, radius, group, ringA, ringB, t: 0 };
   }
 
   #updateSafePillar(dt) {
     const p = this.safePillar;
     if (!p) return;
     p.t += dt;
-    p.mat.opacity = 0.28 + Math.sin(p.t * 6) * 0.12;
+    p.ringA.material.opacity = .85 + Math.sin(p.t * 6) * .12;
     p.ringA.rotation.z += dt * 0.8;
-    p.ringB.rotation.z -= dt * 1.6;
+    p.ringB.rotation.y -= dt * 1.6;
     p.group.position.y = Math.sin(p.t * 2.2) * 0.3;
     // 本地船站在柱内：每隔半秒补一圈护盾光，告诉玩家“这里安全”
     p.shieldT = (p.shieldT || 0) + dt;
@@ -8493,7 +8469,7 @@ export class BossMode {
     if (this.hexMods.conductT > 0) {
       this.conductZones = this.conductZones || [];
       this.conductZones.push({ x, z, r: radius, t: this.hexMods.conductT, hit: new Set() });
-      this.fx.play('fxThunderRing', x, 0.5, z, 0.9);
+      this.skillFx.impact('thunder', x, 1.6, z, 4);
     }
     for (const p of this.players.values()) {
       if (!p.alive || p.invuln > 0) continue;
@@ -8730,7 +8706,7 @@ export class BossMode {
     if (this.healPacks.length >= BOSS_HEAL_PACK.max) return null;
     const pk = this.#makeHealPack(x, z);
     this.healPacks.push(pk);
-    this.fx.play('ring', x, 1.2, z, 1.6);
+    this.skillFx.impact('holy', x, 1.2, z, 1.6);
     return pk;
   }
 
@@ -8790,7 +8766,7 @@ export class BossMode {
       me.hp = Math.min(PLAYER_MAX_HP, me.hp + BOSS_HEAL_PACK.heal);
       this.#recordHeal(me.id, me.hp - hpBefore);
       this.#removeHealPack(i);
-      this.fx.play('ring', pk.x, 1.2, pk.z, 2.4);
+      this.skillFx.impact('holy', pk.x, 1.2, pk.z, 2.4);
       this.opts.onToast?.('💚 拾取医疗包 +' + BOSS_HEAL_PACK.heal + ' HP');
       this.net?.send({ t: 'healPack', x: pk.x, z: pk.z, by: this.myId });
       // 队伍血量以房主为准：本地回的血必须报上去，否则下一次 party 快照会把它抹掉
@@ -8835,25 +8811,12 @@ export class BossMode {
     );
     halo.rotation.x = -Math.PI / 2;
     halo.position.y = -1.9;
-    // 金色光柱：从水面直冲半空，隔着一整圈竞技场也能看见核心在哪
-    // （之前只在原地转一个八面体，玩家跑到外圈根本找不到）
-    const beam = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.55, 1.5, 34, 10, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xffc24a, transparent: true, opacity: 0.2,
-        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-      }),
-    );
-    beam.position.y = 34 * 0.5 - 2.1;
-    const beamCore = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.16, 0.4, 34, 8, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xfff0b8, transparent: true, opacity: 0.5,
-        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-      }),
-    );
-    beamCore.position.y = beam.position.y;
-    group.add(core, halo, beam, beamCore);
+    const star = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: astralMap('glint'), color: 0xffda83, transparent: true,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    }));
+    star.position.y = 2.35;
+    group.add(core, halo, star);
     group.position.set(x, 2.1, z);
     this.scene.add(group);
 
@@ -8896,7 +8859,7 @@ export class BossMode {
     this.scene.add(spikes);
 
     return {
-      x, z, group, core, halo, beam, beamCore,
+      x, z, group, core, halo, star,
       spikes, spikeMat, dangerRim, age: 0,
       life: BOSS_FIRE_CORE.life, spin: Math.random() * 6,
     };
@@ -8911,6 +8874,7 @@ export class BossMode {
   #clearFireCores() {
     for (const c of this.fireCores) {
       this.scene.remove(c.group);
+      c.star.material.dispose();
       c.group.traverse((o) => {
         if (!o.isMesh) return;
         o.geometry?.dispose();
@@ -8933,10 +8897,10 @@ export class BossMode {
     const spot = this.#coreSpot();
     this.fireCores.push(this.#makeFireCore(spot.x, spot.z));
     this.fireCoreT = 0;
-    this.fx.play('ring', spot.x, 1.2, spot.z, 2.2);
+    this.skillFx.impact('holy', spot.x, 2.4, spot.z, 5);
     if (this.isHost) {
       this.net?.send({ t: 'fireCoreSpawn', x: spot.x, z: spot.z });
-      this.opts.onToast?.('🔥 火力核心出现在中环（离 BOSS 约 40 米）！跟着金色光柱走，谁先吃到谁的 J 键齐射 ×3');
+      this.opts.onToast?.('🔥 火力核心出现在中环（离 BOSS 约 40 米）！寻找金色星晶，谁先吃到谁的 J 键齐射 ×3');
     }
   }
 
@@ -8952,9 +8916,12 @@ export class BossMode {
     c.group.rotation.y += dt * 1.7;
     c.group.position.y = 2.1 + Math.sin(this.stageElapsed * 2.2 + c.spin) * 0.3;
     c.halo.material.opacity = 0.4 + Math.sin(this.stageElapsed * 4 + c.spin) * 0.18;
-    // 光柱呼吸：亮度轻微起伏，远看像一根金柱在闪，而不是一根死板的圆柱
-    if (c.beam) c.beam.material.opacity = 0.17 + Math.sin(this.stageElapsed * 3.1 + c.spin) * 0.06;
-    if (c.beamCore) c.beamCore.material.opacity = 0.42 + Math.sin(this.stageElapsed * 5.2 + c.spin) * 0.16;
+    c.star.scale.setScalar(3.4 + .6 * Math.sin(this.stageElapsed * 4));
+    c.star.material.rotation = this.stageElapsed * .85;
+    if (c.age >= (c.nextEmber || 0)) {
+      c.nextEmber = c.age + .18;
+      this.skillFx.sparks({x:c.x, y:2.3, z:c.z, color:0xffb13e, count:3, up:6, spread:1.6});
+    }
 
     // 外圈铁钉：升 0.4s → 保持 2s → 降 1.5s → 落底空窗 1.2s，每次刷新都从水下开始。
     c.age += dt;
@@ -8999,9 +8966,8 @@ export class BossMode {
     if (!me?.alive) return;
     if (Math.hypot(me.boat.pos.x - c.x, me.boat.pos.z - c.z) > BOSS_FIRE_CORE.pickupRadius) return;
     this.overloadT = BOSS_FIRE_CORE.duration;
-    // 金色圣光球 = “吃到了强化”，比原来的纯光环更像道具
-    this.fx.play('ring', c.x, 1.6, c.z, 1.4);
-    this.fx.play('ring', c.x, 1.2, c.z, 3.4);
+    this.skillFx.impact('holy', c.x, 2, c.z, 4);
+    this.skillFx.sparks({x:c.x,y:2,z:c.z,color:0xffb740,count:16,up:8,spread:5});
     this.opts.onToast?.(
       `🔥 火力核心！J 键齐射 ×${BOSS_FIRE_CORE.shotMul}，`
       + `齐射总伤 ×${(BOSS_FIRE_CORE.shotMul * BOSS_FIRE_CORE.shotDamage).toFixed(1)}，`
@@ -9744,13 +9710,9 @@ export class BossMode {
     const b = this.boss;
     const radius = b.def?.radius || 5;
     const h = Math.max(2.6, (b.def?.height || 7) * 0.62);
-    // 只有第三关的雷龙是「冰霜 BOSS」：除落雷保留闪电外，技能都换成喷雪花。
-    // 第四关血魔虽然也飘雪（fxTheme=ice），但它的喷火/喷血/水柱必须按技能自己的元素走。
-    const frostBoss = b.def?.id === 'knight_thunder';
-    let v = skill.visual || 'fire';
-    // 第三关除落雷外都改成冰雪系，但新加的瞬影斩/跳劈已经声明 element:'thunder'，
-    // 必须按自己的雷系走，否则“雷霆”技能会变成一团雪花
-    if (frostBoss && skill.id !== 'thunder' && skill.element !== 'thunder') v = 'ice';
+    const v = skill.id === 'sweep'
+      ? (b.def?.id === 'knight_thunder' ? 'ice' : 'fire')
+      : skill.visual || (b.def?.fxTheme === 'ice' ? 'ice' : 'fire');
     const heading = info.heading ?? b.heading;
     const dx = Math.sin(heading);
     const dz = Math.cos(heading);
@@ -9851,7 +9813,7 @@ export class BossMode {
       }
       if (skill.kind === 'slam') {
         // 跳劈蓄力：落点下方雷光往上汇聚（玩家能看清“红圈中心就是砸点”）
-        this.skillFx.charge('thunder', {
+        this.skillFx.charge(v, {
           x: info.x, y: 1.6, z: info.z,
           duration: Math.max(0.5, tele * 0.85),
           radius: (skill.outerRadius || 22) * 0.5,
@@ -9886,11 +9848,11 @@ export class BossMode {
       }
       if (skill.kind === 'gate') {
         // 召唤门：BOSS 脚下先烧起一圈法阵，门在结算时才真正立起来
-        this.skillFx.charge('fire', {
+        this.skillFx.charge(v, {
           x: b.pos.x, y: 1.4, z: b.pos.z,
           duration: Math.max(0.6, tele * 0.8), radius: radius * 2.2,
         });
-        this.skillFx.ringBurst('fire', { x: b.pos.x, z: b.pos.z, radius: 10, count: 30, up: 5 });
+        this.skillFx.ringBurst(v, { x: b.pos.x, z: b.pos.z, radius: 10, count: 30, up: 5 });
         return;
       }
       if (skill.kind === 'grid') {
@@ -9962,7 +9924,12 @@ export class BossMode {
       const reach = skill.kind === 'path' ? 34 : (skill.range || 24);
       // particleFx: false 的技能完全不吃程序化粒子（第三关扇形劈砍就是这种），
       // 观感只留 Effekseer 的刀光，不再叠一层雷雾。
-      if (skill.particleFx !== false) {
+      if (['rushCombo','biteCombo','abyssSweep','bloodRend','heraldJudgement','seraphSunEdge'].includes(skill.id)) {
+        const stroke = { x: mx, y: h * .7, z: mz, heading, angle: skill.angle, range: reach };
+        this.skillFx.slash(v, stroke);
+        if (skill.id !== 'abyssSweep') this.skillFx.slash(v, { ...stroke, reverse: true, delay: .24 });
+        this.skillFx.impact(v, mx + dx * reach * .65, h * .7, mz + dz * reach * .65, 5);
+      } else if (skill.particleFx !== false) {
         this.skillFx.cone(v, {
           x: mx, y: h, z: mz, dx, dz,
           angle: skill.kind === 'path' ? 24 : (skill.angle || 55),
@@ -9998,16 +9965,18 @@ export class BossMode {
       }
     } else if (skill.kind === 'blink') {
       // 瞬移后的近战横扫：落点处甩出一道刀风（元素按技能走）
-      this.skillFx.cone(v, {
-        x: mx, y: h, z: mz, dx, dz,
-        angle: skill.angle || 130, range: (skill.radius || 10) * 0.9, duration: 0.5,
-      });
+      this.skillFx.slash(v, { x: mx, y: h * .65, z: mz, heading,
+        angle: skill.angle || 130, range: skill.radius || 10 });
       this.skillFx.ringBurst(v, {
         x: b.pos.x + dx * 4, z: b.pos.z + dz * 4, radius: 5, count: 22, up: 8,
       });
     } else if (skill.kind === 'ring') {
       // 尾扫：从 BOSS 自身向外扩散的一圈
-      this.skillFx.ringBurst(v === 'fire' ? 'water' : v, {
+      for (let i = 0; i < 3; i++) {
+        this.skillFx.slash(v, { x: b.pos.x, y: 2, z: b.pos.z, heading: heading + i * 2.094,
+          angle: 105, range: skill.radius || 18, delay: i * .06 });
+      }
+      this.skillFx.ringBurst(v, {
         x: b.pos.x, z: b.pos.z, radius: skill.radius || 18,
       });
     } else if (skill.kind === 'wave') {
@@ -10019,6 +9988,7 @@ export class BossMode {
     } else {
       // ground：落点在玩家身上（俯冲/落雷/阶段大招）
       // 落雷额外补一道"从天上劈下来"的 ef_lightning02（程序化 bolt 只画主闪，缺高度感）
+      if (skill.kind === 'ground') this.skillFx.fracture(v, info.x, info.z, skill.radius || 12);
       if (skill.skyFx) {
         this.fx?.play(skill.skyFx, info.x, skill.skyFxY ?? 8, info.z, skill.skyFxScale ?? 2.8);
       }
@@ -10755,7 +10725,7 @@ export class BossMode {
     const y = waveHeight(x, z, this.stageElapsed) + 0.7;
     // 下沉：一股被压起来的水柱；浮出：水柱更高 + 一圈冲击环，读作"破水而出"
     this.fx.play('toonWater', x, y, z, submerge ? 3.4 : 4.4);
-    this.fx.play('ring', x, y + 0.3, z, submerge ? 2.8 : 4.0);
+    this.skillFx.impact('water', x, y + 0.3, z, submerge ? 2.8 : 4.0);
   }
 
   // ---------- 小怪 ----------
@@ -11337,7 +11307,7 @@ export class BossMode {
         box.timer = 8 * (this.hexMods.boxRate || 1) * (this.#hexHas('boxes') ? 0.5 : 1);
         const type = this.#pickItemId();
         this.myItems[slot] = type;
-        this.fx.play('ring', box.x, 1.2, box.z);
+        this.skillFx.impact('holy', box.x, 1.2, box.z, 1.8);
         // 联动「寒霜补给」：开箱附赠短护盾
         if (this.hexMods.boxShield > 0) {
           this.localBoat.shieldTimer = Math.max(
@@ -12395,7 +12365,7 @@ export class BossMode {
    * 这样即使没有 JS 光束，也能读出“从我这根线打到 BOSS”的方向感。
    */
   #playComboFx(ax, az, bx, bz) {
-    this.fx.play('ring', ax, 1.8, az, 1.6);
+    this.skillFx.impact('holy', ax, 1.8, az, 1.6);
     for (let i = 1; i <= 4; i++) {
       const t = i / 4;
       const x = ax + (bx - ax) * t;
@@ -12456,7 +12426,7 @@ export class BossMode {
     // 救起只清自身状态；位姿仍由拥有这条船的一端写（客机别硬拉远端船）
     if (this.#ownsBoat(p)) p.boat.resetTo(p.boat.pos.x, p.boat.pos.z, p.boat.heading);
     p.boat.applyFx('shield', PLAYER_INVULN_TIME);
-    this.fx.play('ring', p.boat.pos.x, 1.2, p.boat.pos.z, 1.1);
+    this.skillFx.impact('holy', p.boat.pos.x, 1.2, p.boat.pos.z, 1.1);
     if (p.id === this.myId) this.opts.onToast?.('🛟 被队友救起！血量 50%');
   }
 
@@ -12470,15 +12440,9 @@ export class BossMode {
       }),
     );
     ring.rotation.x = -Math.PI / 2;
-    const beam = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.5, 2.4, 9, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0x7cf7c0, transparent: true, opacity: 0.22,
-        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-      }),
-    );
-    beam.position.y = 4.4;
-    group.add(ring, beam);
+    const beacon = crystal(3, 'jade');
+    beacon.position.y = 3.6;
+    group.add(ring, beacon);
     group.position.set(p.boat.pos.x, 0.4, p.boat.pos.z);
     this.scene.add(group);
     p.rescueMarker = group;
@@ -12504,13 +12468,13 @@ export class BossMode {
     switch (item) {
       case 'nitro':
         boat.applyFx('nitro');
-        this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 0.7);
+        this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 0.7);
         return;
       case 'shield':
         boat.applyFx('shield', behavior.duration || 3);
         this.#boatBarrier('shield:' + this.myId, 'shield', behavior.duration || 3);
         this.opts.onToast?.('🛡️ 护盾展开');
-        this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 1.8);
+        this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 1.8);
         return;
       case 'angel': {
         // 2026-11-22 用户口径：护盾只保自己，天使保全队（含 AI 队友）。
@@ -12570,7 +12534,7 @@ export class BossMode {
         // 协同伙伴：把队伍协同值直接拉满，并在 6 秒内不衰减（见 #updateCombo 的 comboPinT）
         const dur = behavior.duration || 6;
         this.#fillCombo(dur);
-        this.fx.play('ring', boat.pos.x, 1.4, boat.pos.z, 1.1);
+        this.skillFx.impact('holy', boat.pos.x, 1.4, boat.pos.z, 1.1);
         this.fx.play('fxMagic2Holy', boat.pos.x, 0.3, boat.pos.z, 0.6);
         audio.play('synergy');
         this.opts.onToast?.(this.comboCd > 0
@@ -12583,7 +12547,7 @@ export class BossMode {
         boat.applyFx('shield', 3);
         this.#boatBarrier('antimagn:' + this.myId, 'antimagn', 3);
         this.opts.onToast?.('🧿 反磁护盾');
-        this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 1.8);
+        this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 1.8);
         return;
       case 'ramcrest': {
         // 冲角护符：不发射弹道，给一个限时撞船增益（结算在 #update 的撞击段）
@@ -12591,7 +12555,7 @@ export class BossMode {
         const mul = behavior.ramMul || 3;
         this.ramBuff = { t: life, mul, cdScale: behavior.ramCdScale || 0.55 };
         this.opts.onToast?.(`🐗 冲角护符：${life} 秒内撞 BOSS 伤害 ×${mul}`);
-        this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 1.5);
+        this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 1.5);
         // 声爆冲击环 + 跟随船的冲角光罩（Barrior02，和 shield 的 Barrior01 区分开）
         this.fx.play('fxSonicBoom', boat.pos.x, 1.2, boat.pos.z, 0.55);
         this.#boatBarrier('ramcrest:' + this.myId, 'ramCrest', life);
@@ -12610,7 +12574,7 @@ export class BossMode {
         this.coronaT = Math.max(this.coronaT, life);
         // 只挂金色护罩和免抓计时，不写 boat.shieldTimer —— 否则会变成第二个全伤害护盾
         this.#boatBarrier('corona:' + this.myId, 'shield', life, { color: 0xffd76a });
-        this.fx.play('ring', boat.pos.x, 1.3, boat.pos.z, 1.6);
+        this.skillFx.impact('holy', boat.pos.x, 1.3, boat.pos.z, 1.6);
         this.opts.onToast?.(`☀️ 日冕护符：${life} 秒内免疫抓取与击飞`);
         return;
       }
@@ -12652,14 +12616,14 @@ export class BossMode {
     boat.applyFx('angel', life);
     this.#boatBarrier(`angel:${id}`, 'shield', life, { color: 0xffd76b, boat });
     this.fx.play('fxMagic2Holy', boat.pos.x, 0.25, boat.pos.z, 0.55);
-    this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 1.4);
+    this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 1.4);
   }
 
   /** 救援信标的落点演出：金色圣光球落在船上，尺度按船体来，不要糊满屏幕 */
   #playBeaconFx(boat) {
     if (!boat || !this.fx) return;
-    this.fx.play('ring', boat.pos.x, 1.2, boat.pos.z, 0.55);
-    this.fx.play('ring', boat.pos.x, 0.9, boat.pos.z, 1.0);
+    this.skillFx.impact('holy', boat.pos.x, 1.2, boat.pos.z, 0.55);
+    this.skillFx.impact('holy', boat.pos.x, 0.9, boat.pos.z, 1.0);
   }
 
   /**
@@ -12751,7 +12715,7 @@ export class BossMode {
       // 客机的诱饵要让主机也把 BOSS 引过去
       if (!this.isHost) this.net?.send({ t: 'bossLure', x, z, dur: def.lure });
     }
-    this.fx.play('ring', x, 1.1, z, 1.1);
+    this.skillFx.impact('holy', x, 1.1, z, 1.1);
   }
 
   #updateTraps(dt) {
@@ -12870,15 +12834,6 @@ export class BossMode {
         holder.add(rune);
         spinner.push({ mesh: rune, speed: (i % 2 ? -1 : 1) * (0.8 + i * 0.5) });
       }
-      const beam = new THREE.Mesh(
-        new THREE.CylinderGeometry(1.0, 2.6, 18, 12, 1, true),
-        new THREE.MeshBasicMaterial({
-          color: 0xffd76a, transparent: true, opacity: 0.12,
-          blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-        }),
-      );
-      beam.position.y = 9;
-      holder.add(beam);
       spinner.push({ mesh: gem, speed: 1.6 });
     } else {
       // 陨金坑：一圈金色碎岩 + 中心余烬，低矮但能挡船挡线
@@ -12924,7 +12879,7 @@ export class BossMode {
     const prop = { x, z, r: kind === 'stele' ? 3.4 : 4.6 };
     this.arena?.solidProps?.push(prop);
     this.arenaItemProps.push({ holder, prop, life, maxLife: life, kind, spinner });
-    this.fx.play('ring', x, 0.5, z, 1.5);
+    this.skillFx.impact('holy', x, 0.5, z, 1.5);
     return prop;
   }
 
@@ -12954,7 +12909,7 @@ export class BossMode {
     this.opts.onToast?.('⚓ 陨金锚锁定 BOSS 头顶，落点将砸出掩体');
   }
 
-  /** 星辉罗盘：BOSS 真身头顶竖金色光柱 + 旋转光环 */
+  /** 星辉罗盘：BOSS 真身头顶的星晶标记 */
   #showCompassMarker() {
     this.#clearCompassMarker();
     const g = new THREE.Group();
@@ -12968,17 +12923,9 @@ export class BossMode {
     );
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 1.2;
-    const beam = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.6, 4.2, 90, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: 0xffd76a, transparent: true, opacity: 0.12,
-        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
-      }),
-    );
-    beam.position.y = 45;
     const top = crystal(5, 'solar');
     top.position.y = 16;
-    g.add(ring, beam, top);
+    g.add(ring, top);
     this.scene.add(g);
     this.compassMarker = { group: g, ring, top };
   }
@@ -13134,7 +13081,7 @@ export class BossMode {
       this.projectiles.push(shot);
     }
     // 起手：船头一圈冲击环，明确"从船发出去"
-    this.fx.play('ring', boat.pos.x + fx * 2.2, 1.2, boat.pos.z + fz * 2.2, 0.7);
+    this.skillFx.impact('holy', boat.pos.x + fx * 2.2, 1.2, boat.pos.z + fz * 2.2, 0.7);
   }
 
   #updateProjectiles(dt) {
@@ -13471,6 +13418,7 @@ export class BossMode {
     const hz = m.pos.z + Math.cos(heading) * reach;
     // 配了 meleeFx 的小怪（螃蟹的钳击）整段交给 Effekseer，不再画贴图弯月；
     // meleeFx2 是可选的副特效（螃蟹：爪痕之外再补一圈小水花）
+    this.skillFx.impact(m.def.meleeFx ? 'water' : 'blood', hx, hy, hz, size * .58);
     if (m.def.meleeFx) {
       this.fx.play(m.def.meleeFx, hx, hy, hz, m.def.meleeFxScale ?? null);
       if (m.def.meleeFx2) {
@@ -13568,65 +13516,6 @@ export class BossMode {
   // ---------- 巨鲸鲨：吐泡泡（慢速弹幕） ----------
 
   /**
-   * 泡泡外壳材质：一层菲涅尔蓝膜 + 球顶高光。
-   * 为什么不用现成的 efk 贴图泡泡：泡泡要"在 3D 空间里慢慢飘 10 秒、能被船撞破"，
-   * 尺寸/位置得由 JS 逐帧控制（Effekseer 的粒子位置由它自己的模块算，追不上）；
-   * 也不用 MeshPhysicalMaterial 的 transmission —— 那要 envMap + 逐像素折射，
-   * 场上同时 6~8 颗泡泡时开销不值。Effekseer 负责"出口"和"破裂"两下爆发，
-   * 中间这段膜用一行菲涅尔着色器反而更通透。
-   */
-  #bubbleMaterial() {
-    if (this.bubbleMat) return this.bubbleMat;
-    this.bubbleMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTint: { value: new THREE.Color(0x8fe4ff) },   // 膜色（蓝）
-        uCore: { value: new THREE.Color(0x0e3f74) },   // 内部（深海蓝，让泡泡在亮背景上也有实体感）
-        uHi: { value: new THREE.Color(0xe8faff) },     // 高光点
-      },
-      vertexShader: `
-        varying vec3 vN;
-        varying vec3 vV;
-        void main() {
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vN = normalize(normalMatrix * normal);
-          vV = normalize(-mv.xyz);
-          gl_Position = projectionMatrix * mv;
-        }`,
-      fragmentShader: `
-        uniform vec3 uTint;
-        uniform vec3 uCore;
-        uniform vec3 uHi;
-        varying vec3 vN;
-        varying vec3 vV;
-        void main() {
-          vec3 n = normalize(vN);
-          vec3 v = normalize(vV);
-          // 边缘菲涅尔：气泡的"膜"在最外圈才亮，正面本来就是透的
-          float rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 2.6);
-          // 视线空间固定方向的高光斑：气泡质感全靠这一小片亮，没有它就是个蓝球
-          vec3 L = normalize(vec3(0.42, 0.72, 0.55));
-          float spec = pow(max(dot(n, L), 0.0), 26.0);
-          vec3 col = mix(uCore, uTint, 0.22 + 0.78 * rim);
-          col = mix(col, uHi, spec * 0.9);
-          float a = 0.26 + 0.60 * rim + spec * 0.55;
-          gl_FragColor = vec4(col, clamp(a, 0.0, 0.93));
-        }`,
-      transparent: true,
-      depthWrite: false,
-      // 用普通混合而不是加色：终焉关是极夜冰海，背景本来就亮，
-      // 加色泡泡在雪白浪花前会整个糊掉，看不出来就躲不掉。
-      blending: THREE.NormalBlending,
-      side: THREE.DoubleSide,
-    });
-    return this.bubbleMat;
-  }
-
-  #bubbleGeometry() {
-    if (!this.bubbleGeo) this.bubbleGeo = new THREE.SphereGeometry(1, 18, 14);
-    return this.bubbleGeo;
-  }
-
-  /**
    * 吐出一串泡泡。泡泡的世界位置逐帧由 JS 推（`arcs` 里的 type: 'bubble'）：
    * - 速度只有 6m/s 左右，朝"吐出的方向"缓慢修正（转向率 0.5rad/s），
    *   满速 30m/s 的船一脚油门就能甩开，慢船/停船才会被贴上；
@@ -13642,20 +13531,19 @@ export class BossMode {
     const mouthY = (m.def.fitHeight || 2.5) * 0.55;
     const speed = m.def.bubbleSpeed || 6.2;
     const r = 1.35;
-    const mat = this.#bubbleMaterial();
-    const geo = this.#bubbleGeometry();
-
     for (let i = 0; i < count; i++) {
       const spread = (i - (count - 1) / 2) * 0.30;
       const dir = heading + spread;
-      const mesh = new THREE.Mesh(geo, mat);
+      const mesh = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: astralMap('rime'), depthWrite: false, transparent: true, toneMapped: false,
+      }));
       mesh.renderOrder = 3;
       mesh.position.set(
         m.pos.x + Math.sin(dir) * bodyR * 0.9,
         mouthY,
         m.pos.z + Math.cos(dir) * bodyR * 0.9,
       );
-      mesh.scale.setScalar(r);
+      mesh.scale.setScalar(2 * r);
       this.scene.add(mesh);
       this.arcs.push({
         type: 'bubble',
@@ -13673,17 +13561,16 @@ export class BossMode {
         targetId,
         source: `🫧 ${m.def.name}·泡泡`,
         t: 0,          // `#updateArcs` 里通用的计时字段，泡泡只把它当播放进度
-        shared: true,  // 几何体/材质是全池共用的，销毁时不能 dispose
+        nextMist: 0,
       });
     }
-    // 出口那一口气：嘴部位置播一发蓝色水环（fxMagic1Water 按 0.2 倍缩放）
-    this.fx?.play('fxMagic1Water', m.pos.x + Math.sin(heading) * bodyR, mouthY,
-      m.pos.z + Math.cos(heading) * bodyR, 0.2);
+    this.skillFx.impact('water', m.pos.x + Math.sin(heading) * bodyR, mouthY,
+      m.pos.z + Math.cos(heading) * bodyR);
   }
 
   /** 泡泡破裂：先放特效再结算伤害（伤害只结算本机，其它船各自算自己的） */
   #popBubble(a, i, hitPlayer = null) {
-    this.fx?.play('fxMagic1Water', a.pos.x, a.pos.y, a.pos.z, 0.55);
+    this.skillFx.impact('ice', a.pos.x, a.pos.y, a.pos.z, 3);
     this.fx?.play('minionWaterSplash', a.pos.x, 0.6, a.pos.z, 0.14);
     if (hitPlayer) {
       this.#damagePlayer(hitPlayer.id, a.dmg, {
@@ -13702,9 +13589,8 @@ export class BossMode {
     if (a.fxKey) this.fx.stopAttached(a.fxKey);
     if (a.mesh) {
       this.scene.remove(a.mesh);
-      // 泡泡的球体几何与材质是全池共用的，逐个 dispose 会让剩下的泡泡一起变黑
       if (!a.shared) {
-        a.mesh.geometry.dispose();
+        if (!a.mesh.isSprite) a.mesh.geometry.dispose();
         a.mesh.material.dispose();
       }
     }
@@ -13713,6 +13599,8 @@ export class BossMode {
 
   /** 弹体飞到终点时的统一结算：先播命中特效，再扣本机血 */
   #resolveArcHit(a) {
+    const theme = a.type === 'blade' ? 'blood' : a.hitFx === 'minionBoltHit' ? 'thunder' : 'ice';
+    this.skillFx.impact(theme, a.to.x, a.to.y, a.to.z, 2.6);
     if (a.hitFx) this.fx.play(a.hitFx, a.to.x, a.to.y, a.to.z);
     if (a.targetId !== this.myId) return;
     const p = this.players.get(a.targetId);
@@ -13767,10 +13655,12 @@ export class BossMode {
         // 水里上下轻微起伏 + 自转：静止的球看着像贴图，动起来才像泡
         a.pos.y = a.baseY + Math.sin(a.age * 2.1 + a.wobble) * 0.32;
         a.mesh.position.copy(a.pos);
-        a.mesh.rotation.y += dt * 0.8;
-        a.mesh.rotation.x += dt * 0.35;
-        const pulse = 1 + Math.sin(a.age * 3.3 + a.wobble) * 0.05;
-        a.mesh.scale.setScalar(a.r * pulse);
+        a.mesh.material.rotation = a.wobble + a.age * 1.7;
+        a.mesh.scale.setScalar(2 * a.r * (1 + Math.sin(a.age * 3.3 + a.wobble) * .05));
+        if (a.age >= a.nextMist) {
+          this.skillFx.mistTrail(a.pos, a.pos.y - .9, {x:Math.sin(a.heading),z:Math.cos(a.heading)});
+          a.nextMist = a.age + .12;
+        }
 
         // 碰船即破：横向距离按泡泡半径 + 船体 2.2m，竖直方向给 3.2m 容差。
         // 任何一艘船碰上都会破（多人时队友也能替你挡），但只结算本机那一份伤害。
@@ -13809,7 +13699,7 @@ export class BossMode {
       if (!a.mesh) continue;
       this.scene.remove(a.mesh);
       if (!a.shared) {
-        a.mesh.geometry.dispose();
+        if (!a.mesh.isSprite) a.mesh.geometry.dispose();
         a.mesh.material.dispose();
       }
     }
@@ -14058,7 +13948,7 @@ export class BossMode {
             const rig = this.charRigs.get(p.id);
             if (rig?.loaded && rig.currentKey !== e.fp) {
               const once = !FOOT_BASE_POSES.has(e.fp);
-              rig.play(e.fp, { fade: once ? 0.08 : 0.16, once });
+              rig.play(e.fp, { fade: once ? 0.08 : 0.16, once, rollGhost: false });
             }
           }
         }
@@ -15119,7 +15009,6 @@ export class BossMode {
   }
 
   dispose() {
-    this.#clearFootFx();
     for (const sh of this.heroShields.values()) sh.dispose();
     this.heroShields.clear();
     clearTimeout(this._stageResultTimer);
@@ -15482,7 +15371,6 @@ export class BossMode {
         const k = zone.t / warn;
         zone.ring.material.opacity = 0.6 + k * 0.4;
         zone.ring.rotation.z = k * 0.65;
-        if (zone.column) zone.column.visible = false;
         continue;
       }
       const k = zone.t - warn;
@@ -15494,13 +15382,9 @@ export class BossMode {
       zone.ring.material.opacity = zone.kind === 'poison'
         ? 0.24 + Math.sin(k * 4) * 0.05
         : 0.85 * (1 - p);
-      // 熔岩柱沿用原来的实体表现；落石/毒雾/尖刺一律交给 Effekseer，
-      // 不再手搓圆柱/圆锥（那正是玩家看到的"绿色圆盘"和"灰色三角锥"）
-      if (zone.column) {
-        zone.column.visible = true;
-        zone.column.scale.set(1, 0.4 + p * 1.6, 1);
-        zone.column.position.y = 2 + p * 3;
-        zone.column.material.opacity = 0.9 * (1 - p * 0.55);
+      if (zone.kind === 'lava' && !zone.erupted) {
+        zone.erupted = true;
+        this.skillFx.pillar('fire', { x:zone.x, z:zone.z, radius:cfg.r, height:12, duration:cfg.life });
       }
       if (cfg.dot) {
         // 毒雾：在存续时间里反复结算（只扣本机角色）
@@ -15603,22 +15487,8 @@ export class BossMode {
     const ring = decal(r, 'omen', cfg.ring, 0.7);
     ring.position.set(x, 0.09, z);
     this.scene.add(ring);
-    // 只有熔岩柱保留实体柱体；新增危险物完全交给 Effekseer
-    let column = null;
-    if (kind === 'lava') {
-      column = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.34, r * 0.7, 8, 12, 1, true),
-        new THREE.MeshBasicMaterial({
-          color: 0xff8a2a, transparent: true, opacity: 0.85,
-          depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-        }),
-      );
-      column.position.set(x, 2, z);
-      column.visible = false;
-      this.scene.add(column);
-    }
     this.lavaZones.push({
-      kind, x, z, r, t: 0, hit: false, tick: 0.35, fxPlayed: false, fxTimer: 0, ring, column,
+      kind, x, z, r, t: 0, hit: false, tick: 0.35, fxPlayed: false, fxTimer: 0, ring, erupted: false,
     });
   }
 
@@ -15627,11 +15497,6 @@ export class BossMode {
     this.scene.remove(zone.ring);
     zone.ring.geometry.dispose();
     zone.ring.material.dispose();
-    if (zone.column) {
-      this.scene.remove(zone.column);
-      zone.column.geometry.dispose();
-      zone.column.material.dispose();
-    }
   }
 
   #clearLavaZones() {
@@ -15639,11 +15504,6 @@ export class BossMode {
       this.scene.remove(zone.ring);
       zone.ring.geometry.dispose();
       zone.ring.material.dispose();
-      if (zone.column) {
-        this.scene.remove(zone.column);
-        zone.column.geometry.dispose();
-        zone.column.material.dispose();
-      }
     }
     this.lavaZones = [];
   }
@@ -16168,7 +16028,7 @@ export class BossMode {
     const maxHp = me.maxHp || PLAYER_MAX_HP;
     me.hp = Math.min(maxHp, me.hp + Math.round(maxHp * 0.35));
     me.invuln = Math.max(me.invuln || 0, 1.2);
-    this.fx.play('ring', me.boat.pos.x, 1.6, me.boat.pos.z, 2.2);
+    this.skillFx.impact('holy', me.boat.pos.x, 1.6, me.boat.pos.z, 2.2);
     if (this.hexMods.rewind && this.rewindSnap && this.boss && !this.boss.dead) {
       this.boss.hp = Math.max(this.boss.hp, this.rewindSnap.hp);
     }
@@ -16382,7 +16242,7 @@ export class BossMode {
       if (me?.alive) {
         const maxHp = me.maxHp || PLAYER_MAX_HP;
         me.hp = Math.min(maxHp, me.hp + Math.round(maxHp * 0.15));
-        this.fx.play('ring', me.boat.pos.x, 1.4, me.boat.pos.z, 1.0);
+        this.skillFx.impact('holy', me.boat.pos.x, 1.4, me.boat.pos.z, 1.0);
       }
       this.opts.onToast?.(teamMode ? '🩹 全队弃牌换血：各回复 15% 生命' : '🩹 弃牌换血：回复 15% 生命');
     }

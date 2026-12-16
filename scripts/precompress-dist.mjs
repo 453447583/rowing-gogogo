@@ -8,7 +8,8 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dist = path.join(root, 'dist');
+// 支持传入目标目录（相对项目根目录或绝对路径）；不传时默认处理 dist。
+const dist = path.resolve(root, process.argv[2] || 'dist');
 
 // 文本用 q9（压缩率高、体积小），GLB/BIN 用 q5（Meshopt 已是二进制，q11 收益极小且很慢）。
 const TEXT_EXT = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.xml', '.txt', '.map']);

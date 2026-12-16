@@ -123,7 +123,7 @@ export class WalletPanel {
           <button class="ws-ach-tab" type="button" data-ws="ach" title="查看成就">成 就</button>
           <label class="ws-search">
             <input type="text" data-ws="q" autocomplete="off" spellcheck="false"
-              placeholder="输入想找的道具名，比如 浪花框">
+              placeholder="搜索外观、姿势或尾焰">
             <span>搜 索</span>
           </label>
           <div class="ws-bal"><span class="ws-gem" aria-hidden="true"></span><b data-ws="pts">0</b><i data-ws="balnote">积分</i></div>
@@ -205,6 +205,15 @@ export class WalletPanel {
         this.filter = tab.dataset.wsFilter;
         this.page = 0;
         audio.play('uiClick', { gap: 0 });
+        this.#render();
+        return;
+      }
+      const fav = e.target.closest?.('[data-ws-favorite]');
+      if (fav) {
+        const key = fav.dataset.wsFavorite;
+        const favorites = this.#favorites();
+        if (favorites.has(key)) favorites.delete(key); else favorites.add(key);
+        try { localStorage.setItem(this.#favoriteKey(), JSON.stringify([...favorites])); } catch { /* storage may be unavailable */ }
         this.#render();
         return;
       }
@@ -456,7 +465,14 @@ export class WalletPanel {
     if (this.filter === 'afford') arr = arr.filter((it) => !(Number(inv[it.key]) > 0) && pts >= it.cost);
     else if (this.filter === 'owned') arr = arr.filter((it) => (Number(inv[it.key]) || 0) > 0);
     else if (this.filter === 'equipped') arr = arr.filter((it) => this.#wearing(it));
+    else if (this.filter === 'favorites') arr = arr.filter((it) => this.#favorites().has(it.key));
     return arr;
+  }
+
+  #favoriteKey() { return `rr-shop-favorites:${this.getName() || 'guest'}`; }
+  #favorites() {
+    try { return new Set(JSON.parse(localStorage.getItem(this.#favoriteKey()) || '[]').filter((k) => SHOP_MAP[k])); }
+    catch { return new Set(); }
   }
 
   #render() {
@@ -607,7 +623,7 @@ export class WalletPanel {
       return `<span class="ws-tab act" aria-hidden="true">我的背包</span>
         <span class="ws-tab" aria-hidden="true">共 ${n} 件</span>`;
     }
-    const filters = [['all', '全 部'], ['afford', '可兑换'], ['owned', '已拥有'], ['equipped', '使用中']];
+    const filters = [['all', '全 部'], ['afford', '可兑换'], ['owned', '已拥有'], ['equipped', '使用中'], ['favorites', '收藏']];
     return filters.map(([id, name]) => (
       `<button class="ws-tab${this.filter === id ? ' act' : ''}" type="button" data-ws-filter="${id}">${name}</button>`
     )).join('');
@@ -631,6 +647,7 @@ export class WalletPanel {
     const afford = pts >= it.cost;
     const ticket = it.type === 'ticket';
     const sel = this.picked === it.key;
+    const favorite = this.#favorites().has(it.key);
 
     let badge = '';
     if (equipped) badge = '<b class="ws-badge own">使用中</b>';
@@ -669,6 +686,7 @@ export class WalletPanel {
       <article class="${cls}" data-ws-pick="${it.key}">
         <div class="ws-top t-${it.type}" style="--c:${it.color || '#D9A06B'}">
           ${badge}
+          <button class="ws-favorite${favorite ? ' on' : ''}" type="button" data-ws-favorite="${it.key}" aria-pressed="${favorite}" aria-label="${favorite ? '取消收藏' : '收藏'}"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 21 3.7 12.7C-2 6.9 5.9 -1 12 5.3 18.1 -1 26 6.9 20.3 12.7Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></button>
           <div class="ws-art">${this.#art(it)}</div>
         </div>
         <div class="ws-cardbody">
@@ -867,7 +885,7 @@ export class WalletPanel {
             <div class="ws-posestage" data-ws="ornstage"></div>
             <div class="ws-posecap">
               <b>${esc(orn?.name || '随船摆件')}</b>
-              <span>${esc(orn?.desc || '装备后会出现在船尾驾驶位旁')}</span>
+              <span>拖动旋转 · 双击复位</span>
             </div>
           </div>` : `
           <div class="ws-plate">

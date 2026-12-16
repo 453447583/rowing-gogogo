@@ -84,8 +84,9 @@ export const ORIGINAL_MAPS = [
         points: [[12, 76], [0, 67], [-13, 84], [-26, 101], [-39, 118], [-52, 136], [-64, 148]],
       },
     ],
-    // Dedicated offshore result scene: clear of the river course and canyon props.
-    podium: { x: -205, z: -205, heading: 0 },
+    // Put the result scene in the canyon basin. The previous offshore anchor sat
+    // on the procedural mountain ring, which crossed the podium camera view.
+    podium: { x: 0, z: 0, heading: 0 },
     // 峡谷：窄河道具偏一侧，主轴始终留一条可过的干净线
     courseProps: [
       { kind: 'flag', at: 0.0 },
@@ -159,8 +160,9 @@ export const ORIGINAL_MAPS = [
       apex: 14,
       entryDepth: 0,
     },
-    // Southwest open water, outside both the island ring and shortcut corridors.
-    podium: { x: -190, z: -160, heading: 0 },
+    // South of the central island ring and inside the mountain backdrop, with
+    // enough water between the ceremony camera and the surrounding ridge.
+    podium: { x: 0, z: 170, heading: 0 },
     // 湖泊：宽水面路线多，漩涡放在偏侧不挡主环线
     courseProps: [
       { kind: 'flag', at: 0.0 },
@@ -1063,7 +1065,23 @@ export const ORIGINAL_MAPS = [
   },
 ];
 
-export const MAPS = ORIGINAL_MAPS.map(voyageMap);
+export const MAPS = ORIGINAL_MAPS.map(base => {
+  const map = voyageMap(base);
+  if (map.voyage) return map;
+  // Keep fixed station numbers for the bridge, moving props and waterfall.
+  const river = map.id === 'baked';
+  const gates = map.gates.map(([x,z],i)=>{
+    if (river && i>=133 && i<=154) x+=24*Math.sin((i-133)*Math.PI/7)*Math.sin((i-133)*Math.PI/21);
+    if (!river && i>=56 && i<=62) z+=[0,-17,13,0,-16,12,0][i-56];
+    return [x,z];
+  });
+  const widths = gates.map((_,i)=>{
+    const throats = river ? [37,63,124,148,172] : [19,34,58];
+    const d = Math.min(...throats.map(g=>Math.abs(g-i)));
+    return map.gateWidth - Math.max(0,1-d/(river?6:3))*(river?3.6:1.7);
+  });
+  return { ...map, gates, widths, difficulty: 4, dives: [] };
+});
 export function getMap(id) {
   return MAPS.find((m) => m.id === id) || MAPS[0];
 }

@@ -987,7 +987,7 @@ export class CharacterRig {
   /**
    * 播放语义动作。once=true 时播完自动回到 basePose；hold=true 则停在最后一帧（死亡）。
    */
-  play(key, { fade = 0.18, once = false, hold = false, loop = true, speed = 1 } = {}) {
+  play(key, { fade = 0.18, once = false, hold = false, loop = true, speed = 1, rollGhost = true } = {}) {
     if (!this.mixer) return;
     // 坐姿小动作缺段时必须早退：下面那套「攻击兜底」会把坐在艇上的角色
     // 拉起来挥一剑（磐盾 24 段素材没有 sitFidget，用户反馈「坐艇时经常站起来」）。
@@ -1047,7 +1047,7 @@ export class CharacterRig {
       this.onceHold = !!hold;
       // 翻滚残影：所有角色的 dodge 统一留一串快速身影（见 #spawnRollGhost）。
       // 缺段退回时 resolved 不是 dodge，不会误触发。
-      if (resolved === 'dodge') {
+      if (resolved === 'dodge' && rollGhost) {
         this.__rollGhostT = next.getClip?.()?.duration || 0.4;
         this.__rollGhostAcc = ROLL_GHOST_GAP;   // 起手立刻留第一具
       }

@@ -10,7 +10,6 @@ import { BUILDING_SCALE } from './PvpLaneSystem.js';
  *
  * 视觉（2026-12-10 重做，对齐 LOL Howling Abyss 参考图）：
  *   - 地面：程序化雪地贴图，中央一条石板路（CanvasTexture，无外部图片）
- *   - 冰块：程序化半透明白色圆顶冰丘，浮在冰面上（下半沉入），左右匀称散布路两侧
  *   - 草丛：hazard_kelp.glb 密铺成 6 坨（每方 3 坨），深蓝近地板色 + 地面阴影，触发 LOL 草丛隐身
  *   - 烽火：arena_brazier.glb 冰雪火盆塔（2026-12-12 换混元3D 模型）+ 暖光呼吸（无 Effekseer 火焰）
  *   - 冷色调：整体蓝紫冰雪氛围
@@ -22,43 +21,25 @@ import { BUILDING_SCALE } from './PvpLaneSystem.js';
 const KELP_URL = '/models/hazards/hazard_kelp.glb';
 const TORCH_URL = '/models/props/arena_brazier.glb'; // 2026-12-12 换混元3D 冰雪烽火台；仍不挂火焰，只留暖光
 const SHOP_HUT_URL = '/models/props/arena_shop_hut.glb'; // 2026-12-13 换混元3D 商店小屋；命中盒/光环保留
+const ICE_DOME_URL = '/models/props/arena_ice_dome.glb';
 const FLOOR_Y = 0.45; // 必须明显高于水面，否则和 y=0 的水面 z-fighting → 整屏闪
 const LANE_HALF = 9; // 石板路半宽（兵线 ±7 加余量；布景摆位沿用）
 // 2026-12-15 A2：石板路视觉收窄到 ±7.2、路沿贴近兵线边界（可走区仍由 LANE_HALF_WIDTH 判定）。
 const LANE_VISUAL_HALF = 7.2;
 
-/**
- * 半透明「圆顶冰丘」（对齐参考图：白色半球浮在冰面，下半沉入冰里）。
- * 用程序化上半球 + 轻度顶点起伏，比整块 iceberg_large GLB 更贴参考图，
- * 且无外部资源/异步克隆。返回可直接挂进场景的 Mesh。
- */
 function makeIceDome(radius, height) {
-  const geo = new THREE.SphereGeometry(
-    radius, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.52, // 上半球再多一点，底部好沉进冰面
-  );
-  // 顶点起伏：让圆顶有自然冰丘的不规则，不是死板的光滑半球
+  const geo = new THREE.SphereGeometry(radius, 20, 10, 0, Math.PI * 2, 0, Math.PI * 0.52);
   const pos = geo.attributes.position;
   const v = new THREE.Vector3();
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i);
-    const k = 1 + 0.10 * Math.sin(v.x * 1.7 + v.z * 1.1) + 0.06 * Math.cos(v.z * 2.3 - v.x * 0.9);
-    v.x *= k; v.z *= k;
-    pos.setXYZ(i, v.x, v.y, v.z);
+    const k = 1 + 0.1 * Math.sin(v.x * 1.7 + v.z * 1.1) + 0.06 * Math.cos(v.z * 2.3 - v.x * 0.9);
+    v.x *= k; v.z *= k; pos.setXYZ(i, v.x, v.y, v.z);
   }
   geo.computeVertexNormals();
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xdce9f8,
-      emissive: 0x7fa6cc,
-      emissiveIntensity: 0.2,
-    roughness: 0.42,
-    metalness: 0.05,
-    transparent: true,
-    opacity: 0.9,
-    flatShading: false,
-    depthWrite: true,
-  });
+  const mat = new THREE.MeshStandardMaterial({ color: 0xdce9f8, emissive: 0x7fa6cc, emissiveIntensity: 0.2, roughness: 0.42, metalness: 0.05, transparent: true, opacity: 0.9 });
   const mesh = new THREE.Mesh(geo, mat);
-  mesh.scale.y = height / radius; // 压扁成冰丘而不是正球
+  mesh.scale.y = height / radius;
   return mesh;
 }
 
@@ -423,6 +404,7 @@ export class ArenaPvpArena {
     await Promise.all([
       loadProp(KELP_URL).catch(() => null),
       loadProp(TORCH_URL).catch(() => null),
+      loadProp(ICE_DOME_URL).catch(() => null),
     ]);
     if (this.disposed) return;
     this._shadowTex = makeBrushShadowTexture();
@@ -444,12 +426,30 @@ export class ArenaPvpArena {
       }
       for (const spot of iceSpots) {
         if (this.disposed) return;
-        const dome = makeIceDome(spot.r, spot.h);
-        // 底部沉入冰面：球体原点在赤道，抬到 FLOOR_Y - h*0.28 让下缘埋进雪里
-        this.#place(dome, {
-          x: spot.x, z: spot.z, y: FLOOR_Y - spot.h * 0.28,
-          ry: Math.random() * Math.PI * 2, tag: 'ice',
-        });
+        let dome = null;
+        try {
+          dome = await cloneProp(ICE_DOME_URL, spot.r * 2, { by: 'max' });
+        } catch { dome = null; }
+        if (dome) {
+          // cloneProp 把底部贴在 y=0；原雪顶冰丘高度/宽度比约 0.64，按目标高度压扁到参考图那种矮冰丘
+          dome.updateMatrixWorld(true);
+          const h0 = new THREE.Box3().setFromObject(dome).getSize(new THREE.Vector3()).y;
+          dome.scale.y *= spot.h / Math.max(0.01, h0);
+          dome.updateMatrixWorld(true);
+          const base = new THREE.Box3().setFromObject(dome);
+          dome.position.y -= base.min.y;
+          this.#place(dome, {
+            x: spot.x, z: spot.z, y: FLOOR_Y - spot.h * 0.12,
+            ry: Math.random() * Math.PI * 2, tag: 'ice',
+          });
+        } else {
+          const fallback = makeIceDome(spot.r, spot.h);
+          // 底部沉入冰面：球体原点在赤道，抬到 FLOOR_Y - h*0.28 让下缘埋进雪里
+          this.#place(fallback, {
+            x: spot.x, z: spot.z, y: FLOOR_Y - spot.h * 0.28,
+            ry: Math.random() * Math.PI * 2, tag: 'ice',
+          });
+        }
       }
 
       // 2) LOL 草丛：每方 3 坨密铺海草，深蓝近地板色 + 地面阴影贴图。

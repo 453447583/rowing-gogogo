@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createGLTFLoader } from './gltfLoader.js';
+import { cloneProp } from './propLoader.js';
 
 const SPOT_COLORS = [0xff5a4d, 0x4fc3ff, 0xffd166, 0x8affc1];
 
@@ -26,6 +27,7 @@ export class PodiumStage {
     this.group.name = 'PodiumStage';
     this.time = 0;
     this.disposed = false;
+    this.trophy = null;
 
     this._lights = [];
     this._buildLights();
@@ -37,7 +39,7 @@ export class PodiumStage {
     tex.flipY = false;
     this._led = { ctx: cv.getContext('2d'), tex, lastKey: null };
     this._drawLed();
-    this.ready = createGLTFLoader().loadAsync('/models/wave_gp.glb').then(({ scene }) => {
+    this.ready = createGLTFLoader().loadAsync('/models/wave_gp.glb').then(async ({ scene }) => {
       this.model = scene;
       if (this.disposed) return this._freeModel();
       const display = scene.getObjectByName('Display');
@@ -45,6 +47,29 @@ export class PodiumStage {
       display.material.needsUpdate = true;
       this._selectStage();
       this.group.add(scene);
+    // 冠军奖杯：混元3D 静态道具，按高度归一化到 3.2m，摆在冠军身后、LED 屏前方。
+    // 注意 Game.showPodium 换场时会 traverse podiumGroup 并 dispose 所有 mesh，
+    // 所以这里必须给奖杯克隆独立几何/材质，不能沿用 propLoader 的共享资源。
+    try {
+      const trophy = await cloneProp('/models/props/podium_trophy.glb', 3.2, { by: 'height' });
+      if (this.disposed) return;
+      trophy.name = 'PodiumTrophy';
+      trophy.position.set(0, 1.0, 2.55);
+      trophy.rotation.y = Math.PI;
+      trophy.traverse((o) => {
+        if (!o.isMesh || !o.material) return;
+        o.geometry = o.geometry.clone();
+        o.material = Array.isArray(o.material)
+          ? o.material.map((m) => m.clone())
+          : o.material.clone();
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) { m.side = THREE.DoubleSide; m.needsUpdate = true; }
+      });
+      this.group.add(trophy);
+      this.trophy = trophy;
+    } catch (err) {
+      console.warn('[PodiumStage] 奖杯加载失败，沿用无奖杯舞台', err);
+    }
     }).catch(err => console.error('领奖台加载失败', err));
 
     // 临时开启真实阴影：第一次进舞台记录原状态并检查引用计数，
@@ -180,6 +205,10 @@ export class PodiumStage {
       l.target.position.z = -1 + Math.cos(a * 0.8) * 3;
       l.light.intensity = 140 + Math.sin(t * 2 + i) * 40;
     });
+    if (this.trophy) {
+      this.trophy.rotation.y = Math.PI + Math.sin(t * 0.55) * 0.32;
+      this.trophy.position.y = 1.0 + Math.sin(t * 1.6) * 0.06;
+    }
 
   }
 
@@ -206,6 +235,7 @@ export class PodiumStage {
     }
     if (this.group.parent) this.group.parent.remove(this.group);
     if (this.model) this._freeModel();
+    this.trophy = null;
     this._led.tex.dispose();
     for (const {light} of this._lights) light.dispose?.();
     this._lights.length = 0;

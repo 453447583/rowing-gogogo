@@ -167,6 +167,9 @@ export class Game {
     // （大浪、开场镜头、浪跳、布景分组）不用逐个加分支，少改动就少漏洞。
     // 唯一差异用 this.challenge 单独标记：幽灵（影子）只在这个模式里出现。
     this.challenge = opts.startMsg.mode === 'challenge';
+    this.driftTraining = !!opts.startMsg.driftTraining;
+    this.driftTrainingStep = 0;
+    this.driftTrainingReverseSeen = false;
     this.mode = this.challenge ? 'race' : (opts.startMsg.mode || 'race');
     // 海啸级大浪只在竞速 / 道具模式启用；其它模式走平静海面（视觉与物理同源）
     setBigWaves(this.mode === 'race' || this.mode === 'item');
@@ -402,13 +405,16 @@ export class Game {
     this.env = new Environment(this.scene, this.mapDef, {
       renderer: this.renderer, isBoss: this.isBoss, quality: this.quality, water: this.water,
     });
+    // 竞技场使用自己的圆形冰场。Environment 的通用远景布景包含赛道礁石，
+    // 会漂在圆场外形成穿帮的浮石，竞技场不需要这层布景。
+    if (this.isArena && this.env.dressing?.group) this.env.dressing.group.visible = false;
     this.track = this.isSkyTower
       ? new SkyTowerArena(this.scene)
       : this.isArena
         ? new ArenaPvpArena(this.scene, this.fx)
         : this.isBoss
           ? new BossArena(this.scene, BOSS_ARENA)
-          : new Track(this.scene, this.mapDef, { mode: this.mode, water: this.water });
+          : new Track(this.scene, this.mapDef, { mode: this.mode, water: this.water, raceQuality: () => this.quality });
     if (this.isSkyTower) {
       // Environment 的渐变天空/地形在云端会穿帮，整组隐藏（灯也在组里，等于一起关掉）：
       // 天梯的天空/灯光全部由 SkyTowerScenery 自己按天气重建。
@@ -544,6 +550,23 @@ export class Game {
         getBoats: () => this.boats,
         getRank: (id) => this.#rankOf(id),
         getGate: (id) => this.progressMap.get(id)?.gate ?? 0,
+        getLap: (id) => this.progressMap.get(id)?.lap ?? 1,
+        onGateTeleport: (id, gateIndex, lap) => {
+          const progress = this.progressMap.get(id);
+          if (!progress || id !== this.myId) return;
+          const count = this.track.gates.length;
+          progress.gate = ((gateIndex % count) + count) % count;
+          progress.lap = Math.max(progress.lap || 1, lap || 1);
+          progress.prog = this.#progAt(this.localBoat.pos, progress.lap);
+          this.localBoat.gateHint = progress.gate;
+          this.gateGrace = 1.2;
+          this.wrongWayTimer = 0;
+          this.wrongWayShown = false;
+          this.net.send({
+            t: 'gate', id, gate: (progress.gate - 1 + count) % count,
+            lap: progress.lap,
+          });
+        },
         // 组队赛制下道具要区分队友/对手（漩涡可命中队友、剑刃风暴会挡住队友等）
         isTeammate: (a, b) => this.isTeammate(a, b),
         // 道具提示（获得/使用/被挡…）也并入中央提示条：竞速与道具共用同一套版式，
@@ -734,6 +757,7 @@ export class Game {
       // 天空）照常使用，已经生成好的岸影也不会重算。
       this.colliders = [];
       this.bossMode = new SkyTowerMode({
+        realSky: this.env.realSky,
         scene: this.scene,
         fx: this.fx,
         net: this.net,
@@ -879,7 +903,16 @@ export class Game {
         this.localBoat = boat;
         this.myEntry = entry;
         // 出弯小喷 / 双喷的中央提示（只有本地船挂，AI 不弹字）
-        boat.onDriftBoost = (n) => this.#noteDriftBoost(n);
+        boat.onDriftBoost = (n) => {
+          this.#noteDriftBoost(n);
+        };
+        boat.onDriftJet = (jet) => {
+          if (!this.driftTraining || !jet?.complete) return;
+          if (jet.reversed) this.driftTrainingReverseSeen = true;
+          if (this.driftTrainingStep === 0 && jet.total === 1) this.driftTrainingStep = 1;
+          else if (this.driftTrainingStep <= 1 && jet.total > 1) this.driftTrainingStep = 2;
+          else if (this.driftTrainingStep === 2 && jet.reversed) this.driftTrainingStep = 3;
+        };
         // 记下发车格：还没过任何门时按 R 只能回到这里，
         // 不能拿"上一门"当地锚点（开环赛道的前几个门在发车点身后，
         // 那样一按 R 就被丢回倒车位置，看起来像方向反了/直接完赛）
@@ -1267,6 +1300,7 @@ export class Game {
     this.track.updateVisual(this.nextGate % this.track.gates.length, this.elapsed);
     const voyage = this.track.voyage;
     let mechTime=this.elapsed;
+    if(this.track.district)this.track.district.index=this.nextGate%this.track.gates.length;
     if(voyage){
       if(!this.solo && this.netOffset!=null && this.opts.startMsg.startAt)
         mechTime=Math.max(0,(performance.now()-this.netOffset-this.opts.startMsg.startAt)/1000);
@@ -1294,9 +1328,19 @@ export class Game {
           b.voyageLap=progress?.lap||1;
           dh=voyage.depth(b,dh);
         }
-        if (this.track.river || voyage) {
-          const ahead = this.track.surfaceYAt(b.pos.x + 5*Math.sin(b.heading), b.pos.z + 5*Math.cos(b.heading), b.gateHint);
-          b.riverPitch = Math.atan2(dh - (b.depthOffset||0) - ahead, 5);
+        if (this.track.river || voyage || this.track.gateHeights) {
+          const forwardX = Math.sin(b.heading), forwardZ = Math.cos(b.heading);
+          const sample = distance => this.track.surfaceYAt(b.pos.x + distance * forwardX,
+            b.pos.z + distance * forwardZ, b.gateHint);
+          const y = dh - (b.depthOffset || 0);
+          const bow = sample(3.3), stern = sample(-3.3);
+          b.riverPitch = Math.atan2(stern - bow, 6.6);
+          b.rampLift = 0;
+          if (y >= 0 && !b.airborne && !b.onCoaster && !(b.fallTimer > 0)) {
+            const lead = sample(Math.min(4, Math.max(0, b.speed || 0) * .075));
+            const rise = Math.max(0, bow - y, y - stern);
+            b.rampLift = Math.min(.95, rise * .52 + Math.max(0, lead - y) * .65);
+          }
           b.group.rotation.order = 'YXZ';
         }
         b.diveTargetY = ((this.track.openTrack || voyage) && dh != null && Math.abs(dh) < 1.5) ? null : dh;
@@ -1304,8 +1348,8 @@ export class Game {
         // 船跟着海面浪谷往下沉，浪谷时整条船就沉到那块平水面底下（用户："隧道里吃水还是太深"）。
         // 这里给一个**不许沉下去的下限**：船高永远不低于赛道水面 + 5cm。
         // 开阔水面波浪本身就把船托得比这个高，所以不影响外面的浪感。
-        b.floatFloorY = (this.track.openTrack || voyage) && !b.airborne && !b.onCoaster && b.fallTimer <= 0
-          ? (this.track.surfaceYAt(b.pos.x, b.pos.z, b.gateHint) ?? 0) + 0.05
+        b.floatFloorY = (this.track.openTrack || voyage || this.track.gateHeights) && !b.airborne && !b.onCoaster && !(b.fallTimer > 0)
+          ? (this.track.surfaceYAt(b.pos.x, b.pos.z, b.gateHint) ?? 0) + 0.05 + (b.rampLift || 0)
           : null;
         // 腾空中的船还要知道"脚下那块水面"在哪：瀑布坡 / 云端 / 栈道都是抬高的，
         // 不写这个就会在中段砸到 y=0 再被拉回去（20m 瞬移）。
@@ -2496,7 +2540,7 @@ export class Game {
       this.wrongWayShown = false;
       return;
     }
-    if (this.track.isWrongWay(boat.pos, boat.heading, pm.gate)) this.wrongWayTimer += dt;
+    if (this.track.isWrongWay(boat.pos, boat.heading, pm.gate, boat.vel)) this.wrongWayTimer += dt;
     else this.wrongWayTimer = 0;
     this.wrongWayShown = this.wrongWayTimer > 0.9;
   }
@@ -3235,7 +3279,13 @@ export class Game {
       boat.pos.x, boat.pos.z, Math.sin(boat.heading), Math.cos(boat.heading),
     );
     if (lane) { lookX += lane.x; lookZ += lane.z; }
-    if(this.track.voyage && !scTarget){
+    const district=this.track.district||this.track.voyage?.district;
+    const crossing=district?.crossings.find(h=>h.i>=pm.gate&&h.i<=pm.gate+1);
+    if(crossing&&!scTarget){
+      const frame=district.frames[crossing.i];
+      const side=-Math.sign(crossing.side)*(this.mapDef.widths[crossing.i]-3);
+      lookX+=frame.dz*side;lookZ-=frame.dx*side;
+    }else if(this.track.voyage && !scTarget){
       const shift=this.track.voyage.avoid(pm.gate,boat);
       lookX+=shift[0];lookZ+=shift[1];
     }
@@ -3266,10 +3316,12 @@ export class Game {
     }
 
     const steer = THREE.MathUtils.clamp(dh * 2.2, -1, 1);
-    const throttle = Math.abs(dh) > 1.2 ? 0.55 : skill;
+    const turns = this.mapDef.turns;
+    const braking = !scTarget && turns && Math.abs(turns[pm.gate] || 0) + Math.abs(turns[pm.gate + 1] || 0) > .88;
+    const throttle = braking && boat.speed > 19 ? .15 : Math.abs(dh) > 1.2 ? 0.55 : skill;
     // 弯道漂移集气，满格放氮气（道具模式下 nitroAllowed=false 自动失效）
     const drift = Math.abs(dh) > 0.55 && boat.speed > 12;
-    const nitro = boat.nitroAllowed && boat.nitroBottles > 0
+    const nitro = !braking && boat.nitroAllowed && boat.nitroBottles > 0
       && boat.boostTimer <= 0 && Math.abs(dh) < 0.5;
     return { throttle, steer, drift, nitro };
   }
@@ -3615,6 +3667,13 @@ export class Game {
       // 挑战模式标记：mode 已被归一化成 'race'（见构造函数），HUD / 探针靠这个
       // 布尔值区分「跟影子跑」和「跟 AI 跑」，别再用 mode === 'challenge' 去判断。
       challenge: !!this.challenge,
+      driftTraining: this.driftTraining ? {
+        step: this.driftTrainingStep,
+        reversed: this.driftTrainingReverseSeen,
+        drifting: !!this.localBoat.drifting,
+        charge: this.localBoat.driftCharge || 0,
+        speed: this.localBoat.speed || 0,
+      } : null,
       // 3 格道具栏（Q/W/E）：null 表示空槽
       items: this.items ? this.items.myItems.map((it) => (it ? ITEM_DEFS[it] : null)) : null,
       magnetAim: this.items?.magnetAim ? {
@@ -3636,7 +3695,11 @@ export class Game {
       } : null,
       // 中央提示条：撞墙归因 / 完美起步等系统提示 / 每圈评价共用同一个槽
       // （抢占与排队见 #notice；这里只把当前生效的那一条吐给 UI）
-      voyageStatus: this.track.voyage?.status ?? null,
+      voyageStatus: this.track.voyage?.status ?? (this.track.district && this.localBoat ? {
+        map:this.mapDef.id,event:this.mapDef.name,sector:this.track.district.name,
+        alert:this.localBoat.feedbackUntil>this.elapsed?this.localBoat.feedback:'',action:'',tone:'feedback',
+        controls:'',condition:'',gems:this.localBoat.gems||0
+      }:null),
       notice: this.notice && this.noticeTtl > 0
         ? {
           main: this.notice.main,
@@ -3931,6 +3994,7 @@ export class Game {
     w.sum = 0;
     w.n = 0;
     w.since = now;
+    this.env?.realSky?.adaptDetail(avg);
     if (avg > 33) w.bad++;
     else w.bad = 0;
     if (w.bad < 3) return; // 连续 12s 低于 30fps 才降档

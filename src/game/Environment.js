@@ -1986,6 +1986,8 @@ export class Environment {
     // 主游戏再生成只会跟赛道交叉（用户反馈"浮桶交叉""天上假云挡住航道"）
     const bakedMap = mapDef.style === 'baked';
     this.#buildSky(mapDef);
+    this.realSky?.setQuality(this.quality);
+    if (this.realSky) this.water?.bindClouds?.(this.realSky.u);
     // RealSky 的云直接画在天空着色器里，不再需要白球拼的卡通云团
     if (!this.realSky && !bakedMap) this.#buildClouds(mapDef);
     this.#buildLights(mapDef);
@@ -3489,6 +3491,7 @@ export class Environment {
     this.#rebuildMountains();
     // 星空的星星/流星/星尘数量也按档位重配（只有星空天气下才存在这组对象）
     this.nightSky?.setQuality(q);
+    this.realSky?.setQuality(q);
   }
 
   /**

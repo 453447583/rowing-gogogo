@@ -11,10 +11,6 @@ import { SHOP_MAP } from '../data/shop.js';
 
 // 预览里统一展示高度（世界单位），各挂件按自身比例缩放，避免法杖顶穿、猫咪太小
 const PREVIEW_HEIGHT = 1.5;
-// 展示时轻微左右摆动，静态模型也不会像一张死图
-const SWAY_AMP = 0.1;
-const SWAY_SPEED = 0.5;
-
 export class OrnamentPreview {
   constructor() {
     this._stage = null;
@@ -27,8 +23,9 @@ export class OrnamentPreview {
     this._token = null;
     this._raf = 0;
     this._last = 0;
-    this._t = 0;
-    this._baseYaw = 0;
+
+    this._yaw = 0;
+    this._pitch = 0;
   }
 
   /** 把预览画布挂到新的容器（商城每次重绘都会换 DOM，复用同一个 WebGL 上下文） */
@@ -48,13 +45,25 @@ export class OrnamentPreview {
     this._stage = stage;
     try {
       const canvas = document.createElement('canvas');
-      canvas.width = 320;
-      canvas.height = 180;
+      canvas.title = '拖动旋转 · 双击复位';
+      canvas.addEventListener('pointerdown', e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        canvas.setPointerCapture(e.pointerId);
+        this._drag = { id: e.pointerId, x: e.clientX, y: e.clientY, yaw: this._yaw, pitch: this._pitch };
+      });
+      canvas.addEventListener('pointermove', e => {
+        const d = this._drag;
+        if (d?.id !== e.pointerId) return;
+        this._yaw = d.yaw + (e.clientX - d.x) * 2 * Math.PI / canvas.clientWidth;
+        this._pitch = THREE.MathUtils.clamp(d.pitch + (e.clientY - d.y) * 0.012, -1.1, 1.1);
+      });
+      canvas.addEventListener('lostpointercapture', () => { this._drag = null; });
+      canvas.addEventListener('dblclick', () => { this._yaw = this._pitch = 0; });
       stage.appendChild(canvas);
 
       const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, preserveDrawingBuffer: true });
       renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
-      renderer.setSize(320, 180, false);
+      this._width = this._height = 0;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
 
       const scene = new THREE.Scene();
@@ -66,7 +75,7 @@ export class OrnamentPreview {
       rim.position.set(-3, 2, -2);
       scene.add(rim);
 
-      const camera = new THREE.PerspectiveCamera(32, 320 / 180, 0.01, 50);
+      const camera = new THREE.PerspectiveCamera(32, 1, 0.01, 50);
       camera.position.set(0, 1.0, 3.35);
       camera.lookAt(0, 0.72, 0);
 
@@ -123,8 +132,14 @@ export class OrnamentPreview {
         o.userData.ornamentShared = true;
       });
 
-      this._model = model;
-      this._scene.add(model);
+      // 围绕几何中心旋转，让偏心的 GLB 也留在画面中央。
+      model.position.y -= PREVIEW_HEIGHT / 2;
+      this._model = new THREE.Group();
+      this._model.add(model);
+      this._scene.add(this._model);
+      this._yaw = this._pitch = 0;
+      this._radius = b1.getBoundingSphere(new THREE.Sphere()).radius;
+      this._width = 0;
 
       // 有骨骼动画就循环第一段；当前上传的文件暂无 animation，补导出后自动生效
       if (gltf.animations?.length) {
@@ -144,11 +159,22 @@ export class OrnamentPreview {
       const now = performance.now();
       const dt = Math.min(0.05, (now - (this._last || now)) / 1000);
       this._last = now;
-      this._t += dt;
-      this._mixer?.update(dt);
-      if (this._model) {
-        this._model.rotation.y = this._baseYaw + Math.sin(this._t * SWAY_SPEED) * SWAY_AMP;
+      const w = this._stage.clientWidth, h = this._stage.clientHeight;
+      if (!w || !h) return;
+      if (w !== this._width || h !== this._height) {
+        this._width = w;
+        this._height = h;
+        this._renderer.setSize(w, h, false);
+        const cam = this._camera;
+        cam.aspect = w / h;
+        cam.updateProjectionMatrix();
+        const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * Math.min(1, cam.aspect));
+        const distance = (this._radius || 1) / (0.94 * Math.sin(half));
+        cam.position.set(0, 0.08, 1).setLength(distance);
+        cam.lookAt(0, 0, 0);
       }
+      this._mixer?.update(dt);
+      this._model?.rotation.set(this._pitch, this._yaw, 0);
       this._renderer.render(this._scene, this._camera);
     };
     loop();
@@ -157,6 +183,7 @@ export class OrnamentPreview {
   pause() {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
+    this._drag = null;
     this._last = 0;
   }
 

@@ -261,6 +261,7 @@ export class ArenaPvpMode {
     this.players = new Map();
     this.hpBars = new Map();
     this.killFeed = [];
+    this.pvpFeedback = { t: 0, hits: 0, damage: 0, skillId: '' };
     this.camPos = new THREE.Vector3();
     this.camLook = new THREE.Vector3();
     // P0 成长：房主权威结算，所有端只按 arenaHp 里的成长字段刷新本地 UI。
@@ -1473,6 +1474,11 @@ export class ArenaPvpMode {
     this.skillFx?.update?.(dt * fxSlowK, this.camera);
     this.#updateHpBars(dt);
     this.#updateFootShadows();
+    this.pvpFeedback.t = Math.max(0, this.pvpFeedback.t - dt);
+    if (this.pvpFeedback.t <= 0) {
+      this.pvpFeedback.hits = 0;
+      this.pvpFeedback.damage = 0;
+    }
     for (let i = this.killFeed.length - 1; i >= 0; i--) {
       this.killFeed[i].t -= dt;
       if (this.killFeed[i].t <= 0) this.killFeed.splice(i, 1);
@@ -1526,7 +1532,7 @@ export class ArenaPvpMode {
    */
   /**
    * 点地板路径绕建筑（2026-12-15 B5）：直线被活着的塔 / 兵营 / 水晶圆挡住时，
-   * 改成沿圆切线（略偏外）绕过去，而不是直直顶在建筑边缘被 #collideUnits 推着磨。
+   * 用稳定的一侧绕行点通过，而不是逐帧重选切线方向。
    * 目标本身就在圆里（点塔脚/水晶）不绕，保留「想贴近建筑」的原意。返回单位方向。
    */
   #steerAroundBuildings(p, ux, uz, gx, gz) {
@@ -1542,34 +1548,52 @@ export class ArenaPvpMode {
       const nx = lane.nexus?.[key];
       if (nx?.alive) obstacles.push([nx.x, nx.z, ARENA_COLLIDERS.nexus]);
     }
+    let detour = null;
+    let detourDistance = Infinity;
     for (const [ox, oz, rad] of obstacles) {
       const r = rad + ARENA_COLLIDERS.player + 0.35;
-      const ex = ox - px;
-      const ez = oz - pz;
-      const d = Math.hypot(ex, ez);
-      if (d < 1e-4) continue;
       const goalD = Math.hypot(gx - ox, gz - oz);
-      if (goalD < r + 0.4) continue; // 目标就在建筑圆里（点塔脚）：不绕
-      // 射线（角色沿当前方向 8m）到圆心的最近点距离
-      const proj = Math.max(0, Math.min(8, ex * ux + ez * uz));
-      const cx = px + ux * proj;
-      const cz = pz + uz * proj;
+      if (goalD < r + 0.4) {
+        // 点击建筑底座时，原逻辑把“建筑圆内”当成可到达目标，
+        // 但 #collideUnits 会持续把角色推出，导致右键方向左右抖动。
+        // 把目标钳到建筑外沿最近点，让角色稳定停在可攻击距离。
+        const fromX = px - ox;
+        const fromZ = pz - oz;
+        const fromD = Math.hypot(fromX, fromZ) || 1;
+        const stopR = rad + ARENA_COLLIDERS.player + 0.65;
+        const wx = ox + fromX / fromD * stopR;
+        const wz = oz + fromZ / fromD * stopR;
+        const dx = wx - px;
+        const dz = wz - pz;
+        const dl = Math.hypot(dx, dz) || 1;
+        return [dx / dl, dz / dl];
+      }
+      const vx = gx - px;
+      const vz = gz - pz;
+      const len = Math.hypot(vx, vz);
+      if (len < 1e-4) continue;
+      const rx = vx / len;
+      const rz = vz / len;
+      const along = (ox - px) * rx + (oz - pz) * rz;
+      if (along <= 0 || along >= len) continue;
+      const cx = px + rx * along;
+      const cz = pz + rz * along;
       const miss = Math.hypot(ox - cx, oz - cz);
-      if (miss >= r) continue;
-      if (d < r * 0.9) continue; // 已贴着圆（被 collideUnits 推出中）：不再绕，直接走
-      // 选更贴近目标方向的那条切线方向
-      const nx = ex / d;
-      const nz = ez / d;
-      const t1x = -nz;
-      const t1z = nx;
-      const s = (t1x * ux + t1z * uz) >= 0 ? 1 : -1;
-      let bx = t1x * s + nx * 0.32;
-      let bz = t1z * s + nz * 0.32;
-      const bl = Math.hypot(bx, bz) || 1;
-      ux = bx / bl;
-      uz = bz / bl;
+      if (miss >= r || along >= detourDistance) continue;
+      // 同一障碍始终从同一侧绕，避免正对建筑时微小位置误差令左右选择反复翻转。
+      const side = Math.sin(ox * 12.9898 + oz * 78.233) < 0 ? -1 : 1;
+      const sign = Math.sign((ox - px) * rz - (oz - pz) * rx) || side;
+      const nx = -rz * sign;
+      const nz = rx * sign;
+      const wx = cx + nx * (r + 0.75);
+      const wz = cz + nz * (r + 0.75);
+      const dx = wx - px;
+      const dz = wz - pz;
+      const dl = Math.hypot(dx, dz) || 1;
+      detour = [dx / dl, dz / dl];
+      detourDistance = along;
     }
-    return [ux, uz];
+    return detour || [ux, uz];
   }
 
   #desiredDir(p, rawThrottle, rawSteer) {
@@ -5199,6 +5223,7 @@ export class ArenaPvpMode {
       this.net.send({
         t: 'arenaDmg', to: target.id, dmg: Math.round(dmg), from: from.id,
         x: from.footPos.x, z: from.footPos.z,
+        sk: meta?.skill || meta?.skillId || undefined,
         dt: meta?.dmgType || undefined,
         // 竞技场新口径：标记 / 清标记 / 控制由受击方权威端应用（攻击方只发指令）
         mk: meta?.mark || undefined,
@@ -5308,14 +5333,15 @@ export class ArenaPvpMode {
     // 2026-12-10 取消受击状态：受击不再播 hit 动作、不锁移动/攻击、不加 hitStop。
     // 角色受击时保持当前走/跑/攻击骨骼动作，操作手感不被打断（用户明确要求）。
     if (target.hp <= 0) {
-      this.#kill(target, from);
+      this.#kill(target, from, real, meta);
     } else {
-      this.#syncHp(target);
+      this.#syncHp(target, null, false, from ? { id: from.id, damage: real, skillId: meta?.skillId || meta?.skill || '' } : null);
     }
+    if (real > 0 && from?.id === this.myId) this.#recordPvpHit(real, meta?.skillId || meta?.skill);
     return real;
   }
 
-  #kill(victim, killer) {
+  #kill(victim, killer, finalDamage = 0, hitMeta = null) {
     victim.alive = false;
     if (victim.id === this.myId) this.moveGoal = null;
     victim.hp = 0;
@@ -5366,15 +5392,25 @@ export class ArenaPvpMode {
     } else if (killer?.id === this.myId) {
       this.onToast?.(`⚔ 你击败了 ${victim.name}`);
     }
-    this.#syncHp(victim, killer?.id || null, true);
+    this.#syncHp(victim, killer?.id || null, true,
+      killer ? { id: killer.id, damage: finalDamage, skillId: hitMeta?.skillId || hitMeta?.skill || '' } : null);
   }
 
-  #syncHp(p, killedBy = null, force = false) {
+  #recordPvpHit(damage, skillId = '') {
+    const feedback = this.pvpFeedback;
+    feedback.hits = feedback.t > 0 ? feedback.hits + 1 : 1;
+    feedback.damage = feedback.t > 0 ? feedback.damage + damage : damage;
+    feedback.skillId = skillId || '';
+    feedback.t = 1.12;
+  }
+
+  #syncHp(p, killedBy = null, force = false, hit = null) {
     if (!this.net || this.solo) return;
     if (!force && p._hpT > 0) return;
     p._hpT = force ? 0.15 : 0.12;
     this.net.send({
       t: 'arenaHp', id: p.id, hp: Math.round(p.hp), alive: p.alive,
+      hb: hit?.id, hd: hit ? Math.round(hit.damage) : undefined, hs: hit?.skillId || undefined,
       d: p.deaths, k: killedBy ? (this.#player(killedBy)?.kills || 0) : undefined,
       rp: Math.round(p.respawn * 10) / 10,
       killedBy: killedBy || undefined,
@@ -6221,6 +6257,7 @@ export class ArenaPvpMode {
       mode: 'arena',
       arenaPvp: true,
       arenaPhase: this.phase,
+      arenaElapsed: Math.max(0, this.clock || 0),
       arenaCountdown: this.phase === 'countdown' ? Math.max(0, Math.ceil(this.countdown)) : 0,
       arenaTimeLeft: 0, // 大乱斗不设时间上限
       arenaRound: 1,
@@ -6289,6 +6326,10 @@ export class ArenaPvpMode {
         ],
       } : null,
       killFeed: this.killFeed.map((k) => ({ killer: k.killer, victim: k.victim })),
+      arenaPvpFeedback: { ...this.pvpFeedback },
+      arenaLevel: me?.level || 1,
+      arenaMana: me?.mana || 0,
+      arenaMaxMana: me?.maxMana || 600,
       // ---- 大乱斗单路 ----
       lane: this.lane?.laneData?.() || null,
       // 小地图数据：单路俯视，蓝方下半(-z)/红方上半(+z)。
@@ -6522,7 +6563,7 @@ export class ArenaPvpMode {
           holy: 'charCure3', gold: 'charMagicHeal',
         }[prof.element] || 'charSlash12';
         this.fx?.play?.(hitFx, target.footPos.x, 1.4, target.footPos.z, 0.55, prof.tint);
-        const real = this.#applyDamage(target, e.dmg, from, { net: true, dmgType: e.dt || 'physical' });
+        const real = this.#applyDamage(target, e.dmg, from, { net: true, skillId: e.sk || '', dmgType: e.dt || 'physical' });
         if (real > 0) this.#hitElementBurst(from, target, null, e.dt || 'physical', 0.85);
         // 竞技场新口径：标记 / 清标记 / 控制由受击方权威端应用（攻击方只发指令）
         if (real > 0) {
@@ -6577,6 +6618,7 @@ export class ArenaPvpMode {
         return;
       }
       const wasAlive = p.alive;
+      if (e.hb === this.myId && Number(e.hd) > 0) this.#recordPvpHit(Number(e.hd), e.hs);
       // P0 成长字段：房主权威，远端只应用快照。
       if (Number.isFinite(e.lv)) p.level = clampN(Math.round(e.lv), 1, G.MAX_LEVEL);
       if (Number.isFinite(e.xp)) p.exp = e.xp;
